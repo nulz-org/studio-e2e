@@ -1,0 +1,133 @@
+"""E2E tests for modal workbench dialogs and non-native file/color dialog mode."""
+
+from __future__ import annotations
+
+import pytest
+
+from harness.app_launcher import StudioSession
+
+pytestmark = pytest.mark.e2e
+
+
+def _dismiss_active_modal_if_any(studio_session: StudioSession) -> None:
+    for _ in range(5):
+        state = studio_session.client.get_state()
+        if state.get("active_modal") is None:
+            return
+        studio_session.client.dialog_action("reject")
+        studio_session.client.process_events(rounds=3)
+    studio_session.client.wait_for_no_modal()
+
+
+def test_settings_dialog_navigation_apply_and_cancel(
+    studio_session: StudioSession,
+) -> None:
+    client = studio_session.client
+    initial_fps = bool(client.get_state()["fps_overlay_visible"])
+
+    try:
+        client.trigger_action(e2e_id="menu.conn.settings", async_dispatch=True)
+        client.wait_for_modal(e2e_id="dialog.settings")
+        client.wait_for({"e2e_id": "dialog.settings.nav"})
+        client.wait_for({"e2e_id": "dialog.settings.pages"})
+
+        client.click({"e2e_id": "dialog.settings.cancel_btn"})
+        client.wait_for_no_modal()
+        assert bool(client.get_state()["fps_overlay_visible"]) is initial_fps
+
+        client.trigger_action(e2e_id="menu.conn.settings", async_dispatch=True)
+        client.wait_for_modal(e2e_id="dialog.settings")
+        client.select_list_item({"e2e_id": "dialog.settings.nav"}, text="Appearance")
+        client.wait_for({"e2e_id": "dialog.settings.fps_check"})
+        client.click({"e2e_id": "dialog.settings.fps_check"})
+        client.click({"e2e_id": "dialog.settings.apply_btn"})
+        client.wait_for_no_modal()
+
+        updated_state = client.wait_for_state(
+            lambda s: bool(s.get("fps_overlay_visible")) is (not initial_fps),
+            description="FPS overlay updated after applying SettingsDialog",
+        )
+        assert bool(updated_state["fps_overlay_visible"]) is (not initial_fps)
+
+        client.trigger_action(e2e_id="menu.view.fps_overlay")
+        client.wait_for_state(
+            lambda s: bool(s.get("fps_overlay_visible")) is initial_fps,
+            description="FPS overlay restored after settings test",
+        )
+    finally:
+        _dismiss_active_modal_if_any(studio_session)
+
+
+def test_plugins_dialog_lists_bridge_plugin(studio_session: StudioSession) -> None:
+    client = studio_session.client
+    try:
+        client.trigger_action(e2e_id="menu.tools.plugins", async_dispatch=True)
+        client.wait_for_modal(e2e_id="dialog.plugins")
+        client.wait_for({"e2e_id": "dialog.plugins.tabs"})
+        table_info = client.wait_for({"e2e_id": "dialog.plugins.table"})
+        assert table_info.get("e2e_id") == "dialog.plugins.table"
+
+        mcp = studio_session.mcp_http()
+        mcp.initialize()
+        proto_result = mcp.call_tool("get_protocol_info")
+        assert not proto_result.get("isError")
+        content = proto_result.get("content", [])
+        assert content and "nulz.e2e.bridge" in str(content[0].get("text", ""))
+
+        client.dialog_action("reject")
+        client.wait_for_no_modal()
+    finally:
+        _dismiss_active_modal_if_any(studio_session)
+
+
+def test_non_native_file_dialog_via_env_flag(studio_session: StudioSession) -> None:
+    client = studio_session.client
+    try:
+        client.trigger_action(e2e_id="menu.file.open", async_dispatch=True)
+        modal = client.wait_for_modal(class_name="QFileDialog")
+        assert modal.get("class") == "QFileDialog"
+        assert client.query({"class_name": "QFileDialog"})["count"] >= 1
+
+        client.dialog_action("reject")
+        client.wait_for_no_modal()
+    finally:
+        _dismiss_active_modal_if_any(studio_session)
+
+
+def test_non_native_color_dialog_via_env_flag(studio_session: StudioSession) -> None:
+    client = studio_session.client
+    try:
+        client.trigger_action(e2e_id="menu.ch.colors", async_dispatch=True)
+        client.wait_for_modal(e2e_id="dialog.colors")
+        client.wait_for({"e2e_id": "dialog.colors.table"})
+
+        # Select the first row and descend through ColorPickerDialog -> non-native QColorDialog.
+        client.select_list_item({"e2e_id": "dialog.colors.table"}, row=0)
+        client.click(
+            {"class_name": "QPushButton", "text": "Edit Color...", "scope": "modal"},
+            async_dispatch=True,
+        )
+        client.wait_for_modal(e2e_id="dialog.color_picker")
+
+        client.click(
+            {"class_name": "QPushButton", "text": "Pick...", "scope": "modal"},
+            async_dispatch=True,
+        )
+        color_modal = client.wait_for_modal(class_name="QColorDialog")
+        assert color_modal.get("class") == "QColorDialog"
+        assert client.query({"class_name": "QColorDialog"})["count"] >= 1
+
+        client.dialog_action("reject")
+        client.wait_for_modal(e2e_id="dialog.color_picker")
+        client.dialog_action("reject")
+        client.wait_for_modal(e2e_id="dialog.colors")
+        client.dialog_action("reject")
+        client.wait_for_no_modal()
+
+        client.trigger_action(e2e_id="menu.tools.protocol", async_dispatch=True)
+        client.wait_for_modal(e2e_id="dialog.protocol_info")
+        client.wait_for({"e2e_id": "dialog.protocol_info.table"})
+        client.dialog_action("reject")
+        client.wait_for_no_modal()
+    finally:
+        _dismiss_active_modal_if_any(studio_session)

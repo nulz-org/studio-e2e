@@ -1,0 +1,43 @@
+"""Root pytest configuration for nulz studio E2E and harness tests."""
+
+from __future__ import annotations
+
+from collections.abc import Generator
+
+import pytest
+
+from harness.fixtures import (
+    artifacts_dir,
+    qpa_platform,
+    register_pytest_options,
+    studio_bin,
+    studio_dir,
+    studio_launcher,
+    studio_python,
+    studio_session,
+)
+
+__all__ = [
+    "artifacts_dir",
+    "qpa_platform",
+    "studio_bin",
+    "studio_dir",
+    "studio_launcher",
+    "studio_python",
+    "studio_session",
+]
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    register_pytest_options(parser)
+
+
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_runtest_makereport(
+    item: pytest.Item,
+    call: pytest.CallInfo[object],
+) -> Generator[None, None, None]:
+    del call
+    outcome = yield
+    report = outcome.get_result()
+    setattr(item, f"rep_{report.when}", report)

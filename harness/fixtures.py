@@ -1,0 +1,170 @@
+"""Reusable pytest CLI option helpers and fixtures for nulz studio E2E runs."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import re
+import sys
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from harness.app_launcher import REPO_ROOT, LaunchConfig, StudioSession, launch_studio
+
+DEFAULT_STUDIO_DIR = REPO_ROOT.parent / "studio"
+_UNSAFE_PATH_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def resolve_studio_python(studio_dir: Path, explicit: str | Path | None) -> Path:
+    """Resolve the Python interpreter used to launch nulz studio from source.
+
+    Uses ``os.path.abspath`` rather than ``Path.resolve()`` so virtualenv Python
+    symlinks keep their ``pyvenv.cfg`` prefix intact.
+    """
+    if explicit is not None and str(explicit).strip():
+        return Path(os.path.abspath(Path(explicit).expanduser()))
+    candidates = (
+        studio_dir / "tmp" / "qt-test-env" / "bin" / "python",
+        studio_dir / "tmp" / "qt-test-env" / "Scripts" / "python.exe",
+        studio_dir / ".venv" / "bin" / "python",
+        studio_dir / ".venv" / "Scripts" / "python.exe",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return Path(os.path.abspath(candidate))
+    return Path(os.path.abspath(sys.executable))
+
+
+def _sanitize_node_id(node_id: str) -> str:
+    cleaned = _UNSAFE_PATH_CHARS.sub("_", node_id).strip("_.")
+    return cleaned or "test"
+
+
+def _node_failed(node: pytest.Item) -> bool:
+    for attr in ("rep_setup", "rep_call"):
+        rep = getattr(node, attr, None)
+        if rep is not None and getattr(rep, "failed", False):
+            return True
+    return False
+
+
+def register_pytest_options(parser: pytest.Parser) -> None:
+    """Register CLI options for locating nulz studio and configuring E2E runs."""
+    group = parser.getgroup("nulz-e2e", "nulz studio end-to-end test options")
+    group.addoption(
+        "--studio-dir",
+        action="store",
+        default=str(DEFAULT_STUDIO_DIR),
+        help="Path to the nulz studio source checkout.",
+    )
+    group.addoption(
+        "--studio-python",
+        action="store",
+        default=None,
+        help="Python executable with nulz studio Qt dependencies installed.",
+    )
+    group.addoption(
+        "--studio-bin",
+        action="store",
+        default=None,
+        help="Optional packaged nulz studio binary (.app executable or .exe).",
+    )
+    group.addoption(
+        "--qpa-platform",
+        action="store",
+        default=os.environ.get("NULZ_E2E_QPA_PLATFORM"),
+        help="Optional QT_QPA_PLATFORM override (e.g. offscreen, xcb, cocoa).",
+    )
+    group.addoption(
+        "--artifacts-dir",
+        action="store",
+        default=None,
+        help="Directory where screenshots, widget trees, and logs are saved on test failure.",
+    )
+
+
+@pytest.fixture
+def studio_dir(request: pytest.FixtureRequest) -> Path:
+    return Path(request.config.getoption("--studio-dir")).expanduser().resolve()
+
+
+@pytest.fixture
+def studio_python(request: pytest.FixtureRequest, studio_dir: Path) -> Path:
+    return resolve_studio_python(studio_dir, request.config.getoption("--studio-python"))
+
+
+@pytest.fixture
+def studio_bin(request: pytest.FixtureRequest) -> Path | None:
+    raw = request.config.getoption("--studio-bin")
+    if raw is None or not str(raw).strip():
+        return None
+    return Path(raw).expanduser().resolve()
+
+
+@pytest.fixture
+def qpa_platform(request: pytest.FixtureRequest) -> str | None:
+    raw = request.config.getoption("--qpa-platform")
+    if raw is None or not str(raw).strip():
+        return None
+    return str(raw).strip()
+
+
+@pytest.fixture
+def artifacts_dir(request: pytest.FixtureRequest) -> Path | None:
+    raw = request.config.getoption("--artifacts-dir")
+    if raw is None or not str(raw).strip():
+        return None
+    return Path(raw).expanduser().resolve()
+
+
+@pytest.fixture
+def studio_launcher(
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    studio_dir: Path,
+    studio_python: Path,
+    studio_bin: Path | None,
+    qpa_platform: str | None,
+    artifacts_dir: Path | None,
+) -> Iterator[Callable[..., StudioSession]]:
+    """Factory fixture launching isolated StudioSession instances with automatic cleanup."""
+    sessions: list[StudioSession] = []
+
+    def _launch(**overrides: Any) -> StudioSession:
+        index = len(sessions)
+        params: dict[str, Any] = {
+            "case_dir": tmp_path / f"case_{index:02d}",
+            "studio_dir": studio_dir if studio_bin is None else None,
+            "studio_python": studio_python if studio_bin is None else None,
+            "studio_bin": studio_bin,
+            "qpa_platform": qpa_platform,
+        }
+        params.update(overrides)
+        config = LaunchConfig(**params)
+        session = launch_studio(config)
+        sessions.append(session)
+        return session
+
+    try:
+        yield _launch
+    finally:
+        failed = _node_failed(request.node)
+        if failed and artifacts_dir is not None and sessions:
+            node_dir = artifacts_dir / _sanitize_node_id(request.node.nodeid)
+            for idx, session in enumerate(sessions):
+                with contextlib.suppress(Exception):
+                    session.collect_failure_artifacts(node_dir / f"session_{idx:02d}")
+        for session in reversed(sessions):
+            with contextlib.suppress(Exception):
+                session.stop()
+
+
+@pytest.fixture
+def studio_session(
+    studio_launcher: Callable[..., StudioSession],
+) -> StudioSession:
+    """Default isolated nulz studio session launched in demo mode."""
+    return studio_launcher(demo=True)

@@ -1,0 +1,30 @@
+[project]
+name = "nulz-studio-e2e"
+version = "0.1.0"
+description = "Dedicated non-blocking out-of-process E2E regression suite for nulz studio and its plugin ecosystem."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pytest>=8.3,<9",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.11,<1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "suites"]
+addopts = "-ra"
+markers = [
+    "e2e: out-of-process end-to-end UI and protocol tests against nulz studio",
+    "xvfb_xdotool: Linux Xvfb native pointer drag-and-drop sanity checks",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501"]

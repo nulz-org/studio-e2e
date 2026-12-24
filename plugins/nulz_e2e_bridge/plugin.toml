@@ -1,0 +1,9 @@
+[plugin]
+id = "nulz.e2e.bridge"
+name = "nulz E2E UI Automation Bridge"
+version = "0.1.0"
+api_version = "1.0"
+entrypoint = "nulz_e2e_bridge.plugin:create_plugin"
+default_enabled = false
+requires_restart_on_toggle = true
+description = "Out-of-process JSON-RPC UI automation bridge for nulz studio E2E testing."

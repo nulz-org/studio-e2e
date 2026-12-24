@@ -1,0 +1,363 @@
+"""Loopback newline-delimited JSON-RPC server with Qt main-thread dispatch and delayed handshake."""
+
+from __future__ import annotations
+
+import contextlib
+import hmac
+import json
+import logging
+import os
+import secrets
+import socketserver
+import threading
+import traceback
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QEvent, QObject, QTimer
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QApplication
+
+from . import PLUGIN_ID
+from .actions import ACTIONS
+from .locators import BridgeError
+
+_LOGGER = logging.getLogger(__name__)
+
+PROTOCOL_VERSION = 1
+HANDSHAKE_ENV = "NULZ_E2E_HANDSHAKE_FILE"
+WAIT_PLUGINS_ENV = "NULZ_E2E_WAIT_PLUGINS"
+MAX_LINE_BYTES = 16 * 1024 * 1024
+DEFAULT_TIMEOUT_S = 30.0
+READY_RETRY_INTERVAL_MS = 15
+MAX_READY_RETRIES = 200
+
+
+class _CallState:
+    """Thread-safe completion holder decoupled from QEvent C++ lifetime."""
+
+    def __init__(self, fn: Callable[[], dict[str, Any]], *, async_dispatch: bool) -> None:
+        self.fn = fn
+        self.async_dispatch = async_dispatch
+        self.done = threading.Event()
+        self.result: dict[str, Any] | None = None
+        self.error: BridgeError | None = None
+
+
+class _CallEvent(QEvent):
+    """Custom QEvent dispatching an RPC handler onto the Qt GUI thread."""
+
+    EVENT_TYPE = QEvent.Type(QEvent.registerEventType())
+
+    def __init__(self, state: _CallState) -> None:
+        super().__init__(self.EVENT_TYPE)
+        self.state = state
+
+
+class _MainThreadInvoker(QObject):
+    """GUI-thread receiver executing posted _CallEvent work even inside nested modal loops."""
+
+    def customEvent(self, event: QEvent) -> None:
+        if not isinstance(event, _CallEvent):
+            super().customEvent(event)
+            return
+        state = event.state
+        if state.async_dispatch:
+
+            def _run_async(fn: Callable[[], dict[str, Any]] = state.fn) -> None:
+                try:
+                    fn()
+                except Exception:
+                    _LOGGER.exception("Unhandled error during async_dispatch RPC action")
+
+            QTimer.singleShot(0, _run_async)
+            state.result = {"dispatched": True}
+            state.done.set()
+            return
+
+        try:
+            state.result = state.fn()
+        except BridgeError as exc:
+            state.error = exc
+        except Exception as exc:
+            state.error = BridgeError(
+                "INTERNAL_ERROR",
+                str(exc),
+                {"traceback": traceback.format_exc(limit=12)},
+            )
+        finally:
+            state.done.set()
+
+
+class _ShowReadyWatcher(QObject):
+    """Watches for the first window show event and delays handshake until plugins initialize."""
+
+    def __init__(self, controller: BridgeServerController) -> None:
+        super().__init__(controller.window)
+        self._controller = controller
+        self._scheduled = False
+        self._retries = 0
+
+    def trigger(self) -> None:
+        if self._scheduled or self._controller.stopped:
+            return
+        self._scheduled = True
+        QTimer.singleShot(0, self._check_ready)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if (
+            watched is self._controller.window
+            and event.type() == QEvent.Type.Show
+            and not self._scheduled
+        ):
+            self.trigger()
+        return False
+
+    def _check_ready(self) -> None:
+        if self._controller.stopped:
+            return
+        win = self._controller.window
+        if getattr(win, "closed", False):
+            return
+        if os.environ.get(WAIT_PLUGINS_ENV) != "0":
+            rom_ready = getattr(win, "rom_plugin", None) is not None
+            agent_ready = getattr(win, "agent_plugin", None) is not None
+            if not (rom_ready and agent_ready):
+                self._retries += 1
+                if self._retries <= MAX_READY_RETRIES:
+                    QTimer.singleShot(READY_RETRY_INTERVAL_MS, self._check_ready)
+                    return
+                _LOGGER.error(
+                    "Timed out waiting for rom_plugin/agent_plugin initialization "
+                    "(rom_ready=%s, agent_ready=%s); handshake will not be written",
+                    rom_ready,
+                    agent_ready,
+                )
+                return
+        # Final singleShot(0) guarantees app.exec() is actively spinning before signaling ready.
+        QTimer.singleShot(0, self._controller.write_handshake)
+
+
+class _BridgeTCPServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[socketserver.StreamRequestHandler],
+        controller: BridgeServerController,
+    ) -> None:
+        self.controller = controller
+        super().__init__(server_address, handler_cls)
+
+
+def _error_response(
+    req_id: Any,
+    code: str,
+    message: str,
+    details: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": req_id,
+        "ok": False,
+        "error": {
+            "code": code,
+            "message": message,
+            "details": details or {},
+        },
+    }
+
+
+def _process_request(controller: BridgeServerController, payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        return _error_response(None, "BAD_REQUEST", "request must be a JSON object")
+
+    req_id = payload.get("id")
+    raw_token = payload.get("token")
+    if not isinstance(raw_token, str) or not hmac.compare_digest(raw_token, controller.token):
+        return _error_response(req_id, "UNAUTHORIZED", "invalid or missing auth token")
+
+    method = payload.get("method")
+    if not isinstance(method, str) or not method:
+        return _error_response(req_id, "BAD_REQUEST", "request requires non-empty string 'method'")
+
+    params = payload.get("params", {})
+    if not isinstance(params, dict):
+        return _error_response(req_id, "BAD_REQUEST", "'params' must be a JSON object")
+
+    async_dispatch = payload.get("async_dispatch", False)
+    if not isinstance(async_dispatch, bool):
+        return _error_response(req_id, "BAD_REQUEST", "'async_dispatch' must be a boolean")
+
+    raw_timeout = payload.get("timeout_s", DEFAULT_TIMEOUT_S)
+    if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+        return _error_response(req_id, "BAD_REQUEST", "'timeout_s' must be a number")
+    timeout_s = max(0.1, float(raw_timeout))
+
+    handler = ACTIONS.get(method)
+    if handler is None:
+        return _error_response(req_id, "UNKNOWN_METHOD", f"unknown RPC method: {method!r}")
+
+    try:
+        result = controller.invoke_on_main_thread(
+            lambda: handler(controller.window, params),
+            async_dispatch=async_dispatch,
+            timeout_s=timeout_s,
+        )
+    except BridgeError as exc:
+        return _error_response(req_id, exc.code, exc.message, exc.details)
+    except Exception as exc:
+        return _error_response(req_id, "INTERNAL_ERROR", str(exc))
+
+    return {"id": req_id, "ok": True, "result": result}
+
+
+class _BridgeRequestHandler(socketserver.StreamRequestHandler):
+    def handle(self) -> None:
+        server = self.server
+        if not isinstance(server, _BridgeTCPServer):
+            return
+        controller = server.controller
+        while not controller.stopped:
+            try:
+                raw_line = self.rfile.readline(MAX_LINE_BYTES + 1)
+            except OSError:
+                break
+            if not raw_line:
+                break
+            if len(raw_line) > MAX_LINE_BYTES:
+                resp = _error_response(None, "BAD_REQUEST", "request line exceeds maximum length")
+            elif not raw_line.strip():
+                continue
+            else:
+                try:
+                    payload = json.loads(raw_line.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    resp = _error_response(None, "BAD_REQUEST", f"invalid JSON request: {exc}")
+                else:
+                    resp = _process_request(controller, payload)
+            encoded = (json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+                "utf-8"
+            )
+            try:
+                self.wfile.write(encoded)
+                self.wfile.flush()
+            except OSError:
+                break
+
+
+class BridgeServerController:
+    """Owns the loopback TCP RPC server, Qt main-thread invoker, and handshake lifecycle."""
+
+    def __init__(self, window: Any) -> None:
+        self.window = window
+        self.token = secrets.token_urlsafe(24)
+        self.port = 0
+        self._lock = threading.Lock()
+        self._stopped = False
+        self._handshake_written = False
+        self._server: _BridgeTCPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._invoker = _MainThreadInvoker(window)
+        self._watcher = _ShowReadyWatcher(self)
+
+    @property
+    def stopped(self) -> bool:
+        return self._stopped
+
+    def start(self) -> None:
+        """Bind loopback server in a daemon thread and watch for main window show event."""
+        with self._lock:
+            if self._server is not None or self._stopped:
+                return
+            server = _BridgeTCPServer(("127.0.0.1", 0), _BridgeRequestHandler, self)
+            self.port = int(server.server_address[1])
+            thread = threading.Thread(
+                target=server.serve_forever,
+                kwargs={"poll_interval": 0.05},
+                daemon=True,
+                name="nulz-e2e-bridge-rpc",
+            )
+            self._server = server
+            self._thread = thread
+            thread.start()
+
+        self.window.installEventFilter(self._watcher)
+        if self.window.isVisible():
+            self._watcher.trigger()
+
+    def invoke_on_main_thread(
+        self,
+        fn: Callable[[], dict[str, Any]],
+        *,
+        async_dispatch: bool = False,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+    ) -> dict[str, Any]:
+        if self._stopped:
+            raise BridgeError("NOT_READY", "bridge server is shutting down")
+        state = _CallState(fn, async_dispatch=async_dispatch)
+        event = _CallEvent(state)
+        app = QApplication.instance()
+        if app is None:
+            raise BridgeError("NOT_READY", "QApplication instance is not active")
+        QApplication.postEvent(self._invoker, event)
+        if not state.done.wait(timeout=timeout_s):
+            raise BridgeError("TIMEOUT", f"RPC action timed out after {timeout_s:.1f}s")
+        if state.error is not None:
+            raise state.error
+        return state.result if state.result is not None else {}
+
+    def write_handshake(self) -> None:
+        """Atomically write the bridge connection descriptor to NULZ_E2E_HANDSHAKE_FILE."""
+        with self._lock:
+            if self._stopped or self._handshake_written:
+                return
+            self._handshake_written = True
+
+        raw_path = os.environ.get(HANDSHAKE_ENV, "").strip()
+        if not raw_path:
+            return
+        dest = Path(raw_path).expanduser().resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.parent / f"{dest.name}.tmp.{os.getpid()}"
+        payload = {
+            "protocol_version": PROTOCOL_VERSION,
+            "host": "127.0.0.1",
+            "port": self.port,
+            "token": self.token,
+            "pid": os.getpid(),
+            "plugin_id": PLUGIN_ID,
+            "qpa_platform": QGuiApplication.platformName(),
+            "window_title": str(self.window.windowTitle()),
+        }
+        data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        with tmp.open("wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, dest)
+
+    def stop(self) -> None:
+        """Idempotently remove event filters and shut down the loopback TCP server."""
+        with self._lock:
+            if self._stopped:
+                return
+            self._stopped = True
+            server = self._server
+            thread = self._thread
+            self._server = None
+            self._thread = None
+
+        with contextlib.suppress(RuntimeError):
+            self.window.removeEventFilter(self._watcher)
+
+        if server is not None:
+            with contextlib.suppress(OSError):
+                server.shutdown()
+            with contextlib.suppress(OSError):
+                server.server_close()
+
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
