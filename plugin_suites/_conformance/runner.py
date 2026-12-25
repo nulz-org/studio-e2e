@@ -33,7 +33,7 @@ _CONTRACT_CHECK_SCRIPT = """
 import json
 import sys
 from pathlib import Path
-from nulz.plugins.sdk import verify_plugin_contract
+from nulz_studio_sdk import verify_plugin_contract
 
 zip_path = Path(sys.argv[1])
 report = verify_plugin_contract(zip_path)
@@ -571,7 +571,7 @@ def run_studio_contract_verification(
     studio_dir: Path,
     studio_python: Path,
 ) -> dict[str, Any]:
-    """Run ``nulz.plugins.sdk.verify_plugin_contract()`` in a toolkit-free subprocess."""
+    """Run ``nulz_studio_sdk.verify_plugin_contract()`` in a toolkit-free subprocess."""
     target_zip = Path(zip_path).resolve()
     if not target_zip.is_file():
         raise AssertionError(f"Plugin archive not found: {target_zip}")

@@ -11,9 +11,9 @@ import threading
 import time
 from typing import Any
 
-from nulz.model import FrameRecord
-from nulz.transport.base import (
+from nulz_studio_sdk import (
     DiscoveredDevice,
+    FrameRecord,
     TransportCapabilities,
     TransportConfig,
     TransportConnection,

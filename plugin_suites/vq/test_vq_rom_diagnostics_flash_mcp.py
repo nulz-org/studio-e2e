@@ -113,7 +113,7 @@ from nulz.flashing.types import FlashPolicy, expected_confirmation_token
 from nulz.plugins.builtins import create_plugin_host
 from nulz.plugins.host_discovery import load_dir_plugin
 from nulz.rom.defs import load_definition_pack
-from nulz.sdk import TransportConfig
+from nulz_studio_sdk import TransportConfig
 from lab.virtual_ecu.client import VirtualEcuControlClient
 
 vq_dir = Path(sys.argv[1])

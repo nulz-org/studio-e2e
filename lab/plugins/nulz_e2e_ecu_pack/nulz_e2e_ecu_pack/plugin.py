@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from nulz.plugins.api import AxisBindingRule, PluginManifest
+from nulz_studio_sdk import AxisBindingRule, PluginManifest
 
 from .providers import (
     E2EDiagnosticsExtension,
@@ -16,7 +16,7 @@ from .providers import (
 from .transports import VirtualCanTransportProvider, VirtualKlineTransportProvider
 
 if TYPE_CHECKING:
-    from nulz.plugins.host import PluginContext
+    from nulz_studio_sdk import PluginContext
 
 PLUGIN_ID = "nulz.e2e.ecu_pack"
 PLUGIN_NAME = "nulz E2E Virtual ECU Pack"

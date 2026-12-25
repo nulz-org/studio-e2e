@@ -7,19 +7,104 @@ and ``verify_plugin_contract()`` succeed without PySide6 installed.
 from __future__ import annotations
 
 import contextlib
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
-from nulz.plugins.api import PluginManifest
+from nulz_studio_sdk import PluginManifest
 
 from . import PLUGIN_API_VERSION, PLUGIN_ID, PLUGIN_NAME, PLUGIN_VERSION
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from PySide6.QtWidgets import QWidget
+    from PySide6.QtGui import QColor
+    from PySide6.QtWidgets import QColorDialog, QFileDialog, QWidget
 
     class _PluginContext(Protocol):
         window: QWidget
+
+
+@dataclass(frozen=True)
+class _NonNativeDialogService:
+    """Toolkit-free-at-import non-native DialogService over Qt file and color dialogs."""
+
+    file_dialog_cls: type[QFileDialog]
+    color_dialog_cls: type[QColorDialog]
+    native: bool = False
+
+    def open_file(
+        self,
+        parent: QWidget | None,
+        caption: str,
+        start_dir: str = "",
+        name_filter: str = "",
+    ) -> tuple[str, str]:
+        return self.file_dialog_cls.getOpenFileName(
+            parent,
+            caption,
+            start_dir,
+            name_filter,
+            options=self.file_dialog_cls.Option.DontUseNativeDialog,
+        )
+
+    def open_files(
+        self,
+        parent: QWidget | None,
+        caption: str,
+        start_dir: str = "",
+        name_filter: str = "",
+    ) -> tuple[list[str], str]:
+        return self.file_dialog_cls.getOpenFileNames(
+            parent,
+            caption,
+            start_dir,
+            name_filter,
+            options=self.file_dialog_cls.Option.DontUseNativeDialog,
+        )
+
+    def save_file(
+        self,
+        parent: QWidget | None,
+        caption: str,
+        start_dir: str = "",
+        name_filter: str = "",
+    ) -> tuple[str, str]:
+        return self.file_dialog_cls.getSaveFileName(
+            parent,
+            caption,
+            start_dir,
+            name_filter,
+            options=self.file_dialog_cls.Option.DontUseNativeDialog,
+        )
+
+    def select_directory(
+        self,
+        parent: QWidget | None,
+        caption: str,
+        start_dir: str = "",
+    ) -> str:
+        return self.file_dialog_cls.getExistingDirectory(
+            parent,
+            caption,
+            start_dir,
+            options=(
+                self.file_dialog_cls.Option.ShowDirsOnly
+                | self.file_dialog_cls.Option.DontUseNativeDialog
+            ),
+        )
+
+    def pick_color(
+        self,
+        initial: QColor,
+        parent: QWidget | None = None,
+        title: str = "",
+    ) -> QColor:
+        return self.color_dialog_cls.getColor(
+            initial,
+            parent,
+            title,
+            options=self.color_dialog_cls.ColorDialogOption.DontUseNativeDialog,
+        )
 
 
 def _wrap_undo(undo_fn: Callable[..., object]) -> Callable[[], None]:
@@ -32,15 +117,15 @@ def _wrap_undo(undo_fn: Callable[..., object]) -> Callable[[], None]:
 def _install_non_native_dialogs(
     ctx: _PluginContext,
     window: QWidget,
-    dialog_cls: type[Any],
+    dialog_service: _NonNativeDialogService,
 ) -> tuple[Callable[[], None] | None, object | None, object | None]:
     ctx_override_fn = getattr(ctx, "override_services", None)
     win_override_fn = getattr(window, "override_services", None)
     if callable(ctx_override_fn) and callable(win_override_fn):
-        undo_raw = ctx_override_fn(dialogs=dialog_cls(native=False))
+        undo_raw = ctx_override_fn(dialogs=dialog_service)
         return (_wrap_undo(undo_raw) if callable(undo_raw) else None), None, None
     if callable(win_override_fn):
-        undo_raw = win_override_fn(dialogs=dialog_cls(native=False))
+        undo_raw = win_override_fn(dialogs=dialog_service)
         return (_wrap_undo(undo_raw) if callable(undo_raw) else None), None, None
 
     configure_services = getattr(window, "configure_services", None)
@@ -51,9 +136,8 @@ def _install_non_native_dialogs(
         and callable(getattr(current_services, "with_overrides", None))
     ):
         prev_dialogs = current_services.dialogs
-        applied_dialogs = dialog_cls(native=False)
-        configure_services(current_services.with_overrides(dialogs=applied_dialogs))
-        return None, prev_dialogs, applied_dialogs
+        configure_services(current_services.with_overrides(dialogs=dialog_service))
+        return None, prev_dialogs, dialog_service
     return None, None, None
 
 
@@ -125,8 +209,8 @@ class E2EBridgePlugin:
             self._controller.stop()
             self._controller = None
 
-        from nulz.qt_ui.services import QtDialogService  # noqa: PLC0415
         from PySide6.QtCore import QCoreApplication, Qt  # noqa: PLC0415
+        from PySide6.QtWidgets import QColorDialog, QFileDialog  # noqa: PLC0415
 
         from .rpc_server import BridgeServerController  # noqa: PLC0415
 
@@ -167,8 +251,12 @@ class E2EBridgePlugin:
         self._cleanup = _cleanup
 
         try:
+            non_native_dialogs = _NonNativeDialogService(
+                file_dialog_cls=QFileDialog,
+                color_dialog_cls=QColorDialog,
+            )
             undo_services, prev_dialogs, applied_dialogs = _install_non_native_dialogs(
-                ctx, window, QtDialogService
+                ctx, window, non_native_dialogs
             )
             controller = BridgeServerController(window)
             self._controller = controller

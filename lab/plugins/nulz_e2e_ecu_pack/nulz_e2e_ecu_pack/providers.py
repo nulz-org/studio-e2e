@@ -6,17 +6,14 @@ import hashlib
 import threading
 from typing import TYPE_CHECKING, Any
 
-from nulz.diagnostics import DiagnosticTargetSpec
-from nulz.flashing.types import FlashCapabilities
-from nulz.plugins.api_providers import DiagnosticsExtensionProvider
 from nulz.plugins.flashers.uds_flash import UdsFlashConfig, UdsFlashProvider
-from nulz.rom.checksum_core import (
+from nulz.rom.checksum_core import recalculate_checksums, verify_checksums
+from nulz_studio_sdk import (
     ChecksumError,
     ChecksumReport,
-    recalculate_checksums,
-    verify_checksums,
-)
-from nulz.rom.live_tuning import (
+    DiagnosticsExtensionProvider,
+    DiagnosticTargetSpec,
+    FlashCapabilities,
     LiveAllocationItem,
     LiveResourceUsage,
     LiveSyncState,
@@ -28,9 +25,10 @@ from nulz.rom.live_tuning import (
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from nulz.rom.codec import Transaction
-    from nulz.rom.engine import RomSession
-    from nulz.rom.models import RomDefinition, TableDef
+    from nulz.rom.models import RomDefinition
+    from nulz_studio_sdk import RomSessionProtocol as RomSession
+    from nulz_studio_sdk import TableDefProtocol as TableDef
+    from nulz_studio_sdk import Transaction
 
 E2E_ROM_ID = "E2E_SYNTH_8K"
 E2E_ROM_SIZE = 0x2000

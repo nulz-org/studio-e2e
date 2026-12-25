@@ -37,8 +37,7 @@ def test_bridge_plugin_contract_and_toolkit_free_core_load(
         [
             "import json, sys",
             "from pathlib import Path",
-            "from nulz.plugins.host import PluginHost",
-            "from nulz.plugins.sdk import verify_plugin_contract",
+            "from nulz_studio_sdk import PluginHost, verify_plugin_contract",
             f"plugins_dir = Path({str(BRIDGE_PLUGIN_DIR)!r})",
             f"plugin_dir = Path({str(plugin_dir)!r})",
             f"plugin_id = {BRIDGE_PLUGIN_ID!r}",

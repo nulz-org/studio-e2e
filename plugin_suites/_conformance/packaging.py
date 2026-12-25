@@ -300,7 +300,7 @@ def build_synthetic_conformance_plugin(
     plugin_source = (
         '"""Synthetic multi-capability Plugin API v1.0 conformance reference plugin."""\n\n'
         "from __future__ import annotations\nfrom typing import Any\n"
-        "from nulz.plugins.api import EventRule, EventRuleProvider, PluginManifest\n\n\n"
+        "from nulz_studio_sdk import EventRule, EventRuleProvider, PluginManifest\n\n\n"
         "class _NoopEventRule(EventRule):\n"
         f'    rule_id = {json.dumps(rule_id)}\n    event_kinds = ("Alert",)\n'
         "    def reset(self) -> None: return None\n"

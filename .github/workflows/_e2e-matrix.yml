@@ -129,6 +129,11 @@ jobs:
           uv pip install --no-config --python studio/tmp/qt-test-env/bin/python \
             --require-hashes --no-deps --only-binary :all: \
             -r "${RUNNER_TEMP}/pyserial.lock"
+          if [[ -d studio/packages/nulz-studio-sdk ]]; then
+            uv pip install --no-config --python studio/tmp/qt-test-env/bin/python \
+              --no-deps ./studio/packages/nulz-studio-sdk
+            uv pip check --no-config --python studio/tmp/qt-test-env/bin/python
+          fi
       - name: Sync locked studio environment for USB driver stubs
         working-directory: studio
         run: uv sync --frozen
@@ -598,6 +603,11 @@ jobs:
           uv pip install --no-config --python studio/tmp/qt-test-env/bin/python \
             --require-hashes --no-deps --only-binary :all: \
             -r "${RUNNER_TEMP}/pyserial.lock"
+          if [[ -d studio/packages/nulz-studio-sdk ]]; then
+            uv pip install --no-config --python studio/tmp/qt-test-env/bin/python \
+              --no-deps ./studio/packages/nulz-studio-sdk
+            uv pip check --no-config --python studio/tmp/qt-test-env/bin/python
+          fi
       - name: Sync locked studio-e2e environment
         working-directory: studio-e2e
         run: uv sync --frozen
