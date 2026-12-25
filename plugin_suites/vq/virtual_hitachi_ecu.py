@@ -15,9 +15,12 @@ from lab.virtual_ecu.isotp import IsoTpEcuLink
 
 from .vq_rom_fixture import (
     CAL_END,
+    CODE_START,
+    EMBEDDED_ROM_ID_START,
     FEISTEL_KEY_OFFSET,
     LOW_ROM_END,
     SEC27_A_OFFSET,
+    TAIL_MAGIC_FROM_END,
     TRANSFER_BLOCK_SIZE,
     VQ_CHECKSUM_LAYOUTS,
     build_tcm_mpc555_synthetic_rom,
@@ -438,10 +441,18 @@ class VirtualHitachiVqCore:
             return bytes((0x50, sub))
         return self._nrc(0x10, 0x12)
 
+    def _active_ecu_part_and_cal_id(self) -> tuple[bytes, str]:
+        embedded = bytes(self.state.rom[EMBEDDED_ROM_ID_START : EMBEDDED_ROM_ID_START + 6])
+        for cal_id, layout in VQ_CHECKSUM_LAYOUTS.items():
+            if embedded == layout.ecu_id:
+                return layout.ecu_id + b"00000", cal_id
+        layout = VQ_CHECKSUM_LAYOUTS[self.state.cal_id.strip().upper()]
+        return layout.ecu_id + b"00000", self.state.cal_id
+
     def _handle_ecm_21(self, lid: int) -> bytes:
-        part = VQ_CHECKSUM_LAYOUTS[self.state.cal_id.strip().upper()].ecu_id + b"00000"
+        part, active_cal = self._active_ecu_part_and_cal_id()
         f1 = bytes(self.state.rom[0x6F18 : 0x6F18 + 24])
-        cal_rec = _build_cal_id_record(self.state.cal_id)
+        cal_rec = _build_cal_id_record(active_cal)
         table = {
             0x10: b"\x61\x10" + part,
             0x81: b"\x61\x81" + (b"\x00" * 19),
@@ -664,6 +675,8 @@ class VirtualHitachiVqCore:
             "set_dtcs": self._cmd_set_dtcs,
             "set_fault": self._cmd_set_fault,
             "read_flash_slice": self._cmd_read_flash_slice,
+            "patch_flash_bytes": self._cmd_patch_flash_bytes,
+            "set_bootloader_mode": self._cmd_set_bootloader_mode,
             "get_stats": lambda _m: {"ok": True, **self.snapshot()},
         }
         handler = handlers.get(cmd.strip().lower())
@@ -710,6 +723,39 @@ class VirtualHitachiVqCore:
             raise ValueError(f"flash slice [0x{addr:X}, 0x{addr + size:X}) out of bounds")
         chunk = bytes(self.state.rom[addr : addr + size])
         return {"ok": True, "addr": addr, "size": size, "data_hex": chunk.hex().upper()}
+
+    def _cmd_patch_flash_bytes(self, msg: dict[str, Any]) -> dict[str, Any]:
+        addr = int(msg["addr"])
+        data = bytes.fromhex(str(msg["data_hex"]))
+        if addr < 0 or addr + len(data) > len(self.state.rom):
+            raise ValueError(f"flash patch [0x{addr:X}, 0x{addr + len(data):X}) out of bounds")
+        self.state.rom[addr : addr + len(data)] = data
+        comp_addr = msg.get("compensate_sum16_b_addr")
+        if comp_addr is not None:
+            c_addr = int(comp_addr)
+            if c_addr < CODE_START + 2 or c_addr + 2 > len(self.state.rom) or (c_addr % 2) != 0:
+                raise ValueError(f"invalid compensate_sum16_b_addr: 0x{c_addr:X}")
+            status = verify_dual_sum16(self.state.rom)
+            diff_u16 = (status.code_stored - status.code_calculated) & 0xFFFF
+            orig_word = struct.unpack_from(">H", self.state.rom, c_addr)[0]
+            struct.pack_into(">H", self.state.rom, c_addr, (orig_word + diff_u16) & 0xFFFF)
+        elif msg.get("recalc_sum16_b"):
+            struct.pack_into(
+                ">H", self.state.rom, CODE_START, verify_dual_sum16(self.state.rom).code_calculated
+            )
+        return {"ok": True, "addr": addr, "size": len(data)}
+
+    def _cmd_set_bootloader_mode(self, msg: dict[str, Any]) -> dict[str, Any]:
+        st = self.state
+        in_bl = bool(msg.get("in_bootloader", True))
+        if in_bl:
+            tail_off = len(st.rom) - TAIL_MAGIC_FROM_END
+            st.rom[tail_off : tail_off + 4] = b"\xff\xff\xff\xff"
+            st.rom[len(st.rom) - 0x80] = 0xFF
+            self._power_on_reset()
+        else:
+            st.in_bootloader = False
+        return {"ok": True, "in_bootloader": st.in_bootloader}
 
     def snapshot(self) -> dict[str, Any]:
         """Return diagnostic summary of the simulated ECM and TCM state."""

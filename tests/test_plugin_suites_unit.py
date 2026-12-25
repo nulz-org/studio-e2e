@@ -415,6 +415,12 @@ def test_vq_rom_fixture_crypto_and_checksums() -> None:
     assert all(dom.ok for dom in jk_report.domains)
     assert verify_dual_sum16(jk08a).ok is True
 
+    jk78c = build_vq_synthetic_rom("JK78C", key32=0x7B793BF7, a_6f2e=0x2345, c_ners=0x6789)
+    assert len(jk78c) == SH7058_ROM_SIZE
+    assert jk78c[0x8205:0x820A] == b"JK78C"
+    assert verify_vq_rom_checksums(jk78c, "JK78C").valid is True
+    assert verify_dual_sum16(jk78c).ok is True
+
     mutated = bytearray(jk08a)
     mutated[0x09000] ^= 0x55
     bad_report = verify_vq_rom_checksums(mutated, "JK08A")
@@ -765,3 +771,42 @@ def test_virtual_ecu_server_core_control_boundary() -> None:
         assert raw_default_resps[1]["ok"] is True
     finally:
         default_server.stop()
+
+
+def test_virtual_hitachi_ecu_dynamic_rom_id_patch_and_bootloader_controls() -> None:
+    server = VirtualHitachiServer(
+        host="127.0.0.1",
+        port=0,
+        broadcast_hz=0.0,
+        cal_id="JK08A",
+    )
+    server.start()
+    try:
+        host, port = server.address
+        with (
+            VirtualEcuControlClient(host, port) as ctrl,
+            VirtualEcuCanLink(host, port) as can,
+        ):
+            assert _isotp_exchange(can, ECM_TX_CAN_ID, ECM_RX_CAN_ID, b"\x21\x10") == (
+                b"\x61\x101JK08A00000"
+            )
+            # Patch embedded ROM ID and MSCF header with SUM16_B recalculation.
+            ctrl.command("patch_flash_bytes", addr=0x08204, data_hex=b"1JK78C".hex())
+            assert _isotp_exchange(can, ECM_TX_CAN_ID, ECM_RX_CAN_ID, b"\x21\x10") == (
+                b"\x61\x101JK78C00000"
+            )
+            orig_sum16_b = bytes(server.core.state.rom[0x020000:0x020002])
+            ctrl.command(
+                "patch_flash_bytes",
+                addr=0x0D6800,
+                data_hex=b"MSCF".hex(),
+                compensate_sum16_b_addr=0x040000,
+            )
+            assert verify_dual_sum16(server.core.state.rom).code_ok is True
+            assert bytes(server.core.state.rom[0x020000:0x020002]) == orig_sum16_b
+
+            bl_resp = ctrl.command("set_bootloader_mode", in_bootloader=True)
+            assert bl_resp["in_bootloader"] is True
+            assert server.core.state.in_bootloader is True
+    finally:
+        server.stop()
