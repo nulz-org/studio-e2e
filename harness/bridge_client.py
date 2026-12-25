@@ -639,3 +639,30 @@ class BridgeClient:
             async_dispatch=async_dispatch,
             timeout=timeout,
         )
+
+    # ------------------------------------------------------------------
+    # External sensors
+    # ------------------------------------------------------------------
+
+    def attach_external_sensor(
+        self,
+        interface: str,
+        channel: str = "",
+        *,
+        sensor_id: str | None = None,
+        bitrate: int = 500_000,
+        options: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "interface": interface,
+            "channel": channel,
+            "bitrate": int(bitrate),
+        }
+        if sensor_id is not None:
+            params["sensor_id"] = sensor_id
+        if options is not None:
+            params["options"] = dict(options)
+        return self.call("attach_external_sensor", params)
+
+    def detach_external_sensor(self, sensor_id: str) -> dict[str, Any]:
+        return self.call("detach_external_sensor", {"sensor_id": sensor_id})

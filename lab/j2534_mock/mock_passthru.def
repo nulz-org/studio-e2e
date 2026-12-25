@@ -1,0 +1,12 @@
+LIBRARY mock_passthru_x86
+EXPORTS
+    PassThruOpen
+    PassThruClose
+    PassThruConnect
+    PassThruDisconnect
+    PassThruReadMsgs
+    PassThruWriteMsgs
+    PassThruStartMsgFilter
+    PassThruStopMsgFilter
+    PassThruIoctl
+    PassThruGetLastError
