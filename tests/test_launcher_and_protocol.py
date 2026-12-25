@@ -116,6 +116,9 @@ def test_build_isolated_env_isolates_paths_and_flags(tmp_path: Path) -> None:
         "PYTHONPATH": str(other_py),
         "NULZ_MCP_URL": "http://127.0.0.1:47821",
         "NULZ_MCP_TOKEN": "should-not-leak",
+        "NULZ_ROM_DEFS_PATH": "/host/rom/defs",
+        "NULZ_VERSION": "9.9.9",
+        "NULZ_E2E_WAIT_PLUGINS": "1",
         NON_NATIVE_DIALOGS_ENV: "1",
     }
 
@@ -125,7 +128,7 @@ def test_build_isolated_env_isolates_paths_and_flags(tmp_path: Path) -> None:
         non_native_dialogs=True,
         qpa_platform="offscreen",
         studio_dir=studio_dir,
-        extra_env={"CUSTOM_FLAG": "yes"},
+        extra_env={"CUSTOM_FLAG": "yes", "NULZ_E2E_WAIT_PLUGINS": "0"},
         base_env=base_env,
     )
     assert env["HOME"] == str(case_dir / "home")
@@ -140,9 +143,12 @@ def test_build_isolated_env_isolates_paths_and_flags(tmp_path: Path) -> None:
     assert env["QT_QPA_PLATFORM"] == "offscreen"
     assert env["PYTHONUNBUFFERED"] == "1"
     assert env["CUSTOM_FLAG"] == "yes"
+    assert env["NULZ_E2E_WAIT_PLUGINS"] == "0"
     assert env["PYTHONPATH"] == f"{studio_dir}{os.pathsep}{other_py}"
     assert "NULZ_MCP_URL" not in env
     assert "NULZ_MCP_TOKEN" not in env
+    assert "NULZ_ROM_DEFS_PATH" not in env
+    assert "NULZ_VERSION" not in env
 
     native_env = build_isolated_env(
         case_dir,
@@ -153,6 +159,9 @@ def test_build_isolated_env_isolates_paths_and_flags(tmp_path: Path) -> None:
         base_env=base_env,
     )
     assert NON_NATIVE_DIALOGS_ENV not in native_env
+    assert "NULZ_E2E_WAIT_PLUGINS" not in native_env
+    assert "NULZ_ROM_DEFS_PATH" not in native_env
+    assert "NULZ_VERSION" not in native_env
     assert "QT_QPA_PLATFORM" not in native_env
 
 
@@ -268,6 +277,75 @@ def test_bridge_client_rpc_success_error_and_async_dispatch(tmp_path: Path) -> N
         assert tab_res["echo"]["locator"] == DEFAULT_TAB_BAR_LOCATOR
         assert tab_res["echo"]["text"] == "Log"
 
+        dbc_path = tmp_path / "sample.dbc"
+        dlg_res = client.dialog_action(
+            "set_file",
+            button="Open",
+            file_path=dbc_path,
+            color="#ff2288",
+            accept=True,
+            locator={"e2e_id": "dialog.file"},
+            async_dispatch=True,
+        )
+        assert dlg_res["echo"] == {
+            "action": "set_file",
+            "button": "Open",
+            "file_path": str(dbc_path),
+            "color": "#ff2288",
+            "accept": True,
+            "locator": {"e2e_id": "dialog.file"},
+        }
+
+        list_res = client.select_list_item(
+            {"e2e_id": "dialog.channels.tree"},
+            text_contains="RPM",
+            user_data="eng.rpm",
+            column=2,
+            double_click=True,
+            expand=False,
+            async_dispatch=True,
+        )
+        assert list_res["echo"] == {
+            "locator": {"e2e_id": "dialog.channels.tree"},
+            "column": 2,
+            "click": True,
+            "double_click": True,
+            "expand": False,
+            "text_contains": "RPM",
+            "user_data": "eng.rpm",
+        }
+
+        combo_res = client.select_combo(
+            {"e2e_id": "combo"},
+            data=None,
+            emit_activated=False,
+        )
+        assert combo_res["echo"] == {
+            "locator": {"e2e_id": "combo"},
+            "emit_activated": False,
+            "data": None,
+        }
+
+        drag_res = client.mouse_drag(
+            {"e2e_id": "split.main"},
+            dx=24,
+            dy=-4,
+            splitter_handle_index=1,
+        )
+        assert drag_res["echo"]["splitter_handle_index"] == 1
+        assert drag_res["echo"]["dx"] == 24
+        assert drag_res["echo"]["dy"] == -4
+
+        act_res = client.trigger_action(e2e_id="menu.file.save", strict=True, force=True)
+        assert act_res["echo"] == {
+            "e2e_id": "menu.file.save",
+            "strict": True,
+            "force": True,
+        }
+
+        close_res = client.close_window(force=True, async_dispatch=True)
+        assert close_res["echo"] == {"force": True}
+
         shot_path = tmp_path / "shots" / "cap.png"
         client.screenshot(output_path=shot_path)
         assert shot_path.read_bytes() == png_bytes
@@ -282,12 +360,23 @@ def test_bridge_client_rpc_success_error_and_async_dispatch(tmp_path: Path) -> N
             click_req = next(r for r in server.requests if r["method"] == "click")
             assert click_req["async_dispatch"] is True
             assert click_req["token"] == "secret-token"
+            assert click_req["timeout_s"] == 5.0
             tab_req = next(r for r in server.requests if r["method"] == "click_tab")
             assert tab_req["async_dispatch"] is True
+            assert tab_req["timeout_s"] == 5.0
+            dlg_req = next(r for r in server.requests if r["method"] == "dialog_action")
+            assert dlg_req["async_dispatch"] is True
+            assert dlg_req["timeout_s"] == 5.0
+            list_req = next(r for r in server.requests if r["method"] == "select_list_item")
+            assert list_req["async_dispatch"] is True
+            close_req = next(r for r in server.requests if r["method"] == "close_window")
+            assert close_req["async_dispatch"] is True
+            assert close_req["timeout_s"] == 5.0
+            assert all(r["timeout_s"] == 5.0 for r in server.requests)
 
-        with pytest.raises(ValueError, match="text or index"):
+        with pytest.raises(ValueError, match="text, index, or data"):
             client.select_combo({"e2e_id": "combo"})
-        with pytest.raises(ValueError, match="text or row"):
+        with pytest.raises(ValueError, match="text, text_contains, row, or user_data"):
             client.select_list_item({"e2e_id": "list"})
         with pytest.raises(ValueError, match="e2e_id, action_key, or text"):
             client.trigger_action()
@@ -479,3 +568,46 @@ def test_mcp_http_client_and_stdio_client(tmp_path: Path) -> None:
         t0 = time.monotonic()
         assert proc.request("ping") == {"echo": "ping"}
         assert time.monotonic() - t0 < 3.0
+
+
+def test_mcp_stdio_skips_notifications_and_raises_null_id_error(tmp_path: Path) -> None:
+    fake_notif = tmp_path / "fake_stdio_notif.py"
+    fake_notif.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "for line in sys.stdin:",
+                "    msg = json.loads(line)",
+                "    notif = {'jsonrpc': '2.0', 'method': 'notifications/message', 'params': {'level': 'info'}}",
+                "    null_frame = {'jsonrpc': '2.0', 'id': None, 'result': {'ignored': True}}",
+                "    resp = {'jsonrpc': '2.0', 'id': msg['id'], 'result': {'echo': msg['method']}}",
+                "    for frame in (notif, null_frame, resp):",
+                "        sys.stdout.write(json.dumps(frame) + '\\n')",
+                "    sys.stdout.flush()",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with McpStdioClient([sys.executable, str(fake_notif)], timeout=5.0) as proc:
+        assert proc.request("ping") == {"echo": "ping"}
+
+    fake_err = tmp_path / "fake_stdio_err.py"
+    fake_err.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "for line in sys.stdin:",
+                "    _ = json.loads(line)",
+                "    resp = {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32700, 'message': 'Parse error'}}",
+                "    sys.stdout.write(json.dumps(resp) + '\\n')",
+                "    sys.stdout.flush()",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with McpStdioClient([sys.executable, str(fake_err)], timeout=5.0) as proc:
+        with pytest.raises(McpError, match="Parse error") as err_info:
+            proc.request("ping")
+        assert err_info.value.code == -32700

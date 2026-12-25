@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QBuffer, QIODevice, Qt
+from PySide6.QtCore import QBuffer, QEventLoop, QIODevice, Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QLineEdit,
     QListWidget,
+    QMenu,
     QPlainTextEdit,
     QTableWidget,
     QTextEdit,
@@ -31,16 +33,42 @@ from PySide6.QtWidgets import (
 from . import input_synth
 from .locators import (
     BridgeError,
+    _is_alive,
     _strip_mnemonic,
     dump_tree,
-    find_action,
+    find_action_with_origin,
     find_widgets,
     rect_to_dict,
     resolve_widget,
     widget_info,
 )
 
-ActionHandler = Callable[[Any, dict[str, Any]], dict[str, Any]]
+
+class DeferredAction:
+    """Result payload paired with a GUI-thread callable to run after the RPC reply."""
+
+    def __init__(self, result: dict[str, Any], trigger: Callable[[], None]) -> None:
+        self.result = result
+        self.trigger = trigger
+
+
+ActionResult = dict[str, Any] | DeferredAction
+ActionHandler = Callable[..., ActionResult]
+
+_ASYNC_METHODS = frozenset(
+    {
+        "click",
+        "double_click",
+        "right_click",
+        "click_tab",
+        "key_press",
+        "select_list_item",
+        "dialog_action",
+        "drag_drop_mime",
+        "trigger_action",
+        "close_window",
+    }
+)
 
 
 def _extract_locator(params: dict[str, Any], key: str = "locator") -> dict[str, Any]:
@@ -62,6 +90,8 @@ def _extract_locator(params: dict[str, Any], key: str = "locator") -> dict[str, 
                     "visible_only",
                     "index",
                     "strict",
+                    "within",
+                    "properties",
                 }
             }
         raise BridgeError("BAD_REQUEST", f"missing required parameter {key!r}")
@@ -179,8 +209,16 @@ def _handle_dump_tree(win: Any, params: dict[str, Any]) -> dict[str, Any]:
 
 def _handle_query(win: Any, params: dict[str, Any]) -> dict[str, Any]:
     locator = _extract_locator(params)
+    limit = params.get("limit")
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
+        raise BridgeError("BAD_REQUEST", f"query 'limit' must be a positive integer, got {limit!r}")
     matches = find_widgets(win, locator)
-    return {"matches": [widget_info(w) for w in matches], "count": len(matches)}
+    sliced = matches[:limit] if limit is not None else matches
+    return {
+        "matches": [widget_info(w) for w in sliced],
+        "count": len(matches),
+        "truncated": len(matches) > len(sliced),
+    }
 
 
 def _handle_get_widget_info(win: Any, params: dict[str, Any]) -> dict[str, Any]:
@@ -188,9 +226,14 @@ def _handle_get_widget_info(win: Any, params: dict[str, Any]) -> dict[str, Any]:
     return widget_info(widget)
 
 
-def _handle_click(win: Any, params: dict[str, Any]) -> dict[str, Any]:
+def _handle_click(
+    win: Any,
+    params: dict[str, Any],
+    *,
+    async_dispatch: bool = False,
+) -> ActionResult:
     widget = resolve_widget(win, _extract_locator(params))
-    target = input_synth.click(
+    target, dispatch = input_synth.prepare_click(
         widget,
         pos=params.get("pos"),
         button=str(params.get("button", "left")),
@@ -198,31 +241,55 @@ def _handle_click(win: Any, params: dict[str, Any]) -> dict[str, Any]:
         resolve_child=bool(params.get("resolve_child", True)),
         splitter_handle_index=params.get("splitter_handle_index"),
     )
-    return {"clicked": True, "widget": widget_info(target)}
+    info = widget_info(target)
+    if async_dispatch:
+        return DeferredAction({"dispatched": True, "clicked": True, "widget": info}, dispatch)
+    dispatch()
+    return {"clicked": True, "widget": widget_info(target) if _is_alive(target) else info}
 
 
-def _handle_double_click(win: Any, params: dict[str, Any]) -> dict[str, Any]:
+def _handle_double_click(
+    win: Any,
+    params: dict[str, Any],
+    *,
+    async_dispatch: bool = False,
+) -> ActionResult:
     widget = resolve_widget(win, _extract_locator(params))
-    target = input_synth.double_click(
+    target, dispatch = input_synth.prepare_double_click(
         widget,
         pos=params.get("pos"),
         button=str(params.get("button", "left")),
         modifiers=tuple(params.get("modifiers") or ()),
         resolve_child=bool(params.get("resolve_child", True)),
     )
-    return {"double_clicked": True, "widget": widget_info(target)}
+    info = widget_info(target)
+    if async_dispatch:
+        return DeferredAction(
+            {"dispatched": True, "double_clicked": True, "widget": info}, dispatch
+        )
+    dispatch()
+    return {"double_clicked": True, "widget": widget_info(target) if _is_alive(target) else info}
 
 
-def _handle_right_click(win: Any, params: dict[str, Any]) -> dict[str, Any]:
+def _handle_right_click(
+    win: Any,
+    params: dict[str, Any],
+    *,
+    async_dispatch: bool = False,
+) -> ActionResult:
     widget = resolve_widget(win, _extract_locator(params))
-    target = input_synth.right_click(
+    target, dispatch = input_synth.prepare_right_click(
         widget,
         pos=params.get("pos"),
         modifiers=tuple(params.get("modifiers") or ()),
         context_menu=bool(params.get("context_menu", True)),
         resolve_child=bool(params.get("resolve_child", True)),
     )
-    return {"right_clicked": True, "widget": widget_info(target)}
+    info = widget_info(target)
+    if async_dispatch:
+        return DeferredAction({"dispatched": True, "right_clicked": True, "widget": info}, dispatch)
+    dispatch()
+    return {"right_clicked": True, "widget": widget_info(target) if _is_alive(target) else info}
 
 
 def _handle_hover(win: Any, params: dict[str, Any]) -> dict[str, Any]:
@@ -241,7 +308,12 @@ def _handle_leave(win: Any, params: dict[str, Any]) -> dict[str, Any]:
     return {"left": left is not None}
 
 
-def _handle_key_press(win: Any, params: dict[str, Any]) -> dict[str, Any]:
+def _handle_key_press(
+    win: Any,
+    params: dict[str, Any],
+    *,
+    async_dispatch: bool = False,
+) -> ActionResult:
     if "key" not in params:
         raise BridgeError("BAD_REQUEST", "key_press requires 'key'")
     widget = (
@@ -249,13 +321,17 @@ def _handle_key_press(win: Any, params: dict[str, Any]) -> dict[str, Any]:
         if params.get("locator") is not None
         else (QApplication.focusWidget() or win)
     )
-    target = input_synth.key_press(
+    target, dispatch = input_synth.prepare_key_press(
         str(params["key"]),
         modifiers=tuple(params.get("modifiers") or ()),
         widget=widget,
         text=str(params.get("text", "")),
     )
-    return {"pressed": True, "widget": widget_info(target)}
+    info = widget_info(target)
+    if async_dispatch:
+        return DeferredAction({"dispatched": True, "pressed": True, "widget": info}, dispatch)
+    dispatch()
+    return {"pressed": True, "widget": widget_info(target) if _is_alive(target) else info}
 
 
 def _handle_type_text(win: Any, params: dict[str, Any]) -> dict[str, Any]:
@@ -349,7 +425,10 @@ def _iter_tree_items(tree: QTreeWidget) -> list[QTreeWidgetItem]:
     return items
 
 
-def _select_qlist_item(widget: QListWidget, params: dict[str, Any]) -> dict[str, Any]:
+def _prepare_qlist_item(
+    widget: QListWidget,
+    params: dict[str, Any],
+) -> tuple[dict[str, Any], Callable[[], None]]:
     row = -1
     raw_idx = params.get("index") if params.get("index") is not None else params.get("row")
     if raw_idx is not None:
@@ -378,33 +457,45 @@ def _select_qlist_item(widget: QListWidget, params: dict[str, Any]) -> dict[str,
         raise BridgeError("BAD_REQUEST", "select_list_item requires index, text, or text_contains")
 
     item = widget.item(row)
-    widget.setCurrentRow(row)
-    if item is not None:
-        widget.scrollToItem(item)
-        if bool(params.get("double_click", False)):
-            rect = widget.visualItemRect(item)
-            if rect.isValid():
-                center = rect.center()
-                input_synth.double_click(
-                    widget.viewport(),
-                    pos={"x": center.x(), "y": center.y()},
-                    resolve_child=False,
-                )
-            else:
-                widget.itemDoubleClicked.emit(item)
-        elif bool(params.get("click", False)):
-            rect = widget.visualItemRect(item)
-            if rect.isValid():
-                center = rect.center()
-                input_synth.click(
-                    widget.viewport(),
-                    pos={"x": center.x(), "y": center.y()},
-                    resolve_child=False,
-                )
-    return {"index": row, "text": item.text() if item is not None else ""}
+    item_text = item.text() if item is not None else ""
+    do_double_click = bool(params.get("double_click", False))
+    do_click = bool(params.get("click", False))
+
+    def _dispatch() -> None:
+        if not _is_alive(widget):
+            return
+        cur_item = widget.item(row)
+        widget.setCurrentRow(row)
+        if cur_item is not None:
+            widget.scrollToItem(cur_item)
+            if do_double_click:
+                rect = widget.visualItemRect(cur_item)
+                if rect.isValid():
+                    center = rect.center()
+                    input_synth.double_click(
+                        widget.viewport(),
+                        pos={"x": center.x(), "y": center.y()},
+                        resolve_child=False,
+                    )
+                else:
+                    widget.itemDoubleClicked.emit(cur_item)
+            elif do_click:
+                rect = widget.visualItemRect(cur_item)
+                if rect.isValid():
+                    center = rect.center()
+                    input_synth.click(
+                        widget.viewport(),
+                        pos={"x": center.x(), "y": center.y()},
+                        resolve_child=False,
+                    )
+
+    return {"index": row, "text": item_text}, _dispatch
 
 
-def _select_qtree_item(widget: QTreeWidget, params: dict[str, Any]) -> dict[str, Any]:
+def _prepare_qtree_item(
+    widget: QTreeWidget,
+    params: dict[str, Any],
+) -> tuple[dict[str, Any], Callable[[], None]]:
     col = int(params.get("column", 0))
     all_items = _iter_tree_items(widget)
     target: QTreeWidgetItem | None = None
@@ -441,43 +532,51 @@ def _select_qtree_item(widget: QTreeWidget, params: dict[str, Any]) -> dict[str,
     if target is None:
         raise BridgeError("NOT_FOUND", "matching tree item not found")
 
-    if bool(params.get("expand", True)):
-        parent = target.parent()
-        while parent is not None:
-            parent.setExpanded(True)
-            parent = parent.parent()
-
-    widget.setCurrentItem(target)
-    widget.scrollToItem(target)
-    if bool(params.get("double_click", False)):
-        rect = widget.visualItemRect(target)
-        if rect.isValid():
-            center = rect.center()
-            input_synth.double_click(
-                widget.viewport(),
-                pos={"x": center.x(), "y": center.y()},
-                resolve_child=False,
-            )
-        else:
-            widget.itemDoubleClicked.emit(target, col)
-    elif bool(params.get("click", False)):
-        rect = widget.visualItemRect(target)
-        if rect.isValid():
-            center = rect.center()
-            input_synth.click(
-                widget.viewport(),
-                pos={"x": center.x(), "y": center.y()},
-                resolve_child=False,
-            )
-
+    item_text = target.text(col)
     raw_data = target.data(col, Qt.ItemDataRole.UserRole)
-    return {
-        "text": target.text(col),
-        "user_data": raw_data if isinstance(raw_data, (str, int, float, bool)) else None,
-    }
+    user_data = raw_data if isinstance(raw_data, (str, int, float, bool)) else None
+    do_expand = bool(params.get("expand", True))
+    do_double_click = bool(params.get("double_click", False))
+    do_click = bool(params.get("click", False))
+
+    def _dispatch() -> None:
+        if not _is_alive(widget):
+            return
+        if do_expand:
+            parent = target.parent()
+            while parent is not None:
+                parent.setExpanded(True)
+                parent = parent.parent()
+        widget.setCurrentItem(target)
+        widget.scrollToItem(target)
+        if do_double_click:
+            rect = widget.visualItemRect(target)
+            if rect.isValid():
+                center = rect.center()
+                input_synth.double_click(
+                    widget.viewport(),
+                    pos={"x": center.x(), "y": center.y()},
+                    resolve_child=False,
+                )
+            else:
+                widget.itemDoubleClicked.emit(target, col)
+        elif do_click:
+            rect = widget.visualItemRect(target)
+            if rect.isValid():
+                center = rect.center()
+                input_synth.click(
+                    widget.viewport(),
+                    pos={"x": center.x(), "y": center.y()},
+                    resolve_child=False,
+                )
+
+    return {"text": item_text, "user_data": user_data}, _dispatch
 
 
-def _select_qtable_row(widget: QTableWidget, params: dict[str, Any]) -> dict[str, Any]:
+def _prepare_qtable_row(
+    widget: QTableWidget,
+    params: dict[str, Any],
+) -> tuple[dict[str, Any], Callable[[], None]]:
     col = int(params.get("column", 0))
     raw_idx = params.get("index") if params.get("index") is not None else params.get("row")
     row = -1
@@ -509,46 +608,70 @@ def _select_qtable_row(widget: QTableWidget, params: dict[str, Any]) -> dict[str
     else:
         raise BridgeError("BAD_REQUEST", "select_list_item on QTableWidget requires row/index/text")
 
-    widget.selectRow(row)
-    widget.setCurrentCell(row, col)
     item = widget.item(row, col)
-    if item is not None:
-        widget.scrollToItem(item)
-        rect = widget.visualItemRect(item)
-        if rect.isValid():
-            center = rect.center()
-            if bool(params.get("double_click", False)):
-                input_synth.double_click(
-                    widget.viewport(),
-                    pos={"x": center.x(), "y": center.y()},
-                    resolve_child=False,
-                )
-            elif bool(params.get("click", False)):
-                input_synth.click(
-                    widget.viewport(),
-                    pos={"x": center.x(), "y": center.y()},
-                    resolve_child=False,
-                )
-    return {"row": row, "index": row, "text": item.text() if item is not None else ""}
+    item_text = item.text() if item is not None else ""
+    do_double_click = bool(params.get("double_click", False))
+    do_click = bool(params.get("click", False))
+
+    def _dispatch() -> None:
+        if not _is_alive(widget):
+            return
+        widget.selectRow(row)
+        widget.setCurrentCell(row, col)
+        cur_item = widget.item(row, col)
+        if cur_item is not None:
+            widget.scrollToItem(cur_item)
+            rect = widget.visualItemRect(cur_item)
+            if rect.isValid():
+                center = rect.center()
+                if do_double_click:
+                    input_synth.double_click(
+                        widget.viewport(),
+                        pos={"x": center.x(), "y": center.y()},
+                        resolve_child=False,
+                    )
+                elif do_click:
+                    input_synth.click(
+                        widget.viewport(),
+                        pos={"x": center.x(), "y": center.y()},
+                        resolve_child=False,
+                    )
+
+    return {"row": row, "index": row, "text": item_text}, _dispatch
 
 
-def _handle_select_list_item(win: Any, params: dict[str, Any]) -> dict[str, Any]:
+def _handle_select_list_item(
+    win: Any,
+    params: dict[str, Any],
+    *,
+    async_dispatch: bool = False,
+) -> ActionResult:
     widget = resolve_widget(win, _extract_locator(params))
     if isinstance(widget, QListWidget):
-        return _select_qlist_item(widget, params)
-    if isinstance(widget, QTreeWidget):
-        return _select_qtree_item(widget, params)
-    if isinstance(widget, QTableWidget):
-        return _select_qtable_row(widget, params)
-    raise BridgeError(
-        "BAD_REQUEST",
-        f"widget {type(widget).__name__} is not a QListWidget, QTableWidget, or QTreeWidget",
-    )
+        result, dispatch = _prepare_qlist_item(widget, params)
+    elif isinstance(widget, QTreeWidget):
+        result, dispatch = _prepare_qtree_item(widget, params)
+    elif isinstance(widget, QTableWidget):
+        result, dispatch = _prepare_qtable_row(widget, params)
+    else:
+        raise BridgeError(
+            "BAD_REQUEST",
+            f"widget {type(widget).__name__} is not a QListWidget, QTableWidget, or QTreeWidget",
+        )
+    if async_dispatch:
+        return DeferredAction({"dispatched": True, **result}, dispatch)
+    dispatch()
+    return result
 
 
-def _handle_click_tab(win: Any, params: dict[str, Any]) -> dict[str, Any]:
+def _handle_click_tab(
+    win: Any,
+    params: dict[str, Any],
+    *,
+    async_dispatch: bool = False,
+) -> ActionResult:
     widget = resolve_widget(win, _extract_locator(params))
-    return input_synth.click_tab(
+    result, dispatch = input_synth.prepare_click_tab(
         widget,
         index=params.get("index"),
         text=params.get("text"),
@@ -556,10 +679,37 @@ def _handle_click_tab(win: Any, params: dict[str, Any]) -> dict[str, Any]:
         double_click_tab=bool(params.get("double_click", False)),
         context_menu=bool(params.get("context_menu", False)),
     )
+    if async_dispatch:
+        return DeferredAction({"dispatched": True, **result}, dispatch)
+    dispatch()
+    return result
 
 
-def _handle_trigger_action(win: Any, params: dict[str, Any]) -> dict[str, Any]:
-    action = find_action(
+def _close_popup_chain(popup: QMenu | None) -> None:
+    cur: QWidget | None = popup
+    seen: set[int] = set()
+    while isinstance(cur, QMenu) and _is_alive(cur) and id(cur) not in seen:
+        seen.add(id(cur))
+        parent: QWidget | None = None
+        with contextlib.suppress(RuntimeError):
+            parent = cur.parentWidget()
+        with contextlib.suppress(RuntimeError):
+            cur.close()
+        cur = parent
+
+    active_popup = QApplication.activePopupWidget()
+    if isinstance(active_popup, QMenu) and _is_alive(active_popup):
+        with contextlib.suppress(RuntimeError):
+            active_popup.close()
+
+
+def _handle_trigger_action(
+    win: Any,
+    params: dict[str, Any],
+    *,
+    async_dispatch: bool = False,
+) -> ActionResult:
+    action, popup = find_action_with_origin(
         win,
         e2e_id=str(params["e2e_id"]) if params.get("e2e_id") is not None else None,
         action_key=str(params["action_key"]) if params.get("action_key") is not None else None,
@@ -568,16 +718,45 @@ def _handle_trigger_action(win: Any, params: dict[str, Any]) -> dict[str, Any]:
     )
     if not action.isEnabled() and not bool(params.get("force", False)):
         raise BridgeError("NOT_READY", f"action {action.text()!r} is disabled")
-    action.trigger()
+
+    action_text = action.text()
+    action_e2e = str(action.property("e2e_id") or "")
+    checkable = bool(action.isCheckable())
+    is_submenu = action.menu() is not None
+
+    def _do_trigger() -> None:
+        if popup is not None and not is_submenu:
+            _close_popup_chain(popup)
+        if _is_alive(action):
+            action.trigger()
+
+    if async_dispatch:
+        return DeferredAction(
+            {
+                "dispatched": True,
+                "triggered": True,
+                "text": action_text,
+                "e2e_id": action_e2e,
+            },
+            _do_trigger,
+        )
+
+    _do_trigger()
+    checked = bool(action.isChecked()) if checkable and _is_alive(action) else None
     return {
         "triggered": True,
-        "text": action.text(),
-        "e2e_id": str(action.property("e2e_id") or ""),
-        "checked": bool(action.isChecked()) if action.isCheckable() else None,
+        "text": action_text,
+        "e2e_id": action_e2e,
+        "checked": checked,
     }
 
 
-def _handle_drag_drop_mime(win: Any, params: dict[str, Any]) -> dict[str, Any]:
+def _handle_drag_drop_mime(
+    win: Any,
+    params: dict[str, Any],
+    *,
+    async_dispatch: bool = False,
+) -> ActionResult:
     if "target_locator" in params:
         target_loc = _extract_locator(params, "target_locator")
     elif "target" in params:
@@ -588,12 +767,18 @@ def _handle_drag_drop_mime(win: Any, params: dict[str, Any]) -> dict[str, Any]:
     mime_data = params.get("mime_data")
     if not isinstance(mime_data, dict):
         raise BridgeError("BAD_REQUEST", "drag_drop_mime requires 'mime_data' object")
-    return input_synth.drag_drop_mime(
+    eff_target, dispatch = input_synth.prepare_drag_drop_mime(
         target,
         mime_data,
         pos=params.get("pos"),
         action=str(params.get("action", "copy")),
     )
+    if async_dispatch:
+        return DeferredAction(
+            {"dispatched": True, "target": type(eff_target).__name__},
+            lambda: dispatch(),
+        )
+    return dispatch()
 
 
 def _handle_mouse_drag(win: Any, params: dict[str, Any]) -> dict[str, Any]:
@@ -655,19 +840,97 @@ def _handle_screenshot(win: Any, params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _handle_close_window(win: Any, params: dict[str, Any]) -> dict[str, Any]:
+def _close_active_popups_and_modals() -> None:
+    for _ in range(10):
+        popup = QApplication.activePopupWidget()
+        modal = QApplication.activeModalWidget()
+        popup_alive = popup is not None and _is_alive(popup)
+        modal_alive = modal is not None and _is_alive(modal)
+        if not popup_alive and not modal_alive:
+            break
+        if popup_alive and popup is not None:
+            with contextlib.suppress(RuntimeError):
+                popup.close()
+        if modal_alive and modal is not None:
+            with contextlib.suppress(RuntimeError):
+                if isinstance(modal, QDialog):
+                    modal.reject()
+                else:
+                    modal.close()
+        QApplication.processEvents()
+
+
+def _handle_close_window(
+    win: Any,
+    params: dict[str, Any],
+    *,
+    async_dispatch: bool = False,
+) -> ActionResult:
+    force = bool(params.get("force", False))
     target = resolve_widget(win, params["locator"]) if params.get("locator") is not None else win
+    info = widget_info(target)
+
+    if force:
+
+        def _force_close() -> None:
+            _close_active_popups_and_modals()
+            if target is win:
+                shutdown_fn = getattr(win, "shutdown", None)
+                if callable(shutdown_fn):
+                    shutdown_fn()
+                if _is_alive(win):
+                    with contextlib.suppress(RuntimeError):
+                        win.close()
+                app = QApplication.instance()
+                if app is not None:
+                    app.quit()
+            elif _is_alive(target) and target.isVisible():
+                with contextlib.suppress(RuntimeError):
+                    if isinstance(target, QDialog):
+                        target.reject()
+                    else:
+                        target.close()
+
+        return DeferredAction({"closed": True, "forced": True, "widget": info}, _force_close)
+
+    if async_dispatch:
+
+        def _async_close() -> None:
+            if _is_alive(target):
+                with contextlib.suppress(RuntimeError):
+                    target.close()
+
+        return DeferredAction(
+            {"dispatched": True, "closed": True, "forced": False, "widget": info},
+            _async_close,
+        )
+
     closed = bool(target.close())
-    return {"closed": closed, "widget": widget_info(target)}
+    return {"closed": closed, "forced": False, "widget": info}
 
 
 def _handle_process_events(win: Any, params: dict[str, Any]) -> dict[str, Any]:
     del win
     rounds = max(1, min(100, int(params.get("rounds", 2))))
+    delay_ms = params.get("delay_ms", 0)
+    if (
+        isinstance(delay_ms, bool)
+        or not isinstance(delay_ms, int)
+        or delay_ms < 0
+        or delay_ms > 10000
+    ):
+        raise BridgeError(
+            "BAD_REQUEST",
+            f"process_events 'delay_ms' must be an integer between 0 and 10000, got {delay_ms!r}",
+        )
+    if delay_ms > 0:
+        loop = QEventLoop()
+        QTimer.singleShot(delay_ms, loop.quit)
+        loop.exec()
     for _ in range(rounds):
         QApplication.processEvents()
         QApplication.sendPostedEvents(None, 0)
-    return {"processed": True, "rounds": rounds}
+    return {"processed": True, "rounds": rounds, "delay_ms": delay_ms}
 
 
 def _dialog_buttons(dlg: QWidget) -> list[QAbstractButton]:
@@ -685,7 +948,9 @@ def _dialog_buttons(dlg: QWidget) -> list[QAbstractButton]:
     return buttons
 
 
-def _click_dialog_button(dlg: QWidget, button_name: str) -> dict[str, Any]:
+def _resolve_dialog_button(
+    dlg: QWidget, button_name: str
+) -> tuple[QAbstractButton, dict[str, Any]]:
     needle = button_name.strip().lower()
     # First check QDialogButtonBox StandardButton enums.
     std_enum = getattr(QDialogButtonBox, "StandardButton", None)
@@ -698,15 +963,17 @@ def _click_dialog_button(dlg: QWidget, button_name: str) -> dict[str, Any]:
                 if isinstance(std_val, std_enum):
                     btn = box.button(std_val)
                     if btn is not None:
-                        btn.click()
-                        return {"clicked": True, "button": btn.text(), "standard_button": name}
+                        return btn, {
+                            "clicked": True,
+                            "button": btn.text(),
+                            "standard_button": name,
+                        }
 
     # Fall back to matching visible button text (mnemonic-insensitive).
     for btn in _dialog_buttons(dlg):
         raw = btn.text()
         if raw.strip().lower() == needle or _strip_mnemonic(raw).strip().lower() == needle:
-            btn.click()
-            return {"clicked": True, "button": raw}
+            return btn, {"clicked": True, "button": raw}
 
     available = [b.text() for b in _dialog_buttons(dlg)]
     raise BridgeError(
@@ -716,7 +983,27 @@ def _click_dialog_button(dlg: QWidget, button_name: str) -> dict[str, Any]:
     )
 
 
-def _handle_dialog_action(win: Any, params: dict[str, Any]) -> dict[str, Any]:
+def _apply_file_dialog_path(dlg: QFileDialog, target_path: Path, *, do_accept: bool) -> None:
+    if not _is_alive(dlg):
+        return
+    if target_path.is_dir():
+        dlg.setDirectory(str(target_path))
+    else:
+        dlg.setDirectory(str(target_path.parent))
+        dlg.selectFile(str(target_path))
+    name_edit = dlg.findChild(QLineEdit, "fileNameEdit")
+    if name_edit is not None:
+        name_edit.setText(str(target_path) if target_path.is_dir() else target_path.name)
+    if do_accept and _is_alive(dlg):
+        dlg.accept()
+
+
+def _handle_dialog_action(
+    win: Any,
+    params: dict[str, Any],
+    *,
+    async_dispatch: bool = False,
+) -> ActionResult:
     if params.get("locator") is not None:
         dlg = resolve_widget(win, params["locator"])
     else:
@@ -745,22 +1032,44 @@ def _handle_dialog_action(win: Any, params: dict[str, Any]) -> dict[str, Any]:
             ],
         }
     if action == "accept":
-        if isinstance(dlg, QDialog):
-            dlg.accept()
-            return {"accepted": True}
-        raise BridgeError("BAD_REQUEST", f"widget {type(dlg).__name__} is not a QDialog")
+        if not isinstance(dlg, QDialog):
+            raise BridgeError("BAD_REQUEST", f"widget {type(dlg).__name__} is not a QDialog")
+        if async_dispatch:
+            return DeferredAction(
+                {"dispatched": True, "accepted": True},
+                lambda: dlg.accept() if _is_alive(dlg) else None,
+            )
+        dlg.accept()
+        return {"accepted": True}
     if action == "reject":
-        if isinstance(dlg, QDialog):
-            dlg.reject()
-            return {"rejected": True}
-        raise BridgeError("BAD_REQUEST", f"widget {type(dlg).__name__} is not a QDialog")
+        if not isinstance(dlg, QDialog):
+            raise BridgeError("BAD_REQUEST", f"widget {type(dlg).__name__} is not a QDialog")
+        if async_dispatch:
+            return DeferredAction(
+                {"dispatched": True, "rejected": True},
+                lambda: dlg.reject() if _is_alive(dlg) else None,
+            )
+        dlg.reject()
+        return {"rejected": True}
     if action == "close":
+        if async_dispatch:
+            return DeferredAction(
+                {"dispatched": True, "closed": True},
+                lambda: dlg.close() if _is_alive(dlg) else None,
+            )
         return {"closed": bool(dlg.close())}
     if action == "button":
         btn_name = str(params.get("button") or "")
         if not btn_name:
             raise BridgeError("BAD_REQUEST", "dialog_action 'button' requires 'button' name")
-        return _click_dialog_button(dlg, btn_name)
+        btn, result = _resolve_dialog_button(dlg, btn_name)
+        if async_dispatch:
+            return DeferredAction(
+                {"dispatched": True, **result},
+                lambda: btn.click() if _is_alive(btn) else None,
+            )
+        btn.click()
+        return result
     if action == "set_file":
         if not isinstance(dlg, QFileDialog):
             raise BridgeError("BAD_REQUEST", f"dialog {type(dlg).__name__} is not a QFileDialog")
@@ -770,17 +1079,15 @@ def _handle_dialog_action(win: Any, params: dict[str, Any]) -> dict[str, Any]:
                 "BAD_REQUEST", "dialog_action 'set_file' requires 'file_path' or 'path'"
             )
         target_path = Path(str(raw_file)).expanduser().resolve()
-        if target_path.is_dir():
-            dlg.setDirectory(str(target_path))
-        else:
-            dlg.setDirectory(str(target_path.parent))
-            dlg.selectFile(str(target_path))
-        name_edit = dlg.findChild(QLineEdit, "fileNameEdit")
-        if name_edit is not None:
-            name_edit.setText(str(target_path))
-        if bool(params.get("accept", True)):
-            dlg.accept()
-        return {"file_path": str(target_path), "accepted": bool(params.get("accept", True))}
+        do_accept = bool(params.get("accept", True))
+        result = {"file_path": str(target_path), "accepted": do_accept}
+        if async_dispatch:
+            return DeferredAction(
+                {"dispatched": True, **result},
+                lambda: _apply_file_dialog_path(dlg, target_path, do_accept=do_accept),
+            )
+        _apply_file_dialog_path(dlg, target_path, do_accept=do_accept)
+        return result
     if action == "set_color":
         if not isinstance(dlg, QColorDialog):
             raise BridgeError("BAD_REQUEST", f"dialog {type(dlg).__name__} is not a QColorDialog")
@@ -788,12 +1095,38 @@ def _handle_dialog_action(win: Any, params: dict[str, Any]) -> dict[str, Any]:
         color = QColor(raw_color)
         if not color.isValid():
             raise BridgeError("BAD_REQUEST", f"invalid color value: {raw_color!r}")
-        dlg.setCurrentColor(color)
-        if bool(params.get("accept", False)):
-            dlg.accept()
-        return {"color": color.name(), "accepted": bool(params.get("accept", False))}
+        do_accept = bool(params.get("accept", False))
+        result = {"color": color.name(), "accepted": do_accept}
+
+        def _apply_color() -> None:
+            if not _is_alive(dlg):
+                return
+            dlg.setCurrentColor(color)
+            if do_accept and _is_alive(dlg):
+                dlg.accept()
+
+        if async_dispatch:
+            return DeferredAction({"dispatched": True, **result}, _apply_color)
+        _apply_color()
+        return result
 
     raise BridgeError("BAD_REQUEST", f"unknown dialog_action: {action!r}")
+
+
+def dispatch_action(
+    method: str,
+    win: Any,
+    params: dict[str, Any],
+    *,
+    async_dispatch: bool = False,
+) -> ActionResult:
+    """Dispatch an RPC action by method name, supporting two-phase async execution."""
+    handler = ACTIONS.get(method)
+    if handler is None:
+        raise BridgeError("UNKNOWN_METHOD", f"unknown RPC method: {method!r}")
+    if method in _ASYNC_METHODS:
+        return handler(win, params, async_dispatch=async_dispatch)
+    return handler(win, params)
 
 
 ACTIONS: dict[str, ActionHandler] = {

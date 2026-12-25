@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from harness.app_launcher import StudioSession
@@ -80,8 +82,21 @@ def test_plugins_dialog_lists_bridge_plugin(studio_session: StudioSession) -> No
         _dismiss_active_modal_if_any(studio_session)
 
 
-def test_non_native_file_dialog_via_env_flag(studio_session: StudioSession) -> None:
+def test_non_native_file_dialog_via_env_flag(
+    studio_session: StudioSession,
+    tmp_path: Path,
+) -> None:
     client = studio_session.client
+    dbc_path = tmp_path / "sample.dbc"
+    dbc_path.write_text(
+        'VERSION ""\n\n'
+        "NS_ :\n\n"
+        "BS_:\n\n"
+        "BU_: ECU\n\n"
+        "BO_ 256 ENGINE: 8 ECU\n"
+        ' SG_ RPM : 0|16@1+ (1,0) [0|8000] "rpm" Vector__XXX\n',
+        encoding="utf-8",
+    )
     try:
         client.trigger_action(e2e_id="menu.file.open", async_dispatch=True)
         modal = client.wait_for_modal(class_name="QFileDialog")
@@ -90,6 +105,18 @@ def test_non_native_file_dialog_via_env_flag(studio_session: StudioSession) -> N
 
         client.dialog_action("reject")
         client.wait_for_no_modal()
+
+        client.trigger_action(action_key="dbc.load_file", async_dispatch=True)
+        client.wait_for_modal(class_name="QFileDialog")
+        client.dialog_action("set_file", file_path=dbc_path, accept=True)
+        client.wait_for_no_modal()
+        client.wait_for_state(
+            lambda s: any(
+                "Loaded DBC sample.dbc" in str(toast.get("text", ""))
+                for toast in s.get("toasts", ())
+            ),
+            description="toast confirms sample.dbc loaded",
+        )
     finally:
         _dismiss_active_modal_if_any(studio_session)
 
@@ -117,9 +144,13 @@ def test_non_native_color_dialog_via_env_flag(studio_session: StudioSession) -> 
         assert color_modal.get("class") == "QColorDialog"
         assert client.query({"class_name": "QColorDialog"})["count"] >= 1
 
-        client.dialog_action("reject")
+        client.dialog_action("set_color", color="#ff2288", accept=True)
         client.wait_for_modal(e2e_id="dialog.color_picker")
-        client.dialog_action("reject")
+        assert (
+            client.get_widget_info({"e2e_id": "dialog.color_picker.hex"})["text"].lower()
+            == "#ff2288"
+        )
+        client.dialog_action("button", button="Cancel")
         client.wait_for_modal(e2e_id="dialog.colors")
         client.dialog_action("reject")
         client.wait_for_no_modal()

@@ -73,11 +73,16 @@ def test_workspace_tab_lifecycle_new_switch_and_delete(
             description="tab context menu opened",
         )
         client.trigger_action(text="Delete Tab")
+        client.wait_for_state(
+            lambda s: s.get("active_popup") is None,
+            description="tab context menu closed after Delete Tab",
+        )
 
         after_delete = client.wait_for_state(
             lambda s: len(s.get("tabs", ())) == initial_count,
             description="temporary tab deleted",
         )
+        assert after_delete.get("active_popup") is None
         assert all(tab["id"] != new_tab["id"] for tab in after_delete["tabs"])
         assert after_delete["active_tab_id"] == original_active_id
     finally:

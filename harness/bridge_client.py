@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_TAB_BAR_LOCATOR: dict[str, str] = {"e2e_id": "tabs.qtabbar"}
+_UNSET: Any = object()
 
 
 class BridgeError(RuntimeError):
@@ -69,13 +70,14 @@ class BridgeClient:
             "method": method,
             "params": {} if params is None else dict(params),
             "async_dispatch": bool(async_dispatch),
+            "timeout_s": effective_timeout,
         }
         wire = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
             "utf-8"
         )
 
         with socket.create_connection((self.host, self.port), timeout=effective_timeout) as sock:
-            sock.settimeout(effective_timeout)
+            sock.settimeout(effective_timeout + 1.0)
             sock.sendall(wire)
             raw_line = self._recv_line(sock)
 
@@ -399,14 +401,21 @@ class BridgeClient:
         *,
         text: str | None = None,
         index: int | None = None,
+        data: Any = _UNSET,
+        emit_activated: bool = True,
     ) -> dict[str, Any]:
-        if text is None and index is None:
-            raise ValueError("select_combo requires either text or index")
-        params: dict[str, Any] = {"locator": dict(locator)}
+        if text is None and index is None and data is _UNSET:
+            raise ValueError("select_combo requires text, index, or data")
+        params: dict[str, Any] = {
+            "locator": dict(locator),
+            "emit_activated": bool(emit_activated),
+        }
         if text is not None:
             params["text"] = text
         if index is not None:
             params["index"] = int(index)
+        if data is not _UNSET:
+            params["data"] = data
         return self.call("select_combo", params)
 
     def select_list_item(
@@ -414,17 +423,35 @@ class BridgeClient:
         locator: dict[str, Any],
         *,
         text: str | None = None,
+        text_contains: str | None = None,
         row: int | None = None,
+        user_data: Any = None,
+        column: int = 0,
         click: bool = True,
+        double_click: bool = False,
+        expand: bool = True,
+        async_dispatch: bool = False,
     ) -> dict[str, Any]:
-        if text is None and row is None:
-            raise ValueError("select_list_item requires either text or row")
-        params: dict[str, Any] = {"locator": dict(locator), "click": bool(click)}
+        if text is None and text_contains is None and row is None and user_data is None:
+            raise ValueError(
+                "select_list_item requires at least one of text, text_contains, row, or user_data"
+            )
+        params: dict[str, Any] = {
+            "locator": dict(locator),
+            "column": int(column),
+            "click": bool(click),
+            "double_click": bool(double_click),
+            "expand": bool(expand),
+        }
         if text is not None:
             params["text"] = text
+        if text_contains is not None:
+            params["text_contains"] = text_contains
         if row is not None:
             params["row"] = int(row)
-        return self.call("select_list_item", params)
+        if user_data is not None:
+            params["user_data"] = user_data
+        return self.call("select_list_item", params, async_dispatch=async_dispatch)
 
     def click_tab(
         self,
@@ -455,11 +482,16 @@ class BridgeClient:
         e2e_id: str | None = None,
         action_key: str | None = None,
         text: str | None = None,
+        strict: bool = False,
+        force: bool = False,
         async_dispatch: bool = False,
     ) -> dict[str, Any]:
         if e2e_id is None and action_key is None and text is None:
             raise ValueError("trigger_action requires at least one of e2e_id, action_key, or text")
-        params: dict[str, Any] = {}
+        params: dict[str, Any] = {
+            "strict": bool(strict),
+            "force": bool(force),
+        }
         if e2e_id is not None:
             params["e2e_id"] = e2e_id
         if action_key is not None:
@@ -496,6 +528,7 @@ class BridgeClient:
         target_pos: tuple[int, int] | None = None,
         steps: int = 8,
         button: str = "left",
+        splitter_handle_index: int | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "source_locator": dict(source_locator),
@@ -510,6 +543,8 @@ class BridgeClient:
             params["target_locator"] = dict(target_locator)
         if target_pos is not None:
             params["target_pos"] = [int(target_pos[0]), int(target_pos[1])]
+        if splitter_handle_index is not None:
+            params["splitter_handle_index"] = int(splitter_handle_index)
         return self.call("mouse_drag", params)
 
     def screenshot(
@@ -537,12 +572,25 @@ class BridgeClient:
         self,
         action: str = "accept",
         *,
-        text: str | None = None,
+        button: str | None = None,
+        file_path: Path | str | None = None,
+        color: str | None = None,
+        accept: bool | None = None,
+        locator: dict[str, Any] | None = None,
+        async_dispatch: bool = False,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"action": action}
-        if text is not None:
-            params["text"] = text
-        return self.call("dialog_action", params)
+        if button is not None:
+            params["button"] = button
+        if file_path is not None:
+            params["file_path"] = str(file_path)
+        if color is not None:
+            params["color"] = color
+        if accept is not None:
+            params["accept"] = bool(accept)
+        if locator is not None:
+            params["locator"] = dict(locator)
+        return self.call("dialog_action", params, async_dispatch=async_dispatch)
 
     def process_events(self, *, rounds: int = 2, delay_ms: int = 0) -> dict[str, Any]:
         return self.call(
@@ -550,5 +598,16 @@ class BridgeClient:
             {"rounds": int(rounds), "delay_ms": int(delay_ms)},
         )
 
-    def close_window(self, *, force: bool = False) -> dict[str, Any]:
-        return self.call("close_window", {"force": bool(force)})
+    def close_window(
+        self,
+        *,
+        force: bool = False,
+        async_dispatch: bool = False,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        return self.call(
+            "close_window",
+            {"force": bool(force)},
+            async_dispatch=async_dispatch,
+            timeout=timeout,
+        )

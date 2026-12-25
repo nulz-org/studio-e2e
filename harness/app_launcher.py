@@ -90,7 +90,11 @@ def build_isolated_env(
     base_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Build an OS environment redirecting all per-user directories into ``case_dir``."""
-    env = dict(os.environ if base_env is None else base_env)
+    env = {
+        key: value
+        for key, value in (os.environ if base_env is None else base_env).items()
+        if not key.upper().startswith("NULZ_")
+    }
     home_dir = case_dir / "home"
     env.update(
         {
@@ -105,13 +109,9 @@ def build_isolated_env(
             "PYTHONUNBUFFERED": "1",
         }
     )
-    env.pop("NULZ_MCP_URL", None)
-    env.pop("NULZ_MCP_TOKEN", None)
 
     if non_native_dialogs:
         env[NON_NATIVE_DIALOGS_ENV] = "1"
-    else:
-        env.pop(NON_NATIVE_DIALOGS_ENV, None)
 
     if qpa_platform is not None:
         env["QT_QPA_PLATFORM"] = qpa_platform
@@ -262,7 +262,7 @@ class StudioSession:
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         del exc_type, exc, tb
-        self.stop()
+        self.stop(force=True)
 
     def mcp_http(self, *, timeout: float = 10.0) -> McpHttpClient:
         """Return an HTTP MCP client targeting this session's isolated config directory."""
@@ -288,7 +288,7 @@ class StudioSession:
         self._stdout_fh = None
         self._stderr_fh = None
 
-    def stop(self, *, graceful: bool = True) -> int:
+    def stop(self, *, graceful: bool = True, force: bool = False) -> int:
         """Stop the studio subprocess gracefully, falling back to terminate/kill."""
         if self._stopped and self.exit_code is not None:
             return self.exit_code
@@ -302,7 +302,10 @@ class StudioSession:
 
         if graceful:
             with contextlib.suppress(Exception):
-                self.client.close_window()
+                self.client.close_window(
+                    force=force,
+                    timeout=min(5.0, self.config.shutdown_timeout) if force else None,
+                )
             try:
                 self.exit_code = self.process.wait(timeout=self.config.shutdown_timeout)
                 self._close_handles()

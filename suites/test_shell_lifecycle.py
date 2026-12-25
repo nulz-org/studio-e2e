@@ -74,7 +74,7 @@ def test_cold_start_delayed_handshake_and_isolated_log_beside_settings(
         exit_code = session.stop(graceful=True)
         assert exit_code == 0
     finally:
-        session.stop(graceful=True)
+        session.stop(graceful=True, force=True)
 
 
 def test_theme_toggle_fps_overlay_and_screenshot(

@@ -376,8 +376,14 @@ class McpStdioClient:
                 raise McpError(
                     f"Invalid JSON from --mcp-stdio for {method!r}: {exc}; line={stripped!r}"
                 ) from exc
-            if isinstance(response, dict) and response.get("id") not in (None, req_id):
-                continue
+            if isinstance(response, dict):
+                if "id" not in response:
+                    continue
+                resp_id = response["id"]
+                if resp_id is None and "error" not in response:
+                    continue
+                if resp_id is not None and resp_id != req_id:
+                    continue
             return _extract_jsonrpc_result(response, method=method)
 
     def initialize(

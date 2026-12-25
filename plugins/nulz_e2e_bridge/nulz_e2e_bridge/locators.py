@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 VALID_SCOPES = frozenset({"auto", "popup", "modal", "window", "all"})
+MAX_WITHIN_DEPTH = 8
 
 
 class BridgeError(Exception):
@@ -234,10 +235,26 @@ def _roots_for_scope(main_window: QWidget, scope: str) -> list[QWidget]:
     return roots
 
 
-def _walk_widgets(root: QWidget, *, visible_only: bool) -> list[QWidget]:
+def _walk_widgets(
+    root: QWidget,
+    *,
+    visible_only: bool,
+    include_root: bool = True,
+) -> list[QWidget]:
     collected: list[QWidget] = []
     seen: set[int] = set()
-    stack: list[QWidget] = [root]
+    if not _is_alive(root):
+        return collected
+    if visible_only and not root.isVisible():
+        return collected
+    stack: list[QWidget] = []
+    if include_root:
+        stack.append(root)
+    else:
+        seen.add(id(root))
+        for child in root.children():
+            if isinstance(child, QWidget):
+                stack.append(child)
     while stack:
         current = stack.pop(0)
         if not _is_alive(current):
@@ -274,6 +291,7 @@ def _matches_locator(
     object_name: str | None,
     class_name: str | None,
     allow_inherits: bool,
+    properties: dict[str, Any] | None,
     text: str | None,
     text_contains: str | None,
     visible_only: bool,
@@ -293,6 +311,14 @@ def _matches_locator(
         exact = py_class == class_name or qt_class == class_name
         if not exact and not (allow_inherits and widget.inherits(class_name)):
             return False
+    if properties:
+        for prop_name, expected in properties.items():
+            try:
+                actual = widget.property(str(prop_name))
+                if actual != expected:
+                    return False
+            except (RuntimeError, TypeError):
+                return False
     if text is not None:
         candidates = _widget_candidates_text(widget)
         if not any(c == text or _strip_mnemonic(c) == text for c in candidates):
@@ -312,15 +338,21 @@ def _search_roots(
     e2e_id_prefix: str | None,
     object_name: str | None,
     class_name: str | None,
+    properties: dict[str, Any] | None,
     text: str | None,
     text_contains: str | None,
     visible_only: bool,
+    include_root: bool = True,
 ) -> list[QWidget]:
     for allow_inherits in (False, True) if class_name is not None else (False,):
         matches: list[QWidget] = []
         seen: set[int] = set()
         for root in roots:
-            for widget in _walk_widgets(root, visible_only=visible_only):
+            for widget in _walk_widgets(
+                root,
+                visible_only=visible_only,
+                include_root=include_root,
+            ):
                 wid = id(widget)
                 if wid in seen:
                     continue
@@ -331,6 +363,7 @@ def _search_roots(
                     object_name=object_name,
                     class_name=class_name,
                     allow_inherits=allow_inherits,
+                    properties=properties,
                     text=text,
                     text_contains=text_contains,
                     visible_only=visible_only,
@@ -349,6 +382,7 @@ def _parse_locator_fields(
     str | None,
     str | None,
     str | None,
+    dict[str, Any] | None,
     str | None,
     str | None,
     str,
@@ -363,6 +397,12 @@ def _parse_locator_fields(
             f"invalid scope {scope!r}; expected one of {sorted(VALID_SCOPES)}",
         )
     visible_only = bool(locator.get("visible_only", True))
+    raw_props = locator.get("properties")
+    properties: dict[str, Any] | None = None
+    if raw_props is not None:
+        if not isinstance(raw_props, dict):
+            raise BridgeError("BAD_REQUEST", "locator 'properties' must be a JSON object")
+        properties = raw_props
 
     def _opt_str(key: str) -> str | None:
         val = locator.get(key)
@@ -375,6 +415,7 @@ def _parse_locator_fields(
         _opt_str("e2e_id_prefix"),
         _opt_str("object_name"),
         _opt_str("class_name"),
+        properties,
         _opt_str("text"),
         _opt_str("text_contains"),
         scope,
@@ -382,13 +423,24 @@ def _parse_locator_fields(
     )
 
 
-def find_widgets(main_window: QWidget, locator: dict[str, Any]) -> list[QWidget]:
+def find_widgets(
+    main_window: QWidget,
+    locator: dict[str, Any],
+    *,
+    _depth: int = 0,
+) -> list[QWidget]:
     """Return all widgets matching ``locator`` according to scope priority."""
+    if _depth > MAX_WITHIN_DEPTH:
+        raise BridgeError(
+            "BAD_REQUEST",
+            f"locator 'within' nesting exceeds maximum depth of {MAX_WITHIN_DEPTH}",
+        )
     (
         e2e_id,
         e2e_id_prefix,
         object_name,
         class_name,
+        properties,
         text,
         text_contains,
         scope,
@@ -400,10 +452,36 @@ def find_widgets(main_window: QWidget, locator: dict[str, Any]) -> list[QWidget]
         "e2e_id_prefix": e2e_id_prefix,
         "object_name": object_name,
         "class_name": class_name,
+        "properties": properties,
         "text": text,
         "text_contains": text_contains,
         "visible_only": visible_only,
     }
+
+    within = locator.get("within")
+    if within is not None:
+        if not isinstance(within, dict):
+            raise BridgeError("BAD_REQUEST", "locator 'within' must be a JSON object")
+        parents = find_widgets(main_window, within, _depth=_depth + 1)
+        if not parents:
+            return []
+        within_index = within.get("index")
+        if within.get("strict") and within_index is None and len(parents) > 1:
+            raise BridgeError(
+                "AMBIGUOUS",
+                f"'within' locator matched {len(parents)} widgets",
+                {"count": len(parents), "matches": [widget_info(w) for w in parents[:10]]},
+            )
+        if within_index is not None:
+            if isinstance(within_index, bool) or not isinstance(within_index, int):
+                raise BridgeError(
+                    "BAD_REQUEST",
+                    f"'within' locator index must be an integer, got {within_index!r}",
+                )
+            if within_index < 0 or within_index >= len(parents):
+                return []
+            parents = [parents[within_index]]
+        return _search_roots(parents, include_root=False, **kwargs)
 
     if scope != "auto":
         return _search_roots(_roots_for_scope(main_window, scope), **kwargs)
@@ -440,7 +518,7 @@ def resolve_widget(main_window: QWidget, locator: dict[str, Any]) -> QWidget:
     if not matches:
         raise BridgeError("NOT_FOUND", "no widget matched locator", {"locator": locator})
 
-    if locator.get("strict") and "index" not in locator and len(matches) > 1:
+    if locator.get("strict") and locator.get("index") is None and len(matches) > 1:
         raise BridgeError(
             "AMBIGUOUS",
             f"locator matched {len(matches)} widgets",
@@ -557,25 +635,25 @@ def _match_action(
     return True
 
 
-def find_action(
+def find_action_with_origin(
     main_window: QWidget,
     *,
     e2e_id: str | None = None,
     action_key: str | None = None,
     text: str | None = None,
     strict: bool = False,
-) -> QAction:
-    """Resolve a QAction across popup menus, window.menu_actions, menubar, and top-level trees."""
+) -> tuple[QAction, QMenu | None]:
+    """Resolve a QAction and return ``(action, popup_origin)`` if matched inside an active popup menu."""
     if e2e_id is None and action_key is None and text is None:
         raise BridgeError("BAD_REQUEST", "trigger_action requires e2e_id, action_key, or text")
 
-    tiers: list[list[tuple[QAction, str]]] = []
+    tiers: list[tuple[list[tuple[QAction, str]], QMenu | None]] = []
 
     popup = QApplication.activePopupWidget()
     if isinstance(popup, QMenu) and _is_alive(popup):
         popup_items: list[tuple[QAction, str]] = []
         _collect_menu_actions(popup, popup_items, set())
-        tiers.append(popup_items)
+        tiers.append((popup_items, popup))
 
     menu_actions = getattr(main_window, "menu_actions", None)
     if isinstance(menu_actions, dict):
@@ -585,7 +663,7 @@ def find_action(
             if isinstance(act, QAction) and _is_alive(act) and id(act) not in seen_dict:
                 seen_dict.add(id(act))
                 dict_items.append((act, str(key)))
-        tiers.append(dict_items)
+        tiers.append((dict_items, None))
 
     menubar_fn = getattr(main_window, "menuBar", None)
     menubar = menubar_fn() if callable(menubar_fn) else None
@@ -602,7 +680,7 @@ def find_action(
             sub = act.menu()
             if isinstance(sub, QMenu):
                 _collect_menu_actions(sub, mb_items, seen_mb)
-        tiers.append(mb_items)
+        tiers.append((mb_items, None))
 
     child_items: list[tuple[QAction, str]] = []
     seen_child: set[int] = set()
@@ -616,9 +694,9 @@ def find_action(
             if _is_alive(act) and id(act) not in seen_child:
                 seen_child.add(id(act))
                 child_items.append((act, str(act.property("action_id") or "")))
-    tiers.append(child_items)
+    tiers.append((child_items, None))
 
-    for tier in tiers:
+    for tier, popup_origin in tiers:
         matches: list[tuple[QAction, str]] = []
         seen_match: set[int] = set()
         for act, key in tier:
@@ -634,10 +712,29 @@ def find_action(
                     f"action query matched {len(matches)} actions",
                     {"matches": [action_info(a, action_key=k) for a, k in matches[:10]]},
                 )
-            return matches[0][0]
+            return matches[0][0], popup_origin
 
     raise BridgeError(
         "NOT_FOUND",
         "no matching QAction found",
         {"e2e_id": e2e_id, "action_key": action_key, "text": text},
     )
+
+
+def find_action(
+    main_window: QWidget,
+    *,
+    e2e_id: str | None = None,
+    action_key: str | None = None,
+    text: str | None = None,
+    strict: bool = False,
+) -> QAction:
+    """Resolve a QAction across popup menus, window.menu_actions, menubar, and top-level trees."""
+    action, _origin = find_action_with_origin(
+        main_window,
+        e2e_id=e2e_id,
+        action_key=action_key,
+        text=text,
+        strict=strict,
+    )
+    return action

@@ -159,7 +159,7 @@ def studio_launcher(
                     session.collect_failure_artifacts(node_dir / f"session_{idx:02d}")
         for session in reversed(sessions):
             with contextlib.suppress(Exception):
-                session.stop()
+                session.stop(force=True)
 
 
 @pytest.fixture

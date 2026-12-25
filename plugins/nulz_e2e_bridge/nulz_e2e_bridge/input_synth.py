@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import weakref
+from collections.abc import Callable
 from typing import Any
 
 from PySide6.QtCore import QByteArray, QEvent, QMimeData, QPoint, QPointF, Qt
 from PySide6.QtGui import (
     QContextMenuEvent,
     QDragEnterEvent,
+    QDragLeaveEvent,
     QDragMoveEvent,
     QDropEvent,
     QEnterEvent,
@@ -34,7 +37,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .locators import BridgeError, _strip_mnemonic
+from .locators import BridgeError, _is_alive, _strip_mnemonic
 
 _NO_DESCEND_TYPES = (
     QAbstractButton,
@@ -249,6 +252,45 @@ def _send_mouse_event(
     return bool(QApplication.sendEvent(target, ev))
 
 
+def prepare_click(
+    widget: QWidget,
+    *,
+    pos: Any = None,
+    button: str = "left",
+    modifiers: list[str] | tuple[str, ...] = (),
+    resolve_child: bool = True,
+    splitter_handle_index: int | None = None,
+) -> tuple[QWidget, Callable[[], None]]:
+    btn = parse_mouse_button(button)
+    mods = parse_modifiers(modifiers)
+    target, local_pt, global_pt = resolve_event_target(
+        widget,
+        pos,
+        resolve_child=resolve_child,
+        splitter_handle_index=splitter_handle_index,
+    )
+
+    def _dispatch() -> None:
+        if not _is_alive(target):
+            return
+        _apply_click_focus(target)
+        if not _is_alive(target):
+            return
+        _send_mouse_event(target, QEvent.Type.MouseButtonPress, local_pt, global_pt, btn, btn, mods)
+        if _is_alive(target):
+            _send_mouse_event(
+                target,
+                QEvent.Type.MouseButtonRelease,
+                local_pt,
+                global_pt,
+                btn,
+                Qt.MouseButton.NoButton,
+                mods,
+            )
+
+    return target, _dispatch
+
+
 def click(
     widget: QWidget,
     *,
@@ -258,26 +300,45 @@ def click(
     resolve_child: bool = True,
     splitter_handle_index: int | None = None,
 ) -> QWidget:
-    btn = parse_mouse_button(button)
-    mods = parse_modifiers(modifiers)
-    target, local_pt, global_pt = resolve_event_target(
+    target, dispatch = prepare_click(
         widget,
-        pos,
+        pos=pos,
+        button=button,
+        modifiers=modifiers,
         resolve_child=resolve_child,
         splitter_handle_index=splitter_handle_index,
     )
-    _apply_click_focus(target)
-    _send_mouse_event(target, QEvent.Type.MouseButtonPress, local_pt, global_pt, btn, btn, mods)
-    _send_mouse_event(
-        target,
-        QEvent.Type.MouseButtonRelease,
-        local_pt,
-        global_pt,
-        btn,
-        Qt.MouseButton.NoButton,
-        mods,
-    )
+    dispatch()
     return target
+
+
+def prepare_double_click(
+    widget: QWidget,
+    *,
+    pos: Any = None,
+    button: str = "left",
+    modifiers: list[str] | tuple[str, ...] = (),
+    resolve_child: bool = True,
+) -> tuple[QWidget, Callable[[], None]]:
+    btn = parse_mouse_button(button)
+    mods = parse_modifiers(modifiers)
+    target, local_pt, global_pt = resolve_event_target(widget, pos, resolve_child=resolve_child)
+
+    def _dispatch() -> None:
+        if not _is_alive(target):
+            return
+        _apply_click_focus(target)
+        for ev_type, buttons in (
+            (QEvent.Type.MouseButtonPress, btn),
+            (QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+            (QEvent.Type.MouseButtonDblClick, btn),
+            (QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+        ):
+            if not _is_alive(target):
+                return
+            _send_mouse_event(target, ev_type, local_pt, global_pt, btn, buttons, mods)
+
+    return target, _dispatch
 
 
 def double_click(
@@ -288,31 +349,61 @@ def double_click(
     modifiers: list[str] | tuple[str, ...] = (),
     resolve_child: bool = True,
 ) -> QWidget:
-    btn = parse_mouse_button(button)
+    target, dispatch = prepare_double_click(
+        widget,
+        pos=pos,
+        button=button,
+        modifiers=modifiers,
+        resolve_child=resolve_child,
+    )
+    dispatch()
+    return target
+
+
+def prepare_right_click(
+    widget: QWidget,
+    *,
+    pos: Any = None,
+    modifiers: list[str] | tuple[str, ...] = (),
+    context_menu: bool = True,
+    resolve_child: bool = True,
+) -> tuple[QWidget, Callable[[], None]]:
     mods = parse_modifiers(modifiers)
     target, local_pt, global_pt = resolve_event_target(widget, pos, resolve_child=resolve_child)
-    _apply_click_focus(target)
-    _send_mouse_event(target, QEvent.Type.MouseButtonPress, local_pt, global_pt, btn, btn, mods)
-    _send_mouse_event(
-        target,
-        QEvent.Type.MouseButtonRelease,
-        local_pt,
-        global_pt,
-        btn,
-        Qt.MouseButton.NoButton,
-        mods,
-    )
-    _send_mouse_event(target, QEvent.Type.MouseButtonDblClick, local_pt, global_pt, btn, btn, mods)
-    _send_mouse_event(
-        target,
-        QEvent.Type.MouseButtonRelease,
-        local_pt,
-        global_pt,
-        btn,
-        Qt.MouseButton.NoButton,
-        mods,
-    )
-    return target
+
+    def _dispatch() -> None:
+        if not _is_alive(target):
+            return
+        _apply_click_focus(target)
+        if not _is_alive(target):
+            return
+        _send_mouse_event(
+            target,
+            QEvent.Type.MouseButtonPress,
+            local_pt,
+            global_pt,
+            Qt.MouseButton.RightButton,
+            Qt.MouseButton.RightButton,
+            mods,
+        )
+        if not _is_alive(target):
+            return
+        _send_mouse_event(
+            target,
+            QEvent.Type.MouseButtonRelease,
+            local_pt,
+            global_pt,
+            Qt.MouseButton.RightButton,
+            Qt.MouseButton.NoButton,
+            mods,
+        )
+        if context_menu and _is_alive(target):
+            # Qt converts QContextMenuEvent into customContextMenuRequested automatically
+            # when contextMenuPolicy is CustomContextMenu, and invokes contextMenuEvent otherwise.
+            ctx_ev = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, local_pt, global_pt, mods)
+            QApplication.sendEvent(target, ctx_ev)
+
+    return target, _dispatch
 
 
 def right_click(
@@ -323,38 +414,24 @@ def right_click(
     context_menu: bool = True,
     resolve_child: bool = True,
 ) -> QWidget:
-    mods = parse_modifiers(modifiers)
-    target, local_pt, global_pt = resolve_event_target(widget, pos, resolve_child=resolve_child)
-    _apply_click_focus(target)
-    _send_mouse_event(
-        target,
-        QEvent.Type.MouseButtonPress,
-        local_pt,
-        global_pt,
-        Qt.MouseButton.RightButton,
-        Qt.MouseButton.RightButton,
-        mods,
+    target, dispatch = prepare_right_click(
+        widget,
+        pos=pos,
+        modifiers=modifiers,
+        context_menu=context_menu,
+        resolve_child=resolve_child,
     )
-    _send_mouse_event(
-        target,
-        QEvent.Type.MouseButtonRelease,
-        local_pt,
-        global_pt,
-        Qt.MouseButton.RightButton,
-        Qt.MouseButton.NoButton,
-        mods,
-    )
-    if context_menu:
-        # Qt converts QContextMenuEvent into customContextMenuRequested automatically
-        # when contextMenuPolicy is CustomContextMenu, and invokes contextMenuEvent otherwise.
-        ctx_ev = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, local_pt, global_pt, mods)
-        QApplication.sendEvent(target, ctx_ev)
+    dispatch()
     return target
 
 
 def hover(widget: QWidget, *, pos: Any = None, resolve_child: bool = False) -> QWidget:
     global _last_hovered_ref
     target, local_pt, global_pt = resolve_event_target(widget, pos, resolve_child=resolve_child)
+    prev = _last_hovered_ref() if _last_hovered_ref is not None else None
+    if prev is not None and prev is not target and _is_alive(prev):
+        with contextlib.suppress(RuntimeError):
+            QApplication.sendEvent(prev, QEvent(QEvent.Type.Leave))
     win = target.window()
     scene_pt = target.mapTo(win, local_pt) if win is not None else local_pt
     enter_ev = QEnterEvent(QPointF(local_pt), QPointF(scene_pt), QPointF(global_pt))
@@ -407,6 +484,31 @@ def _resolve_key(key: str, text: str) -> tuple[int, str]:
     raise BridgeError("BAD_REQUEST", f"unknown key name: {key!r}")
 
 
+def prepare_key_press(
+    key: str,
+    *,
+    modifiers: list[str] | tuple[str, ...] = (),
+    widget: QWidget | None = None,
+    text: str = "",
+) -> tuple[QWidget, Callable[[], None]]:
+    target = widget if widget is not None else QApplication.focusWidget()
+    if target is None:
+        raise BridgeError("NOT_FOUND", "no focused widget available for key_press")
+    mods = parse_modifiers(modifiers)
+    key_code, eff_text = _resolve_key(key, text)
+
+    def _dispatch() -> None:
+        if not _is_alive(target):
+            return
+        press_ev = QKeyEvent(QEvent.Type.KeyPress, key_code, mods, eff_text)
+        QApplication.sendEvent(target, press_ev)
+        if _is_alive(target):
+            release_ev = QKeyEvent(QEvent.Type.KeyRelease, key_code, mods, eff_text)
+            QApplication.sendEvent(target, release_ev)
+
+    return target, _dispatch
+
+
 def key_press(
     key: str,
     *,
@@ -414,15 +516,8 @@ def key_press(
     widget: QWidget | None = None,
     text: str = "",
 ) -> QWidget:
-    target = widget if widget is not None else QApplication.focusWidget()
-    if target is None:
-        raise BridgeError("NOT_FOUND", "no focused widget available for key_press")
-    mods = parse_modifiers(modifiers)
-    key_code, eff_text = _resolve_key(key, text)
-    press_ev = QKeyEvent(QEvent.Type.KeyPress, key_code, mods, eff_text)
-    release_ev = QKeyEvent(QEvent.Type.KeyRelease, key_code, mods, eff_text)
-    QApplication.sendEvent(target, press_ev)
-    QApplication.sendEvent(target, release_ev)
+    target, dispatch = prepare_key_press(key, modifiers=modifiers, widget=widget, text=text)
+    dispatch()
     return target
 
 
@@ -447,13 +542,13 @@ def type_text(
     return target
 
 
-def drag_drop_mime(
+def prepare_drag_drop_mime(
     target: QWidget,
     mime_data: dict[str, Any],
     *,
     pos: Any = None,
     action: str = "copy",
-) -> dict[str, Any]:
+) -> tuple[QWidget, Callable[[], dict[str, Any]]]:
     if not isinstance(mime_data, dict):
         raise BridgeError("BAD_REQUEST", "mime_data must be a JSON object")
     drop_action = parse_drop_action(action)
@@ -475,27 +570,76 @@ def drag_drop_mime(
                 eff_target = viewport
                 local_pt = vp_pt
 
-    btns = Qt.MouseButton.LeftButton
-    mods = Qt.KeyboardModifier.NoModifier
+    target_name = type(eff_target).__name__
 
-    enter_ev = QDragEnterEvent(local_pt, drop_action, mime, btns, mods)
-    QApplication.sendEvent(eff_target, enter_ev)
-    enter_accepted = bool(enter_ev.isAccepted())
+    def _dispatch() -> dict[str, Any]:
+        if not _is_alive(eff_target):
+            return {
+                "enter_accepted": False,
+                "move_accepted": False,
+                "drop_accepted": False,
+                "target": target_name,
+            }
+        btns = Qt.MouseButton.LeftButton
+        mods = Qt.KeyboardModifier.NoModifier
 
-    move_ev = QDragMoveEvent(local_pt, drop_action, mime, btns, mods)
-    QApplication.sendEvent(eff_target, move_ev)
-    move_accepted = bool(move_ev.isAccepted())
+        enter_ev = QDragEnterEvent(local_pt, drop_action, mime, btns, mods)
+        QApplication.sendEvent(eff_target, enter_ev)
+        if not enter_ev.isAccepted():
+            return {
+                "enter_accepted": False,
+                "move_accepted": False,
+                "drop_accepted": False,
+                "target": target_name,
+            }
 
-    drop_ev = QDropEvent(QPointF(local_pt), drop_action, mime, btns, mods)
-    QApplication.sendEvent(eff_target, drop_ev)
-    drop_accepted = bool(drop_ev.isAccepted())
+        if not _is_alive(eff_target):
+            return {
+                "enter_accepted": True,
+                "move_accepted": False,
+                "drop_accepted": False,
+                "target": target_name,
+            }
+        move_ev = QDragMoveEvent(local_pt, drop_action, mime, btns, mods)
+        QApplication.sendEvent(eff_target, move_ev)
+        if not move_ev.isAccepted():
+            if _is_alive(eff_target):
+                QApplication.sendEvent(eff_target, QDragLeaveEvent())
+            return {
+                "enter_accepted": True,
+                "move_accepted": False,
+                "drop_accepted": False,
+                "target": target_name,
+            }
 
-    return {
-        "enter_accepted": enter_accepted,
-        "move_accepted": move_accepted,
-        "drop_accepted": drop_accepted,
-        "target": type(eff_target).__name__,
-    }
+        if not _is_alive(eff_target):
+            return {
+                "enter_accepted": True,
+                "move_accepted": True,
+                "drop_accepted": False,
+                "target": target_name,
+            }
+        drop_ev = QDropEvent(QPointF(local_pt), drop_action, mime, btns, mods)
+        QApplication.sendEvent(eff_target, drop_ev)
+        return {
+            "enter_accepted": True,
+            "move_accepted": True,
+            "drop_accepted": bool(drop_ev.isAccepted()),
+            "target": target_name,
+        }
+
+    return eff_target, _dispatch
+
+
+def drag_drop_mime(
+    target: QWidget,
+    mime_data: dict[str, Any],
+    *,
+    pos: Any = None,
+    action: str = "copy",
+) -> dict[str, Any]:
+    _eff_target, dispatch = prepare_drag_drop_mime(target, mime_data, pos=pos, action=action)
+    return dispatch()
 
 
 def mouse_drag(
@@ -572,7 +716,7 @@ def mouse_drag(
     }
 
 
-def click_tab(
+def prepare_click_tab(
     widget: QWidget,
     *,
     index: int | None = None,
@@ -580,7 +724,8 @@ def click_tab(
     button: str = "left",
     double_click_tab: bool = False,
     context_menu: bool = False,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], Callable[[], None]]:
+    parse_mouse_button(button)
     tabbar: QTabBar | None = None
     if isinstance(widget, QTabBar):
         tabbar = widget
@@ -592,7 +737,9 @@ def click_tab(
         raise BridgeError("BAD_REQUEST", f"widget {type(widget).__name__} is not a QTabBar")
 
     if index is not None:
-        idx = int(index)
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise BridgeError("BAD_REQUEST", f"tab index must be an integer, got {index!r}")
+        idx = index
         if idx < 0 or idx >= tabbar.count():
             raise BridgeError(
                 "NOT_FOUND",
@@ -611,12 +758,38 @@ def click_tab(
     else:
         raise BridgeError("BAD_REQUEST", "click_tab requires index or text")
 
+    tab_text = tabbar.tabText(idx)
     center = tabbar.tabRect(idx).center()
     pos = {"x": center.x(), "y": center.y()}
     if double_click_tab:
-        double_click(tabbar, pos=pos, button=button, resolve_child=False)
+        _target, dispatch = prepare_double_click(
+            tabbar, pos=pos, button=button, resolve_child=False
+        )
     elif button.strip().lower() == "right" or context_menu:
-        right_click(tabbar, pos=pos, context_menu=True, resolve_child=False)
+        _target, dispatch = prepare_right_click(
+            tabbar, pos=pos, context_menu=True, resolve_child=False
+        )
     else:
-        click(tabbar, pos=pos, button=button, resolve_child=False)
-    return {"index": idx, "text": tabbar.tabText(idx)}
+        _target, dispatch = prepare_click(tabbar, pos=pos, button=button, resolve_child=False)
+    return {"index": idx, "text": tab_text}, dispatch
+
+
+def click_tab(
+    widget: QWidget,
+    *,
+    index: int | None = None,
+    text: str | None = None,
+    button: str = "left",
+    double_click_tab: bool = False,
+    context_menu: bool = False,
+) -> dict[str, Any]:
+    result, dispatch = prepare_click_tab(
+        widget,
+        index=index,
+        text=text,
+        button=button,
+        double_click_tab=double_click_tab,
+        context_menu=context_menu,
+    )
+    dispatch()
+    return result

@@ -20,7 +20,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication
 
 from . import PLUGIN_ID
-from .actions import ACTIONS
+from .actions import ACTIONS, ActionResult, DeferredAction, dispatch_action
 from .locators import BridgeError
 
 _LOGGER = logging.getLogger(__name__)
@@ -37,12 +37,30 @@ MAX_READY_RETRIES = 200
 class _CallState:
     """Thread-safe completion holder decoupled from QEvent C++ lifetime."""
 
-    def __init__(self, fn: Callable[[], dict[str, Any]], *, async_dispatch: bool) -> None:
+    def __init__(self, fn: Callable[[], ActionResult]) -> None:
         self.fn = fn
-        self.async_dispatch = async_dispatch
         self.done = threading.Event()
+        self._lock = threading.Lock()
         self.result: dict[str, Any] | None = None
         self.error: BridgeError | None = None
+
+    def finish(
+        self,
+        *,
+        result: dict[str, Any] | None = None,
+        error: BridgeError | None = None,
+    ) -> bool:
+        with self._lock:
+            if self.done.is_set():
+                return False
+            self.result = result
+            self.error = error
+            self.done.set()
+            return True
+
+    def should_run_deferred(self) -> bool:
+        with self._lock:
+            return self.error is None
 
 
 class _CallEvent(QEvent):
@@ -63,31 +81,42 @@ class _MainThreadInvoker(QObject):
             super().customEvent(event)
             return
         state = event.state
-        if state.async_dispatch:
-
-            def _run_async(fn: Callable[[], dict[str, Any]] = state.fn) -> None:
-                try:
-                    fn()
-                except Exception:
-                    _LOGGER.exception("Unhandled error during async_dispatch RPC action")
-
-            QTimer.singleShot(0, _run_async)
-            state.result = {"dispatched": True}
-            state.done.set()
+        if state.done.is_set():
             return
 
         try:
-            state.result = state.fn()
+            res = state.fn()
         except BridgeError as exc:
-            state.error = exc
+            state.finish(error=exc)
+            return
         except Exception as exc:
-            state.error = BridgeError(
-                "INTERNAL_ERROR",
-                str(exc),
-                {"traceback": traceback.format_exc(limit=12)},
+            state.finish(
+                error=BridgeError(
+                    "INTERNAL_ERROR",
+                    str(exc),
+                    {"traceback": traceback.format_exc(limit=12)},
+                )
             )
-        finally:
-            state.done.set()
+            return
+
+        if isinstance(res, DeferredAction):
+
+            def _run_deferred(
+                s: _CallState = state,
+                trigger: Callable[[], None] = res.trigger,
+            ) -> None:
+                if not s.should_run_deferred():
+                    return
+                try:
+                    trigger()
+                except Exception:
+                    _LOGGER.exception("Unhandled error during deferred RPC action")
+
+            if state.finish(result=res.result):
+                QTimer.singleShot(0, _run_deferred)
+            return
+
+        state.finish(result=res if isinstance(res, dict) else {})
 
 
 class _ShowReadyWatcher(QObject):
@@ -196,13 +225,17 @@ def _process_request(controller: BridgeServerController, payload: Any) -> dict[s
         return _error_response(req_id, "BAD_REQUEST", "'timeout_s' must be a number")
     timeout_s = max(0.1, float(raw_timeout))
 
-    handler = ACTIONS.get(method)
-    if handler is None:
+    if method not in ACTIONS:
         return _error_response(req_id, "UNKNOWN_METHOD", f"unknown RPC method: {method!r}")
 
     try:
         result = controller.invoke_on_main_thread(
-            lambda: handler(controller.window, params),
+            lambda: dispatch_action(
+                method,
+                controller.window,
+                params,
+                async_dispatch=async_dispatch,
+            ),
             async_dispatch=async_dispatch,
             timeout_s=timeout_s,
         )
@@ -258,6 +291,7 @@ class BridgeServerController:
         self._lock = threading.Lock()
         self._stopped = False
         self._handshake_written = False
+        self._pending_calls: set[_CallState] = set()
         self._server: _BridgeTCPServer | None = None
         self._thread: threading.Thread | None = None
         self._invoker = _MainThreadInvoker(window)
@@ -290,21 +324,36 @@ class BridgeServerController:
 
     def invoke_on_main_thread(
         self,
-        fn: Callable[[], dict[str, Any]],
+        fn: Callable[[], ActionResult],
         *,
         async_dispatch: bool = False,
         timeout_s: float = DEFAULT_TIMEOUT_S,
     ) -> dict[str, Any]:
-        if self._stopped:
-            raise BridgeError("NOT_READY", "bridge server is shutting down")
-        state = _CallState(fn, async_dispatch=async_dispatch)
+        del async_dispatch
+        state = _CallState(fn)
         event = _CallEvent(state)
-        app = QApplication.instance()
-        if app is None:
-            raise BridgeError("NOT_READY", "QApplication instance is not active")
-        QApplication.postEvent(self._invoker, event)
-        if not state.done.wait(timeout=timeout_s):
-            raise BridgeError("TIMEOUT", f"RPC action timed out after {timeout_s:.1f}s")
+        with self._lock:
+            if self._stopped:
+                raise BridgeError("NOT_READY", "bridge server is shutting down")
+            app = QApplication.instance()
+            if app is None:
+                raise BridgeError("NOT_READY", "QApplication instance is not active")
+            self._pending_calls.add(state)
+            try:
+                QApplication.postEvent(self._invoker, event)
+            except RuntimeError as exc:
+                self._pending_calls.discard(state)
+                raise BridgeError("NOT_READY", f"failed to post RPC event: {exc}") from exc
+
+        try:
+            if not state.done.wait(timeout=timeout_s):
+                state.finish(
+                    error=BridgeError("TIMEOUT", f"RPC action timed out after {timeout_s:.1f}s")
+                )
+        finally:
+            with self._lock:
+                self._pending_calls.discard(state)
+
         if state.error is not None:
             raise state.error
         return state.result if state.result is not None else {}
@@ -345,10 +394,15 @@ class BridgeServerController:
             if self._stopped:
                 return
             self._stopped = True
+            pending = list(self._pending_calls)
+            self._pending_calls.clear()
             server = self._server
             thread = self._thread
             self._server = None
             self._thread = None
+
+        for state in pending:
+            state.finish(error=BridgeError("NOT_READY", "bridge server stopped"))
 
         with contextlib.suppress(RuntimeError):
             self.window.removeEventFilter(self._watcher)
