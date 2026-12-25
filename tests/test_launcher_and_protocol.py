@@ -171,9 +171,10 @@ def test_build_launch_command_source_binary_and_omit_log_file(tmp_path: Path) ->
     log_file = case_dir / "studio.log"
     extra_dir = tmp_path / "extra-plugins"
 
+    py_path = Path("/opt/py/bin/python")
     source_cfg = LaunchConfig(
         case_dir=case_dir,
-        studio_python=Path("/opt/py/bin/python"),
+        studio_python=py_path,
         demo=True,
         no_auto_connect=True,
         pass_log_file=True,
@@ -183,7 +184,7 @@ def test_build_launch_command_source_binary_and_omit_log_file(tmp_path: Path) ->
     )
     cmd = build_launch_command(source_cfg, settings_path, log_file)
     assert cmd == [
-        "/opt/py/bin/python",
+        str(py_path),
         "-m",
         "nulz",
         "--settings",
@@ -203,16 +204,17 @@ def test_build_launch_command_source_binary_and_omit_log_file(tmp_path: Path) ->
         "--replay-loop",
     ]
 
+    bin_path = Path("/Applications/nulz.app/Contents/MacOS/nulz")
     bin_cfg = LaunchConfig(
         case_dir=case_dir,
-        studio_bin=Path("/Applications/nulz.app/Contents/MacOS/nulz"),
+        studio_bin=bin_path,
         demo=False,
         no_auto_connect=False,
         pass_log_file=False,
     )
     bin_cmd = build_launch_command(bin_cfg, settings_path, log_file)
     assert bin_cmd == [
-        "/Applications/nulz.app/Contents/MacOS/nulz",
+        str(bin_path),
         "--settings",
         str(settings_path),
         "--plugin-dir",

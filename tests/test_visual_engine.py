@@ -6,6 +6,7 @@ import csv
 import io
 import json
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -569,13 +570,14 @@ def test_docker_visual_files_are_valid_and_complete() -> None:
         "--no-sync",
     ):
         assert token in script_text, f"Missing {token!r} in docker/run-visual.sh"
-    proc = subprocess.run(
-        ["bash", "-n", str(run_script)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, f"bash -n failed: {proc.stderr}"
+    if sys.platform != "win32":
+        proc = subprocess.run(
+            ["bash", "-n", str(run_script)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"bash -n failed: {proc.stderr}"
 
     makefile = (repo_root / "Makefile").read_text(encoding="utf-8")
     for token in ("DOCKER_PLATFORM ?= linux/amd64", "--platform", "--user"):

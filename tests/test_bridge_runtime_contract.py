@@ -16,12 +16,12 @@ if TYPE_CHECKING:
 def test_bridge_runtime_contract_offscreen(
     studio_dir: Path,
     studio_python: Path,
+    tmp_path: Path,
 ) -> None:
     plugin_root = BRIDGE_PLUGIN_DIR / "nulz_e2e_bridge"
     bridge_client_path = REPO_ROOT / "harness" / "bridge_client.py"
 
-    script = r"""
-import ast
+    script = r"""import ast
 import json
 import os
 import sys
@@ -1379,7 +1379,8 @@ def main() -> None:
     assert host_info["registries"]["axis_bindings"] == ["ax.1", "ax.2"], host_info
     assert host_info["registries"]["mcp_extensions"] == ["mcp.ext.1"], host_info
     assert host_info["registries"]["rom_definition_sources"] == 2, host_info
-    assert host_info["registries"]["rom_definition_paths"] == ["/tmp/a.json", "/tmp/b.xml"]
+    expected_paths = [str(Path("/tmp/a.json")), str(Path("/tmp/b.xml"))]
+    assert host_info["registries"]["rom_definition_paths"] == expected_paths
     assert host_info["mcp_extra_servers"] == {
         "extra_ro": ["a_tool", "z_tool"],
         "extra_reg": ["reg_a", "reg_z"],
@@ -1474,13 +1475,14 @@ if __name__ == "__main__":
 """
 
     env = dict(os.environ)
-    existing_py = env.get("PYTHONPATH", "")
-    parts = [p for p in existing_py.split(os.pathsep) if p] if existing_py else []
+    parts = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
     env["PYTHONPATH"] = os.pathsep.join([str(REPO_ROOT), str(plugin_root), str(studio_dir), *parts])
     env["QT_QPA_PLATFORM"] = "offscreen"
 
+    script_path = tmp_path / "run_bridge_runtime_contract.py"
+    script_path.write_text(script, encoding="utf-8")
     proc = subprocess.run(
-        [str(studio_python), "-c", script, str(bridge_client_path)],
+        [str(studio_python), str(script_path), str(bridge_client_path)],
         env=env,
         capture_output=True,
         text=True,
