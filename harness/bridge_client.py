@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import socket
 import threading
 import time
@@ -13,6 +14,11 @@ from typing import Any
 
 DEFAULT_TAB_BAR_LOCATOR: dict[str, str] = {"e2e_id": "tabs.qtabbar"}
 _UNSET: Any = object()
+
+
+def _resolve_client_path(path: Path | str) -> Path:
+    """Resolve relative paths against the client cwd while preserving symlinks."""
+    return Path(os.path.abspath(os.path.expanduser(str(path))))
 
 
 class BridgeError(RuntimeError):
@@ -558,7 +564,7 @@ class BridgeClient:
             params["locator"] = dict(locator)
         target_path: Path | None = None
         if output_path is not None:
-            target_path = Path(output_path)
+            target_path = _resolve_client_path(output_path)
             target_path.parent.mkdir(parents=True, exist_ok=True)
             params["output_path"] = str(target_path)
         result = self.call("screenshot", params)
@@ -583,7 +589,7 @@ class BridgeClient:
         if button is not None:
             params["button"] = button
         if file_path is not None:
-            params["file_path"] = str(file_path)
+            params["file_path"] = str(_resolve_client_path(file_path))
         if color is not None:
             params["color"] = color
         if accept is not None:

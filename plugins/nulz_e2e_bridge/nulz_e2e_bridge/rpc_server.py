@@ -43,24 +43,23 @@ class _CallState:
         self._lock = threading.Lock()
         self.result: dict[str, Any] | None = None
         self.error: BridgeError | None = None
+        self.deferred_trigger: Callable[[], None] | None = None
 
     def finish(
         self,
         *,
         result: dict[str, Any] | None = None,
         error: BridgeError | None = None,
+        deferred_trigger: Callable[[], None] | None = None,
     ) -> bool:
         with self._lock:
             if self.done.is_set():
                 return False
             self.result = result
             self.error = error
+            self.deferred_trigger = deferred_trigger
             self.done.set()
             return True
-
-    def should_run_deferred(self) -> bool:
-        with self._lock:
-            return self.error is None
 
 
 class _CallEvent(QEvent):
@@ -73,10 +72,26 @@ class _CallEvent(QEvent):
         self.state = state
 
 
+class _DeferredEvent(QEvent):
+    """Custom QEvent executing a post-response deferred action on the Qt GUI thread."""
+
+    EVENT_TYPE = QEvent.Type(QEvent.registerEventType())
+
+    def __init__(self, trigger: Callable[[], None]) -> None:
+        super().__init__(self.EVENT_TYPE)
+        self.trigger = trigger
+
+
 class _MainThreadInvoker(QObject):
-    """GUI-thread receiver executing posted _CallEvent work even inside nested modal loops."""
+    """GUI-thread receiver executing posted RPC events even inside nested modal loops."""
 
     def customEvent(self, event: QEvent) -> None:
+        if isinstance(event, _DeferredEvent):
+            try:
+                event.trigger()
+            except Exception:
+                _LOGGER.exception("Unhandled error during deferred RPC action")
+            return
         if not isinstance(event, _CallEvent):
             super().customEvent(event)
             return
@@ -100,20 +115,7 @@ class _MainThreadInvoker(QObject):
             return
 
         if isinstance(res, DeferredAction):
-
-            def _run_deferred(
-                s: _CallState = state,
-                trigger: Callable[[], None] = res.trigger,
-            ) -> None:
-                if not s.should_run_deferred():
-                    return
-                try:
-                    trigger()
-                except Exception:
-                    _LOGGER.exception("Unhandled error during deferred RPC action")
-
-            if state.finish(result=res.result):
-                QTimer.singleShot(0, _run_deferred)
+            state.finish(result=res.result, deferred_trigger=res.trigger)
             return
 
         state.finish(result=res if isinstance(res, dict) else {})
@@ -199,7 +201,12 @@ def _error_response(
     }
 
 
-def _process_request(controller: BridgeServerController, payload: Any) -> dict[str, Any]:
+def _process_request(
+    controller: BridgeServerController,
+    payload: Any,
+    *,
+    _deferred_sink: list[Callable[[], None]] | None = None,
+) -> dict[str, Any]:
     if not isinstance(payload, dict):
         return _error_response(None, "BAD_REQUEST", "request must be a JSON object")
 
@@ -238,6 +245,7 @@ def _process_request(controller: BridgeServerController, payload: Any) -> dict[s
             ),
             async_dispatch=async_dispatch,
             timeout_s=timeout_s,
+            _deferred_sink=_deferred_sink,
         )
     except BridgeError as exc:
         return _error_response(req_id, exc.code, exc.message, exc.details)
@@ -260,6 +268,7 @@ class _BridgeRequestHandler(socketserver.StreamRequestHandler):
                 break
             if not raw_line:
                 break
+            deferred_sink: list[Callable[[], None]] = []
             if len(raw_line) > MAX_LINE_BYTES:
                 resp = _error_response(None, "BAD_REQUEST", "request line exceeds maximum length")
             elif not raw_line.strip():
@@ -270,7 +279,11 @@ class _BridgeRequestHandler(socketserver.StreamRequestHandler):
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                     resp = _error_response(None, "BAD_REQUEST", f"invalid JSON request: {exc}")
                 else:
-                    resp = _process_request(controller, payload)
+                    resp = _process_request(
+                        controller,
+                        payload,
+                        _deferred_sink=deferred_sink,
+                    )
             encoded = (json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
                 "utf-8"
             )
@@ -279,6 +292,8 @@ class _BridgeRequestHandler(socketserver.StreamRequestHandler):
                 self.wfile.flush()
             except OSError:
                 break
+            for trigger in deferred_sink:
+                controller.post_deferred(trigger)
 
 
 class BridgeServerController:
@@ -322,12 +337,24 @@ class BridgeServerController:
         if self.window.isVisible():
             self._watcher.trigger()
 
+    def post_deferred(self, trigger: Callable[[], None]) -> None:
+        """Queue a post-response deferred action onto the Qt GUI thread."""
+        with self._lock:
+            if self._stopped:
+                return
+            app = QApplication.instance()
+            if app is None:
+                return
+            with contextlib.suppress(RuntimeError):
+                QApplication.postEvent(self._invoker, _DeferredEvent(trigger))
+
     def invoke_on_main_thread(
         self,
         fn: Callable[[], ActionResult],
         *,
         async_dispatch: bool = False,
         timeout_s: float = DEFAULT_TIMEOUT_S,
+        _deferred_sink: list[Callable[[], None]] | None = None,
     ) -> dict[str, Any]:
         del async_dispatch
         state = _CallState(fn)
@@ -356,6 +383,11 @@ class BridgeServerController:
 
         if state.error is not None:
             raise state.error
+        if state.deferred_trigger is not None:
+            if _deferred_sink is not None:
+                _deferred_sink.append(state.deferred_trigger)
+            else:
+                self.post_deferred(state.deferred_trigger)
         return state.result if state.result is not None else {}
 
     def write_handshake(self) -> None:

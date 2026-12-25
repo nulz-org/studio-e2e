@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QStyle,
     QStyleOptionButton,
     QTabBar,
+    QTabWidget,
     QTextEdit,
     QWidget,
 )
@@ -118,7 +119,7 @@ _SPECIAL_KEYS: dict[str, tuple[Qt.Key, str]] = {
     "equal": (Qt.Key.Key_Equal, "="),
 }
 
-_last_hovered_ref: weakref.ReferenceType[QWidget] | None = None
+_hovered_refs: list[weakref.ReferenceType[QWidget]] = []
 
 
 def parse_modifiers(modifiers: list[str] | tuple[str, ...] | None) -> Qt.KeyboardModifier:
@@ -426,45 +427,85 @@ def right_click(
 
 
 def hover(widget: QWidget, *, pos: Any = None, resolve_child: bool = False) -> QWidget:
-    global _last_hovered_ref
+    global _hovered_refs
     target, local_pt, global_pt = resolve_event_target(widget, pos, resolve_child=resolve_child)
-    prev = _last_hovered_ref() if _last_hovered_ref is not None else None
-    if prev is not None and prev is not target and _is_alive(prev):
-        with contextlib.suppress(RuntimeError):
-            QApplication.sendEvent(prev, QEvent(QEvent.Type.Leave))
-    win = target.window()
-    scene_pt = target.mapTo(win, local_pt) if win is not None else local_pt
-    enter_ev = QEnterEvent(QPointF(local_pt), QPointF(scene_pt), QPointF(global_pt))
-    QApplication.sendEvent(target, enter_ev)
-    _send_mouse_event(
-        target,
-        QEvent.Type.MouseMove,
-        local_pt,
-        global_pt,
-        Qt.MouseButton.NoButton,
-        Qt.MouseButton.NoButton,
-        Qt.KeyboardModifier.NoModifier,
-    )
-    _last_hovered_ref = weakref.ref(target)
+    live_prev = [w for ref in _hovered_refs if (w := ref()) is not None and _is_alive(w)]
+    kept_rev: list[QWidget] = []
+    for prev in reversed(live_prev):
+        if not _is_alive(prev):
+            continue
+        keep = False
+        if prev is target:
+            keep = True
+        else:
+            with contextlib.suppress(RuntimeError):
+                keep = bool(_is_alive(target) and prev.isAncestorOf(target))
+        if keep:
+            kept_rev.append(prev)
+        else:
+            with contextlib.suppress(RuntimeError):
+                QApplication.sendEvent(prev, QEvent(QEvent.Type.Leave))
+    kept = list(reversed(kept_rev))
+    if not _is_alive(target):
+        _hovered_refs = [weakref.ref(w) for w in kept if _is_alive(w)]
+        return target
+    if not any(w is target for w in kept):
+        win = target.window()
+        scene_pt = target.mapTo(win, local_pt) if win is not None else local_pt
+        enter_ev = QEnterEvent(QPointF(local_pt), QPointF(scene_pt), QPointF(global_pt))
+        QApplication.sendEvent(target, enter_ev)
+        if _is_alive(target):
+            kept.append(target)
+    if _is_alive(target):
+        _send_mouse_event(
+            target,
+            QEvent.Type.MouseMove,
+            local_pt,
+            global_pt,
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+    _hovered_refs = [weakref.ref(w) for w in kept if _is_alive(w)]
     return target
 
 
 def leave(widget: QWidget | None = None) -> QWidget | None:
-    global _last_hovered_ref
-    target = widget
-    if target is None and _last_hovered_ref is not None:
-        target = _last_hovered_ref()
-    if target is None:
-        _last_hovered_ref = None
-        return None
-    try:
-        QApplication.sendEvent(target, QEvent(QEvent.Type.Leave))
-    except RuntimeError:
-        _last_hovered_ref = None
-        return None
-    if _last_hovered_ref is not None and _last_hovered_ref() is target:
-        _last_hovered_ref = None
-    return target
+    global _hovered_refs
+    live = [w for ref in _hovered_refs if (w := ref()) is not None and _is_alive(w)]
+    if widget is None:
+        _hovered_refs = []
+        deepest = live[-1] if live else None
+        for cur in reversed(live):
+            if _is_alive(cur):
+                with contextlib.suppress(RuntimeError):
+                    QApplication.sendEvent(cur, QEvent(QEvent.Type.Leave))
+        return deepest if _is_alive(deepest) else None
+
+    to_leave: list[QWidget] = []
+    remaining: list[QWidget] = []
+    for cur in live:
+        match = False
+        if cur is widget:
+            match = True
+        else:
+            with contextlib.suppress(RuntimeError):
+                match = bool(_is_alive(widget) and widget.isAncestorOf(cur))
+        if match:
+            to_leave.append(cur)
+        else:
+            remaining.append(cur)
+    _hovered_refs = [weakref.ref(w) for w in remaining if _is_alive(w)]
+    for cur in reversed(to_leave):
+        if _is_alive(cur):
+            with contextlib.suppress(RuntimeError):
+                QApplication.sendEvent(cur, QEvent(QEvent.Type.Leave))
+    if not any(cur is widget for cur in to_leave):
+        try:
+            QApplication.sendEvent(widget, QEvent(QEvent.Type.Leave))
+        except RuntimeError:
+            return None
+    return widget if _is_alive(widget) else None
 
 
 def _resolve_key(key: str, text: str) -> tuple[int, str]:
@@ -729,12 +770,16 @@ def prepare_click_tab(
     tabbar: QTabBar | None = None
     if isinstance(widget, QTabBar):
         tabbar = widget
+    elif isinstance(widget, QTabWidget):
+        tabbar = widget.tabBar()
     else:
         inner = getattr(widget, "qtabbar", None)
         if isinstance(inner, QTabBar):
             tabbar = inner
     if tabbar is None:
-        raise BridgeError("BAD_REQUEST", f"widget {type(widget).__name__} is not a QTabBar")
+        raise BridgeError(
+            "BAD_REQUEST", f"widget {type(widget).__name__} is not a QTabBar or QTabWidget"
+        )
 
     if index is not None:
         if isinstance(index, bool) or not isinstance(index, int):

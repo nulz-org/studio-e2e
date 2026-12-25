@@ -304,7 +304,7 @@ class StudioSession:
             with contextlib.suppress(Exception):
                 self.client.close_window(
                     force=force,
-                    timeout=min(5.0, self.config.shutdown_timeout) if force else None,
+                    timeout=min(5.0, self.config.shutdown_timeout),
                 )
             try:
                 self.exit_code = self.process.wait(timeout=self.config.shutdown_timeout)

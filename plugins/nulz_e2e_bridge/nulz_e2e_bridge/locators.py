@@ -20,6 +20,8 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QTabBar,
+    QTableWidget,
+    QTabWidget,
     QTextEdit,
     QTreeWidget,
     QWidget,
@@ -130,11 +132,14 @@ def widget_info(widget: QWidget) -> dict[str, Any]:
         current_text = widget.currentText()
         current_index = int(widget.currentIndex())
         count = int(widget.count())
-    elif isinstance(widget, QTabBar):
+    elif isinstance(widget, (QTabBar, QTabWidget)):
         idx = int(widget.currentIndex())
         current_index = idx
         current_text = widget.tabText(idx) if idx >= 0 else ""
         count = int(widget.count())
+    elif isinstance(widget, QTableWidget):
+        current_index = int(widget.currentRow())
+        count = int(widget.rowCount())
     elif isinstance(widget, QListWidget):
         current_index = int(widget.currentRow())
         count = int(widget.count())

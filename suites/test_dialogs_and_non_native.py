@@ -68,6 +68,17 @@ def test_plugins_dialog_lists_bridge_plugin(studio_session: StudioSession) -> No
         client.wait_for({"e2e_id": "dialog.plugins.tabs"})
         table_info = client.wait_for({"e2e_id": "dialog.plugins.table"})
         assert table_info.get("e2e_id") == "dialog.plugins.table"
+        assert client.get_widget_info({"e2e_id": "dialog.plugins.table"})["count"] >= 1
+        tabs_info = client.get_widget_info({"e2e_id": "dialog.plugins.tabs"})
+        assert tabs_info["current_index"] == 0
+        assert tabs_info["count"] == 2
+        assert str(tabs_info["current_text"]).startswith("Installed")
+
+        client.click_tab({"e2e_id": "dialog.plugins.tabs"}, index=1)
+        catalog_tab_info = client.get_widget_info({"e2e_id": "dialog.plugins.tabs"})
+        assert catalog_tab_info["current_index"] == 1
+        assert str(catalog_tab_info["current_text"]).startswith("Catalog")
+        client.wait_for({"e2e_id": "dialog.plugins.catalog_table"})
 
         mcp = studio_session.mcp_http()
         mcp.initialize()

@@ -22,6 +22,7 @@ import ast
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -32,17 +33,24 @@ from PySide6.QtCore import QEvent, QPoint, QTimer
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
+    QFileDialog,
     QFrame,
     QMainWindow,
     QMenu,
     QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 from harness.bridge_client import BridgeClient, BridgeError as ClientBridgeError
 from nulz_e2e_bridge import input_synth
-from nulz_e2e_bridge.actions import ACTIONS
+from nulz_e2e_bridge.actions import ACTIONS, dispatch_action
 from nulz_e2e_bridge.locators import BridgeError as ServerBridgeError, resolve_widget
 from nulz_e2e_bridge.rpc_server import BridgeServerController, _process_request
 
@@ -125,14 +133,35 @@ class DragProbeWidget(QWidget):
 
 
 class EventProbeWidget(QWidget):
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
         self.resize(80, 40)
         self.events: list[QEvent.Type] = []
 
     def event(self, ev: QEvent) -> bool:
         self.events.append(ev.type())
         return super().event(ev)
+
+
+class ClosingWindow(QMainWindow):
+    def __init__(self, *, with_shutdown: bool = False) -> None:
+        super().__init__()
+        self.ctrl: BridgeServerController | None = None
+        self.closed_flag = False
+        self.closed = False
+        if with_shutdown:
+            self.shutdown = self._do_shutdown
+
+    def _do_shutdown(self) -> None:
+        self.closed = True
+        if self.ctrl is not None:
+            self.ctrl.stop()
+
+    def closeEvent(self, event) -> None:
+        self.closed_flag = True
+        if self.ctrl is not None:
+            self.ctrl.stop()
+        super().closeEvent(event)
 
 
 def main() -> None:
@@ -183,6 +212,26 @@ def main() -> None:
     toast_act_2.setProperty("e2e_id", "toast.action")
     toast_2_layout.addWidget(toast_act_2)
     layout.addWidget(toast_2)
+
+    tabs = QTabWidget(central)
+    tabs.setProperty("e2e_id", "test.tabs")
+    tabs.addTab(QWidget(), "Installed")
+    tabs.addTab(QWidget(), "Catalog")
+    layout.addWidget(tabs)
+
+    table = QTableWidget(2, 2, central)
+    table.setProperty("e2e_id", "test.table")
+    for row in range(2):
+        for col in range(2):
+            table.setItem(row, col, QTableWidgetItem(f"r{row}c{col}"))
+    table.selectRow(1)
+    layout.addWidget(table)
+
+    tree = QTreeWidget(central)
+    tree.setProperty("e2e_id", "test.tree")
+    tree.setColumnCount(1)
+    tree.addTopLevelItem(QTreeWidgetItem(["Item A"]))
+    layout.addWidget(tree)
 
     disabled_act = QAction("Disabled Action", win)
     disabled_act.setProperty("e2e_id", "act.disabled")
@@ -317,6 +366,25 @@ def main() -> None:
         input_synth.hover(probe_2)
         assert QEvent.Type.Leave in probe_1.events, f"missing Leave in {probe_1.events}"
 
+        # 9b. hover(parent) -> hover(child) keeps parent entered; hover(other) leaves both.
+        parent_probe = EventProbeWidget()
+        parent_probe.resize(120, 80)
+        child_probe = EventProbeWidget(parent_probe)
+        child_probe.setGeometry(10, 10, 60, 30)
+        other_probe = EventProbeWidget()
+        parent_probe.show()
+        other_probe.show()
+        app.processEvents()
+        input_synth.hover(parent_probe)
+        assert QEvent.Type.Enter in parent_probe.events, parent_probe.events
+        assert QEvent.Type.Leave not in parent_probe.events, parent_probe.events
+        input_synth.hover(child_probe)
+        assert QEvent.Type.Enter in child_probe.events, child_probe.events
+        assert QEvent.Type.Leave not in parent_probe.events, parent_probe.events
+        input_synth.hover(other_probe)
+        assert QEvent.Type.Leave in child_probe.events, child_probe.events
+        assert QEvent.Type.Leave in parent_probe.events, parent_probe.events
+
         # 10. trigger_action on an action inside an active popup QMenu running in menu.exec().
         popup_menu = QMenu(win)
         popup_fired: list[bool] = []
@@ -355,6 +423,167 @@ def main() -> None:
         assert popup_fired == [True], "expected popup menu action slot to fire"
         assert QApplication.activePopupWidget() is None
         assert not popup_menu.isVisible()
+
+        # 11. QTabWidget and QTableWidget info and click_tab.
+        tabs_info = run_with_qt_loop(
+            app,
+            lambda: client.get_widget_info({"e2e_id": "test.tabs"}),
+        )
+        assert tabs_info["current_index"] == 0, tabs_info
+        assert tabs_info["current_text"] == "Installed", tabs_info
+        assert tabs_info["count"] == 2, tabs_info
+
+        run_with_qt_loop(
+            app,
+            lambda: client.click_tab({"e2e_id": "test.tabs"}, text="Catalog"),
+        )
+        tabs_after = run_with_qt_loop(
+            app,
+            lambda: client.get_widget_info({"e2e_id": "test.tabs"}),
+        )
+        assert tabs_after["current_index"] == 1, tabs_after
+        assert tabs_after["current_text"] == "Catalog", tabs_after
+
+        table_info = run_with_qt_loop(
+            app,
+            lambda: client.get_widget_info({"e2e_id": "test.table"}),
+        )
+        assert table_info["current_index"] == 1, table_info
+        assert table_info["count"] == 2, table_info
+
+        # 12. QFileDialog set_file validation and accept checks across modes.
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp_dir = Path(tmp_name)
+            existing_file = tmp_dir / "existing.dbc"
+            existing_file.write_text('VERSION ""\n', encoding="utf-8")
+            sub_dir = tmp_dir / "sub_dir"
+            sub_dir.mkdir()
+
+            def _assert_set_file_error(
+                dlg_id: str,
+                file_path: Path,
+                expected_code: str,
+            ) -> None:
+                err_code = None
+                try:
+                    run_with_qt_loop(
+                        app,
+                        lambda: client.dialog_action(
+                            "set_file",
+                            file_path=file_path,
+                            accept=True,
+                            locator={"e2e_id": dlg_id},
+                        ),
+                    )
+                except ClientBridgeError as exc:
+                    err_code = exc.code
+                assert err_code == expected_code, (
+                    f"expected {expected_code!r} for {file_path}, got {err_code!r}"
+                )
+
+            existing_dlg = QFileDialog(win)
+            existing_dlg.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+            existing_dlg.setFileMode(QFileDialog.FileMode.ExistingFile)
+            existing_dlg.setProperty("e2e_id", "test.file_dlg.existing")
+            existing_dlg.open()
+            app.processEvents()
+            try:
+                _assert_set_file_error(
+                    "test.file_dlg.existing",
+                    tmp_dir / "missing.dbc",
+                    "NOT_FOUND",
+                )
+                existing_res = run_with_qt_loop(
+                    app,
+                    lambda: client.dialog_action(
+                        "set_file",
+                        file_path=existing_file,
+                        accept=True,
+                        locator={"e2e_id": "test.file_dlg.existing"},
+                    ),
+                )
+                assert existing_res["accepted"] is True, existing_res
+                assert Path(existing_res["file_path"]).resolve() == existing_file.resolve()
+                assert existing_dlg.result() == QDialog.DialogCode.Accepted
+            finally:
+                existing_dlg.close()
+                existing_dlg.deleteLater()
+                app.processEvents()
+
+            save_dlg = QFileDialog(win)
+            save_dlg.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+            save_dlg.setFileMode(QFileDialog.FileMode.AnyFile)
+            save_dlg.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+            save_dlg.setProperty("e2e_id", "test.file_dlg.save")
+            save_dlg.open()
+            app.processEvents()
+            try:
+                _assert_set_file_error(
+                    "test.file_dlg.save",
+                    tmp_dir / "no_such_dir" / "out.bin",
+                    "NOT_FOUND",
+                )
+                save_target = sub_dir / "out.bin"
+                save_res = run_with_qt_loop(
+                    app,
+                    lambda: client.dialog_action(
+                        "set_file",
+                        file_path=save_target,
+                        accept=True,
+                        locator={"e2e_id": "test.file_dlg.save"},
+                    ),
+                )
+                assert save_res["accepted"] is True, save_res
+                assert Path(save_res["file_path"]).resolve() == save_target.resolve()
+            finally:
+                save_dlg.close()
+                save_dlg.deleteLater()
+                app.processEvents()
+
+            dir_dlg = QFileDialog(win)
+            dir_dlg.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+            dir_dlg.setFileMode(QFileDialog.FileMode.Directory)
+            dir_dlg.setOption(QFileDialog.Option.ShowDirsOnly, True)
+            dir_dlg.setProperty("e2e_id", "test.file_dlg.dir")
+            dir_dlg.open()
+            app.processEvents()
+            try:
+                _assert_set_file_error(
+                    "test.file_dlg.dir",
+                    existing_file,
+                    "BAD_REQUEST",
+                )
+                _assert_set_file_error(
+                    "test.file_dlg.dir",
+                    tmp_dir / "no_such_dir",
+                    "NOT_FOUND",
+                )
+                dir_res = run_with_qt_loop(
+                    app,
+                    lambda: client.dialog_action(
+                        "set_file",
+                        file_path=sub_dir,
+                        accept=True,
+                        locator={"e2e_id": "test.file_dlg.dir"},
+                    ),
+                )
+                assert dir_res["accepted"] is True, dir_res
+                assert Path(dir_res["file_path"]).resolve() == sub_dir.resolve()
+            finally:
+                dir_dlg.close()
+                dir_dlg.deleteLater()
+                app.processEvents()
+
+        # 13. Deferred QTreeWidgetItem action survives tree.clear() without RuntimeError.
+        deferred = dispatch_action(
+            "select_list_item",
+            win,
+            {"locator": {"e2e_id": "test.tree"}, "text": "Item A", "click": True},
+            async_dispatch=True,
+        )
+        assert hasattr(deferred, "trigger"), f"expected DeferredAction, got {deferred!r}"
+        tree.clear()
+        deferred.trigger()
     finally:
         controller.stop()
 
@@ -385,6 +614,64 @@ def main() -> None:
     assert not waiter.is_alive(), "invoke_on_main_thread did not wake up after stop()"
     assert blocked_outcome.get("code") == "NOT_READY", blocked_outcome
     assert float(blocked_outcome["elapsed"]) < 2.0, blocked_outcome
+
+    # 14. close_window returns closed=True when closeEvent / shutdown calls controller.stop().
+    close_win_1 = ClosingWindow(with_shutdown=False)
+    close_win_1.resize(200, 120)
+    close_win_1.show()
+    app.processEvents()
+    close_ctrl_1 = BridgeServerController(close_win_1)
+    close_win_1.ctrl = close_ctrl_1
+    close_ctrl_1.start()
+    try:
+        close_client_1 = BridgeClient(
+            "127.0.0.1", close_ctrl_1.port, close_ctrl_1.token, timeout=5.0
+        )
+        close_res_1 = run_with_qt_loop(
+            app,
+            lambda: close_client_1.close_window(force=False),
+        )
+        assert close_res_1.get("closed") is True, close_res_1
+        deadline_1 = time.monotonic() + 1.0
+        while time.monotonic() < deadline_1 and not (
+            close_win_1.closed_flag and close_ctrl_1.stopped
+        ):
+            app.processEvents()
+            QApplication.sendPostedEvents(None, 0)
+            time.sleep(0.005)
+        assert close_win_1.closed_flag is True
+        assert close_ctrl_1.stopped is True
+    finally:
+        close_ctrl_1.stop()
+
+    close_win_2 = ClosingWindow(with_shutdown=True)
+    close_win_2.resize(200, 120)
+    close_win_2.show()
+    app.processEvents()
+    close_ctrl_2 = BridgeServerController(close_win_2)
+    close_win_2.ctrl = close_ctrl_2
+    close_ctrl_2.start()
+    try:
+        close_client_2 = BridgeClient(
+            "127.0.0.1", close_ctrl_2.port, close_ctrl_2.token, timeout=5.0
+        )
+        close_res_2 = run_with_qt_loop(
+            app,
+            lambda: close_client_2.close_window(force=True),
+        )
+        assert close_res_2.get("closed") is True, close_res_2
+        deadline_2 = time.monotonic() + 1.0
+        while time.monotonic() < deadline_2 and not (
+            close_win_2.closed_flag and close_ctrl_2.stopped
+        ):
+            app.processEvents()
+            QApplication.sendPostedEvents(None, 0)
+            time.sleep(0.005)
+        assert close_win_2.closed is True
+        assert close_win_2.closed_flag is True
+        assert close_ctrl_2.stopped is True
+    finally:
+        close_ctrl_2.stop()
 
     print(json.dumps({"ok": True, "parity_count": results["parity_count"]}))
 

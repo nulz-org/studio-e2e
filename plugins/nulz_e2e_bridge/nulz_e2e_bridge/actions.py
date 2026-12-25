@@ -497,43 +497,53 @@ def _prepare_qtree_item(
     params: dict[str, Any],
 ) -> tuple[dict[str, Any], Callable[[], None]]:
     col = int(params.get("column", 0))
-    all_items = _iter_tree_items(widget)
-    target: QTreeWidgetItem | None = None
-
     raw_idx = params.get("index") if params.get("index") is not None else params.get("row")
-    if params.get("user_data") is not None:
-        wanted = params["user_data"]
-        for item in all_items:
-            if item.data(col, Qt.ItemDataRole.UserRole) == wanted:
-                target = item
-                break
-    elif params.get("text") is not None:
-        needle = str(params["text"])
-        for item in all_items:
-            if item.text(col) == needle:
-                target = item
-                break
-    elif params.get("text_contains") is not None:
-        needle = str(params["text_contains"]).lower()
-        for item in all_items:
-            if needle in item.text(col).lower():
-                target = item
-                break
-    elif raw_idx is not None:
-        idx = int(raw_idx)
-        if 0 <= idx < len(all_items):
-            target = all_items[idx]
-    else:
+    has_user_data = params.get("user_data") is not None
+    wanted_data = params.get("user_data")
+    has_text = params.get("text") is not None
+    exact_text = str(params["text"]) if has_text else ""
+    has_text_contains = params.get("text_contains") is not None
+    contains_needle = str(params["text_contains"]).lower() if has_text_contains else ""
+
+    if not (has_user_data or has_text or has_text_contains or raw_idx is not None):
         raise BridgeError(
             "BAD_REQUEST",
             "select_list_item on QTreeWidget requires user_data, text, text_contains, or index",
         )
 
-    if target is None:
+    idx = (
+        int(raw_idx)
+        if (raw_idx is not None and not (has_user_data or has_text or has_text_contains))
+        else -1
+    )
+
+    def _find_target() -> QTreeWidgetItem | None:
+        all_items = _iter_tree_items(widget)
+        if has_user_data:
+            for item in all_items:
+                if item.data(col, Qt.ItemDataRole.UserRole) == wanted_data:
+                    return item
+            return None
+        if has_text:
+            for item in all_items:
+                if item.text(col) == exact_text:
+                    return item
+            return None
+        if has_text_contains:
+            for item in all_items:
+                if contains_needle in item.text(col).lower():
+                    return item
+            return None
+        if 0 <= idx < len(all_items):
+            return all_items[idx]
+        return None
+
+    initial = _find_target()
+    if initial is None:
         raise BridgeError("NOT_FOUND", "matching tree item not found")
 
-    item_text = target.text(col)
-    raw_data = target.data(col, Qt.ItemDataRole.UserRole)
+    item_text = initial.text(col)
+    raw_data = initial.data(col, Qt.ItemDataRole.UserRole)
     user_data = raw_data if isinstance(raw_data, (str, int, float, bool)) else None
     do_expand = bool(params.get("expand", True))
     do_double_click = bool(params.get("double_click", False))
@@ -542,15 +552,18 @@ def _prepare_qtree_item(
     def _dispatch() -> None:
         if not _is_alive(widget):
             return
+        cur_target = _find_target()
+        if cur_target is None:
+            return
         if do_expand:
-            parent = target.parent()
+            parent = cur_target.parent()
             while parent is not None:
                 parent.setExpanded(True)
                 parent = parent.parent()
-        widget.setCurrentItem(target)
-        widget.scrollToItem(target)
+        widget.setCurrentItem(cur_target)
+        widget.scrollToItem(cur_target)
         if do_double_click:
-            rect = widget.visualItemRect(target)
+            rect = widget.visualItemRect(cur_target)
             if rect.isValid():
                 center = rect.center()
                 input_synth.double_click(
@@ -559,9 +572,9 @@ def _prepare_qtree_item(
                     resolve_child=False,
                 )
             else:
-                widget.itemDoubleClicked.emit(target, col)
+                widget.itemDoubleClicked.emit(cur_target, col)
         elif do_click:
-            rect = widget.visualItemRect(target)
+            rect = widget.visualItemRect(cur_target)
             if rect.isValid():
                 center = rect.center()
                 input_synth.click(
@@ -893,17 +906,17 @@ def _handle_close_window(
 
         return DeferredAction({"closed": True, "forced": True, "widget": info}, _force_close)
 
-    if async_dispatch:
+    if target is win or async_dispatch:
 
-        def _async_close() -> None:
+        def _deferred_close() -> None:
             if _is_alive(target):
                 with contextlib.suppress(RuntimeError):
                     target.close()
 
-        return DeferredAction(
-            {"dispatched": True, "closed": True, "forced": False, "widget": info},
-            _async_close,
-        )
+        payload: dict[str, Any] = {"closed": True, "forced": False, "widget": info}
+        if async_dispatch:
+            payload["dispatched"] = True
+        return DeferredAction(payload, _deferred_close)
 
     closed = bool(target.close())
     return {"closed": closed, "forced": False, "widget": info}
@@ -983,17 +996,25 @@ def _resolve_dialog_button(
     )
 
 
-def _apply_file_dialog_path(dlg: QFileDialog, target_path: Path, *, do_accept: bool) -> None:
+def _apply_file_dialog_path(
+    dlg: QFileDialog,
+    target_path: Path,
+    *,
+    is_dir_mode: bool,
+    do_accept: bool,
+) -> None:
     if not _is_alive(dlg):
         return
-    if target_path.is_dir():
+    name_edit = dlg.findChild(QLineEdit, "fileNameEdit")
+    if is_dir_mode:
         dlg.setDirectory(str(target_path))
+        if name_edit is not None:
+            name_edit.setText("")
     else:
         dlg.setDirectory(str(target_path.parent))
         dlg.selectFile(str(target_path))
-    name_edit = dlg.findChild(QLineEdit, "fileNameEdit")
-    if name_edit is not None:
-        name_edit.setText(str(target_path) if target_path.is_dir() else target_path.name)
+        if name_edit is not None:
+            name_edit.setText(target_path.name)
     if do_accept and _is_alive(dlg):
         dlg.accept()
 
@@ -1079,14 +1100,61 @@ def _handle_dialog_action(
                 "BAD_REQUEST", "dialog_action 'set_file' requires 'file_path' or 'path'"
             )
         target_path = Path(str(raw_file)).expanduser().resolve()
+        file_mode = dlg.fileMode()
+        dirs_only = bool(dlg.testOption(QFileDialog.Option.ShowDirsOnly))
+        is_dir_mode = dirs_only or file_mode == QFileDialog.FileMode.Directory
+        if is_dir_mode:
+            if not target_path.exists():
+                raise BridgeError("NOT_FOUND", f"directory does not exist: {target_path}")
+            if not target_path.is_dir():
+                raise BridgeError(
+                    "BAD_REQUEST",
+                    f"QFileDialog directory mode requires a directory, got: {target_path}",
+                )
+        elif file_mode in (QFileDialog.FileMode.ExistingFile, QFileDialog.FileMode.ExistingFiles):
+            if not target_path.exists():
+                raise BridgeError("NOT_FOUND", f"file does not exist: {target_path}")
+            if not target_path.is_file():
+                raise BridgeError(
+                    "BAD_REQUEST",
+                    f"QFileDialog existing-file mode requires a regular file, got: {target_path}",
+                )
+        else:
+            if not target_path.parent.exists():
+                raise BridgeError(
+                    "NOT_FOUND", f"parent directory does not exist: {target_path.parent}"
+                )
+            if not target_path.parent.is_dir() or target_path.is_dir():
+                raise BridgeError(
+                    "BAD_REQUEST", f"invalid file path for QFileDialog: {target_path}"
+                )
+
         do_accept = bool(params.get("accept", True))
         result = {"file_path": str(target_path), "accepted": do_accept}
         if async_dispatch:
             return DeferredAction(
                 {"dispatched": True, **result},
-                lambda: _apply_file_dialog_path(dlg, target_path, do_accept=do_accept),
+                lambda: _apply_file_dialog_path(
+                    dlg,
+                    target_path,
+                    is_dir_mode=is_dir_mode,
+                    do_accept=do_accept,
+                ),
             )
-        _apply_file_dialog_path(dlg, target_path, do_accept=do_accept)
+        _apply_file_dialog_path(
+            dlg,
+            target_path,
+            is_dir_mode=is_dir_mode,
+            do_accept=do_accept,
+        )
+        if do_accept:
+            if not _is_alive(dlg) or dlg.result() != int(QDialog.DialogCode.Accepted):
+                raise BridgeError("NOT_READY", f"QFileDialog rejected path: {target_path}")
+            selected = dlg.selectedFiles()
+            actual_path = (
+                str(Path(selected[0]).expanduser().resolve()) if selected else str(target_path)
+            )
+            return {"file_path": actual_path, "accepted": True}
         return result
     if action == "set_color":
         if not isinstance(dlg, QColorDialog):

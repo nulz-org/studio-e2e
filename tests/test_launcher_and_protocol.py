@@ -389,6 +389,46 @@ def test_bridge_client_rpc_success_error_and_async_dispatch(tmp_path: Path) -> N
         _stop_server(server, thread)
 
 
+def test_bridge_client_resolves_relative_paths_against_client_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    png_bytes = b"\x89PNG\r\n\x1a\nrelative"
+    monkeypatch.chdir(tmp_path)
+
+    def _handler(req: dict[str, Any]) -> dict[str, Any]:
+        if req["method"] == "screenshot":
+            return {
+                "id": req["id"],
+                "ok": True,
+                "result": {"png_base64": base64.b64encode(png_bytes).decode("ascii")},
+            }
+        return {"id": req["id"], "ok": True, "result": {"echo": req["params"]}}
+
+    server, thread = _start_mock_bridge(_handler)
+    try:
+        host, port = server.server_address
+        client = BridgeClient(str(host), int(port), "secret-token", timeout=5.0)
+
+        client.screenshot(output_path="rel_shots/cap.png")
+        client.dialog_action("set_file", file_path="rel_data/sample.dbc")
+
+        expected_shot = os.path.abspath("rel_shots/cap.png")
+        expected_file = os.path.abspath("rel_data/sample.dbc")
+
+        with server.lock:
+            shot_req = next(r for r in server.requests if r["method"] == "screenshot")
+            dlg_req = next(r for r in server.requests if r["method"] == "dialog_action")
+
+        assert os.path.isabs(shot_req["params"]["output_path"])
+        assert shot_req["params"]["output_path"] == expected_shot
+        assert os.path.isabs(dlg_req["params"]["file_path"])
+        assert dlg_req["params"]["file_path"] == expected_file
+        assert (tmp_path / "rel_shots" / "cap.png").read_bytes() == png_bytes
+    finally:
+        _stop_server(server, thread)
+
+
 def test_bridge_client_wait_helpers() -> None:
     counters = {"appear": 0, "gone": 0, "modal": 0}
 
