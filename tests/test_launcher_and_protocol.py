@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import socket
 import socketserver
 import sys
 import threading
@@ -60,6 +61,19 @@ class _MockBridgeHandler(socketserver.StreamRequestHandler):
         resp = server.rpc_handler(req)
         self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
         self.wfile.flush()
+
+
+class _LoopbackThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def server_bind(self) -> None:
+        # Skip HTTPServer.server_bind()'s socket.getfqdn() reverse-DNS lookup,
+        # which can stall on macOS loopback/mDNS hosts.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[0], self.server_address[1]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
 
 def _start_mock_bridge(
@@ -574,7 +588,7 @@ def test_mcp_http_client_and_stdio_client(tmp_path: Path) -> None:
                     },
                 )
 
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    httpd = _LoopbackThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
@@ -621,6 +635,29 @@ def test_mcp_http_client_and_stdio_client(tmp_path: Path) -> None:
         t0 = time.monotonic()
         assert proc.request("ping") == {"echo": "ping"}
         assert time.monotonic() - t0 < 3.0
+
+
+def test_loopback_http_servers_bind_without_getfqdn(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.test_virtual_lab_unit import _MockMcpServer
+
+    def _forbid_getfqdn(name: str = "") -> str:
+        raise AssertionError(f"socket.getfqdn({name!r}) must not be called for loopback servers")
+
+    monkeypatch.setattr(socket, "getfqdn", _forbid_getfqdn)
+
+    http_server = _LoopbackThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    try:
+        assert http_server.server_name == "127.0.0.1"
+        assert http_server.server_port > 0
+    finally:
+        http_server.server_close()
+
+    mock_mcp = _MockMcpServer(expected_token="unused-token")  # noqa: S106
+    try:
+        assert mock_mcp.server_name == "127.0.0.1"
+        assert mock_mcp.server_port > 0
+    finally:
+        mock_mcp.server_close()
 
 
 def test_mcp_stdio_skips_notifications_and_raises_null_id_error(tmp_path: Path) -> None:
