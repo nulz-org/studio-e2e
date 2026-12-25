@@ -80,8 +80,8 @@ def _extract_locator(params: dict[str, Any], key: str = "locator") -> dict[str, 
                 for k, v in params.items()
                 if k
                 in {
-                    "e2e_id",
-                    "e2e_id_prefix",
+                    "ui_id",
+                    "ui_id_prefix",
                     "object_name",
                     "class_name",
                     "text",
@@ -746,7 +746,7 @@ def _handle_trigger_action(
 ) -> ActionResult:
     action, popup = find_action_with_origin(
         win,
-        e2e_id=str(params["e2e_id"]) if params.get("e2e_id") is not None else None,
+        ui_id=str(params["ui_id"]) if params.get("ui_id") is not None else None,
         action_key=str(params["action_key"]) if params.get("action_key") is not None else None,
         text=str(params["text"]) if params.get("text") is not None else None,
         strict=bool(params.get("strict", False)),
@@ -755,7 +755,7 @@ def _handle_trigger_action(
         raise BridgeError("NOT_READY", f"action {action.text()!r} is disabled")
 
     action_text = action.text()
-    action_e2e = str(action.property("e2e_id") or "")
+    action_ui_id = str(action.property("ui_id") or "")
     checkable = bool(action.isCheckable())
     is_submenu = action.menu() is not None
 
@@ -771,7 +771,7 @@ def _handle_trigger_action(
                 "dispatched": True,
                 "triggered": True,
                 "text": action_text,
-                "e2e_id": action_e2e,
+                "ui_id": action_ui_id,
             },
             _do_trigger,
         )
@@ -781,7 +781,7 @@ def _handle_trigger_action(
     return {
         "triggered": True,
         "text": action_text,
-        "e2e_id": action_e2e,
+        "ui_id": action_ui_id,
         "checked": checked,
     }
 
@@ -1118,7 +1118,7 @@ def _handle_dialog_action(
         return {
             "dialog": widget_info(dlg),
             "buttons": [
-                {"text": b.text(), "e2e_id": str(b.property("e2e_id") or "")}
+                {"text": b.text(), "ui_id": str(b.property("ui_id") or "")}
                 for b in _dialog_buttons(dlg)
             ],
         }

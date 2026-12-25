@@ -6,6 +6,8 @@ and ``verify_plugin_contract()`` succeed without PySide6 installed.
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Callable
 from typing import Any
 
 from nulz.plugins.api import PluginManifest
@@ -28,31 +30,86 @@ class E2EBridgePlugin:
 
     def __init__(self) -> None:
         self._controller: Any | None = None
+        self._cleanup: Callable[[], None] | None = None
 
     def register_core(self, ctx: Any) -> None:
         """No-op core hook keeping core plugin loading strictly toolkit-free."""
         del ctx
 
     def register_ui(self, ctx: Any) -> None:
-        """Start the loopback RPC server and delay handshake until window and plugins settle."""
-        if self._controller is not None:
+        """Enable non-native dialogs via DI/Qt attribute and start the loopback RPC server."""
+        if self._cleanup is not None:
+            self._cleanup()
+        elif self._controller is not None:
             self._controller.stop()
             self._controller = None
+
+        from nulz.qt_ui.services import QtDialogService
+        from PySide6.QtCore import QCoreApplication, Qt
 
         from .rpc_server import BridgeServerController
 
         window = ctx.window
-        controller = BridgeServerController(window)
-        self._controller = controller
-        controller.start()
+        prev_non_native = bool(
+            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs)
+        )
+        QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs, True)
+
+        prev_services: Any | None = None
+        controller: BridgeServerController | None = None
+        cleaned_up = False
+
+        def _cleanup() -> None:
+            nonlocal cleaned_up
+            if cleaned_up:
+                return
+            cleaned_up = True
+            if controller is not None:
+                controller.stop()
+                if self._controller is controller:
+                    self._controller = None
+            if self._cleanup is _cleanup:
+                self._cleanup = None
+            with contextlib.suppress(RuntimeError):
+                QCoreApplication.setAttribute(
+                    Qt.ApplicationAttribute.AA_DontUseNativeDialogs,
+                    prev_non_native,
+                )
+            if prev_services is not None and not getattr(window, "closed", False):
+                restore_fn = getattr(window, "configure_services", None)
+                if callable(restore_fn):
+                    with contextlib.suppress(RuntimeError):
+                        restore_fn(prev_services)
+
+        self._cleanup = _cleanup
+
+        try:
+            configure_services = getattr(window, "configure_services", None)
+            current_services = getattr(window, "services", None)
+            if (
+                callable(configure_services)
+                and current_services is not None
+                and callable(getattr(current_services, "with_overrides", None))
+            ):
+                prev_services = current_services
+                configure_services(
+                    current_services.with_overrides(dialogs=QtDialogService(native=False))
+                )
+
+            controller = BridgeServerController(window)
+            self._controller = controller
+            controller.start()
+        except BaseException:
+            _cleanup()
+            raise
 
         reg_shutdown = getattr(window, "register_shutdown_listener", None)
         if callable(reg_shutdown):
-            reg_shutdown(controller.stop)
+            reg_shutdown(_cleanup)
 
         add_cleanup = getattr(ctx, "add_cleanup", None)
         if callable(add_cleanup):
-            add_cleanup(controller.stop)
+            add_cleanup(_cleanup)
 
 
 def create_plugin() -> E2EBridgePlugin:

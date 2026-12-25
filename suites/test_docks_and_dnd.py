@@ -57,11 +57,11 @@ def test_dock_toggles_and_hover_open_rail_tab(studio_session: StudioSession) -> 
     state = client.get_state()
     dock_states = state["dock_states"]
 
-    for dock_id, btn_e2e_id in _DOCK_BUTTONS:
+    for dock_id, btn_ui_id in _DOCK_BUTTONS:
         assert dock_id in dock_states
         initial_vis = bool(dock_states[dock_id]["visible"])
 
-        client.click({"e2e_id": btn_e2e_id})
+        client.click({"ui_id": btn_ui_id})
         toggled = client.wait_for_state(
             lambda s, did=dock_id, want=not initial_vis: (
                 bool(s["dock_states"][did]["visible"]) is want
@@ -70,7 +70,7 @@ def test_dock_toggles_and_hover_open_rail_tab(studio_session: StudioSession) -> 
         )
         assert bool(toggled["dock_states"][dock_id]["visible"]) is (not initial_vis)
 
-        client.click({"e2e_id": btn_e2e_id})
+        client.click({"ui_id": btn_ui_id})
         restored = client.wait_for_state(
             lambda s, did=dock_id, want=initial_vis: bool(s["dock_states"][did]["visible"]) is want,
             description=f"dock {dock_id!r} restored to {initial_vis}",
@@ -84,35 +84,35 @@ def test_dock_toggles_and_hover_open_rail_tab(studio_session: StudioSession) -> 
 
     try:
         if channels_info["visible"]:
-            client.click({"e2e_id": "dock.rail_tab.channels"})
+            client.click({"ui_id": "dock.rail_tab.channels"})
             client.wait_for_state(
                 lambda s: not bool(s["dock_states"]["channels"]["visible"]),
                 description="channels dock hidden before hover-open check",
             )
 
         if not initial_hover_open:
-            client.trigger_action(e2e_id="menu.view.dock_hover_open")
+            client.trigger_action(ui_id="menu.view.dock_hover_open")
             client.wait_for_state(
                 lambda s: bool(s.get("dock_hover_open")),
                 description="dock_hover_open enabled",
             )
 
-        client.hover({"e2e_id": "dock.rail_tab.channels"})
+        client.hover({"ui_id": "dock.rail_tab.channels"})
         hovered = client.wait_for_state(
             lambda s: bool(s["dock_states"]["channels"]["visible"]),
             description="channels dock opened on rail tab hover",
         )
         assert hovered["dock_states"]["channels"]["visible"] is True
     finally:
-        client.leave({"e2e_id": "dock.rail_tab.channels"})
+        client.leave({"ui_id": "dock.rail_tab.channels"})
         if client.get_state()["dock_states"]["channels"]["visible"]:
-            client.click({"e2e_id": "dock.rail_tab.channels"})
+            client.click({"ui_id": "dock.rail_tab.channels"})
             client.wait_for_state(
                 lambda s: not bool(s["dock_states"]["channels"]["visible"]),
                 description="channels dock hidden after hover-open check",
             )
         if bool(client.get_state()["dock_hover_open"]) is not initial_hover_open:
-            client.trigger_action(e2e_id="menu.view.dock_hover_open")
+            client.trigger_action(ui_id="menu.view.dock_hover_open")
             client.wait_for_state(
                 lambda s: bool(s.get("dock_hover_open")) is initial_hover_open,
                 description="dock_hover_open restored",
@@ -128,7 +128,7 @@ def test_synthetic_dock_mime_drop_moves_dock_between_sides(
     other_side = "right" if initial_side == "left" else "left"
 
     client.drag_drop_mime(
-        {"e2e_id": f"dock.rail.{other_side}", "visible_only": False},
+        {"ui_id": f"dock.rail.{other_side}", "visible_only": False},
         {_DOCK_MIME_TYPE: dock_id},
         action="move",
     )
@@ -139,7 +139,7 @@ def test_synthetic_dock_mime_drop_moves_dock_between_sides(
     assert moved["dock_states"][dock_id]["side"] == other_side
 
     client.drag_drop_mime(
-        {"e2e_id": f"dock.rail.{initial_side}", "visible_only": False},
+        {"ui_id": f"dock.rail.{initial_side}", "visible_only": False},
         {_DOCK_MIME_TYPE: dock_id},
         action="move",
     )
@@ -158,7 +158,7 @@ def test_synthetic_channel_mime_drop_on_workspace_canvas(
     before_ids = set(client.get_state()["widget_ids"])
 
     client.drag_drop_mime(
-        {"e2e_id": "workspace.canvas"},
+        {"ui_id": "workspace.canvas"},
         {_CHANNEL_MIME_TYPE: channel_key, "text/plain": channel_key},
         action="copy",
     )
@@ -169,7 +169,7 @@ def test_synthetic_channel_mime_drop_on_workspace_canvas(
     new_ids = set(after_state["widget_ids"]) - before_ids
     assert len(new_ids) == 1
     new_id = next(iter(new_ids))
-    client.wait_for({"e2e_id": f"card.{new_id}"})
+    client.wait_for({"ui_id": f"card.{new_id}"})
 
 
 @pytest.mark.xvfb_xdotool
