@@ -181,8 +181,8 @@ def test_xvfb_xdotool_pointer_sanity(studio_session: StudioSession) -> None:
     client = studio_session.client
     state = client.get_state()
     geom = state["geometry"]
-    target_x = int(geom["x"]) + int(geom["width"]) // 2
-    target_y = int(geom["y"]) + int(geom["height"]) // 2
+    target_x = int(geom["x"]) + int(geom["w"]) // 2
+    target_y = int(geom["y"]) + int(geom["h"]) // 2
 
     subprocess.run(
         ["xdotool", "mousemove", "--sync", str(target_x), str(target_y)],

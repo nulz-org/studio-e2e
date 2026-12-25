@@ -1,0 +1,77 @@
+ARG UV_VERSION=0.12.19
+FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv_bin
+
+FROM ubuntu:24.04
+
+ARG PYTHON_VERSION=3.11
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    dbus-x11 \
+    fontconfig \
+    fonts-dejavu-core \
+    fonts-liberation \
+    git \
+    libdbus-1-3 \
+    libegl1 \
+    libfontconfig1 \
+    libgl1 \
+    libglib2.0-0t64 \
+    libice6 \
+    libopengl0 \
+    libsm6 \
+    libx11-xcb1 \
+    libxcb-cursor0 \
+    libxcb-glx0 \
+    libxcb-icccm4 \
+    libxcb-image0 \
+    libxcb-keysyms1 \
+    libxcb-randr0 \
+    libxcb-render-util0 \
+    libxcb-render0 \
+    libxcb-shape0 \
+    libxcb-shm0 \
+    libxcb-sync1 \
+    libxcb-xfixes0 \
+    libxcb-xinerama0 \
+    libxcb-xkb1 \
+    libxcb1 \
+    libxext6 \
+    libxi6 \
+    libxkbcommon-x11-0 \
+    libxkbcommon0 \
+    libxrender1 \
+    openbox \
+    x11-utils \
+    xdotool \
+    xvfb \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=uv_bin /uv /uvx /usr/local/bin/
+
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python \
+    UV_CACHE_DIR=/tmp/uv-cache
+
+RUN uv python install "${PYTHON_VERSION}"
+
+COPY docker/local.conf /etc/fonts/local.conf
+RUN fc-cache -f -v
+
+COPY docker/run-visual.sh /usr/local/bin/nulz-e2e-run-visual
+RUN chmod +x /usr/local/bin/nulz-e2e-run-visual
+
+ENV NULZ_E2E_VISUAL_DOCKER=1 \
+    QT_QPA_PLATFORM=xcb \
+    QT_XCB_GL_INTEGRATION=none \
+    LIBGL_ALWAYS_SOFTWARE=1 \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    TZ=UTC \
+    UV_PYTHON_INSTALL_DIR=/opt/uv-python
+
+WORKDIR /workspace/studio-e2e
+
+ENTRYPOINT ["/usr/local/bin/nulz-e2e-run-visual"]

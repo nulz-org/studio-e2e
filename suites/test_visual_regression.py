@@ -1,0 +1,697 @@
+"""Live E2E visual regression and render sanity suite for nulz studio."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from harness.app_launcher import StudioSession
+from harness.bridge_client import BridgeClient
+from visual.comparator import (
+    CompareThresholds,
+    MaskRect,
+    analyze_render_sanity,
+    compare_images,
+    load_rgb_image,
+    mask_from_widget_info,
+)
+from visual.report import VisualReportEntry, write_index_report, write_scene_report
+from visual.scenes import (
+    DYNAMIC_MASK_E2E_IDS,
+    VISUAL_PROFILES,
+    VISUAL_SEEK_TIME_S,
+    VISUAL_STUDIO_VERSION,
+    VisualProfile,
+    build_deterministic_replay_csv,
+    build_visual_settings_overrides,
+    golden_path,
+    write_golden_manifest,
+)
+
+pytestmark = [pytest.mark.e2e, pytest.mark.visual]
+
+_WINDOW_ROOT_LOCATOR: dict[str, str] = {"e2e_id": "shell.window"}
+_CANVAS_LOCATOR: dict[str, str] = {"e2e_id": "workspace.canvas"}
+_CHROME_BAR_E2E_IDS: tuple[str, ...] = ("tabs.bar", "status.bar", "shell.toolbar.main")
+_REPLAY_SEEK_TOLERANCE_S = 0.15
+_MIN_EDGE_DENSITY = 0.005
+_FULL_WINDOW_SIZE_TOLERANCE_FRAC = 0.05
+_CANVAS_SIZE_TOLERANCE_PX = 2
+
+
+def _parse_mcp_json(result: dict[str, Any]) -> dict[str, Any]:
+    assert not result.get("isError"), f"MCP tool returned error: {result!r}"
+    content = result.get("content")
+    assert isinstance(content, list) and content, f"Expected non-empty MCP content: {result!r}"
+    first = content[0]
+    assert isinstance(first, dict) and isinstance(first.get("text"), str)
+    parsed = json.loads(first["text"])
+    assert isinstance(parsed, dict)
+    return parsed
+
+
+def _wait_for_paused_replay(
+    mcp: Any,
+    *,
+    target_s: float,
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout_s
+    last_replay: dict[str, Any] = {}
+    while True:
+        payload = _parse_mcp_json(mcp.call_tool("get_dashboard_state", {"section": "replay"}))
+        replay = payload.get("replay")
+        if isinstance(replay, dict):
+            last_replay = replay
+            pos = replay.get("position_s")
+            if (
+                replay.get("active") is True
+                and replay.get("phase") == "paused"
+                and isinstance(pos, (int, float))
+                and not isinstance(pos, bool)
+                and abs(float(pos) - target_s) <= _REPLAY_SEEK_TOLERANCE_S
+            ):
+                return replay
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"Timed out after {timeout_s:.1f}s waiting for paused replay at "
+                f"{target_s:.2f}s; last_replay={last_replay!r}"
+            )
+        time.sleep(0.05)
+
+
+def _launch_visual_profile(
+    studio_launcher: Callable[..., StudioSession],
+    profile: VisualProfile,
+    replay_csv: Path,
+) -> StudioSession:
+    session = studio_launcher(
+        demo=False,
+        no_auto_connect=True,
+        settings_overrides=build_visual_settings_overrides(profile),
+        extra_env={
+            "NULZ_VERSION": VISUAL_STUDIO_VERSION,
+            "QT_SCALE_FACTOR": str(profile.qt_scale_factor),
+        },
+    )
+    session.client.set_window_size(profile.window_width, profile.window_height, x=0, y=0)
+
+    mcp = session.mcp_http()
+    mcp.initialize()
+    _parse_mcp_json(
+        mcp.call_tool(
+            "control_replay",
+            {
+                "action": "open",
+                "path": str(replay_csv),
+                "paused": True,
+                "seek_s": VISUAL_SEEK_TIME_S,
+                "loop": False,
+            },
+        )
+    )
+    _wait_for_paused_replay(mcp, target_s=VISUAL_SEEK_TIME_S)
+
+    session.client.clear_focus()
+    session.client.process_events(rounds=4, delay_ms=350)
+    return session
+
+
+def _ensure_channels_dock_open(client: BridgeClient) -> None:
+    state = client.get_state()
+    channels_state = state.get("dock_states", {}).get("channels")
+    assert isinstance(channels_state, dict), f"Missing channels dock in dock_states: {state!r}"
+    if not bool(channels_state.get("visible")):
+        client.click({"e2e_id": "dock.rail_tab.channels"})
+        client.wait_for_state(
+            lambda s: bool(s.get("dock_states", {}).get("channels", {}).get("visible")),
+            description="channels dock opened",
+        )
+    client.clear_focus()
+    client.process_events(rounds=4, delay_ms=200)
+
+
+def _collect_dynamic_masks(
+    client: BridgeClient,
+    root_locator: dict[str, Any],
+    dpr: float,
+) -> list[MaskRect]:
+    root_info = client.get_widget_info(root_locator)
+    masks: list[MaskRect] = []
+    for e2e_id in DYNAMIC_MASK_E2E_IDS:
+        res = client.query({"e2e_id": e2e_id, "visible_only": True})
+        matches = res.get("matches")
+        if not isinstance(matches, list):
+            continue
+        for match in matches:
+            if isinstance(match, dict) and match.get("visible"):
+                mask = mask_from_widget_info(
+                    match,
+                    root_info,
+                    dpr=dpr,
+                    padding=2,
+                    label=e2e_id,
+                )
+                if mask is not None:
+                    masks.append(mask)
+    return masks
+
+
+def _capture_png(
+    client: BridgeClient,
+    locator: dict[str, Any] | None = None,
+) -> tuple[bytes, dict[str, Any]]:
+    client.clear_focus()
+    client.process_events(rounds=2, delay_ms=50)
+    shot = client.screenshot(locator=locator)
+    encoded = shot.get("png_b64") or shot.get("data_b64")
+    if not isinstance(encoded, str) or not encoded:
+        raise AssertionError(f"Bridge screenshot did not return PNG payload: {shot!r}")
+    return base64.b64decode(encoded), shot
+
+
+def _logical_size_and_assert_dimensions(
+    client: BridgeClient,
+    profile: VisualProfile,
+    scene: str,
+    actual_img: Image.Image,
+    locator: dict[str, Any] | None,
+    dpr: float,
+) -> tuple[int, int]:
+    if locator is None:
+        logical_size = (profile.window_width, profile.window_height)
+        expected_w = round(profile.window_width * dpr)
+        expected_h = round(profile.window_height * dpr)
+        tol_w = max(2, round(expected_w * _FULL_WINDOW_SIZE_TOLERANCE_FRAC))
+        tol_h = max(2, round(expected_h * _FULL_WINDOW_SIZE_TOLERANCE_FRAC))
+        assert abs(actual_img.width - expected_w) <= tol_w, (
+            f"{profile.name}/{scene}: width {actual_img.width} outside expected "
+            f"{expected_w} +/- {tol_w} (dpr={dpr})"
+        )
+        assert abs(actual_img.height - expected_h) <= tol_h, (
+            f"{profile.name}/{scene}: height {actual_img.height} outside expected "
+            f"{expected_h} +/- {tol_h} (dpr={dpr})"
+        )
+        return logical_size
+
+    geom = client.get_widget_info(locator)["geometry"]
+    logical_w = int(geom["w"])
+    logical_h = int(geom["h"])
+    expected_w = round(logical_w * dpr)
+    expected_h = round(logical_h * dpr)
+    assert abs(actual_img.width - expected_w) <= _CANVAS_SIZE_TOLERANCE_PX, (
+        f"{profile.name}/{scene}: width {actual_img.width} != expected {expected_w} (dpr={dpr})"
+    )
+    assert abs(actual_img.height - expected_h) <= _CANVAS_SIZE_TOLERANCE_PX, (
+        f"{profile.name}/{scene}: height {actual_img.height} != expected {expected_h} (dpr={dpr})"
+    )
+    return (logical_w, logical_h)
+
+
+def _load_existing_manifest_scenes(
+    goldens_dir: Path, profile_name: str
+) -> dict[str, dict[str, Any]]:
+    manifest_file = goldens_dir / profile_name / "manifest.json"
+    if not manifest_file.is_file():
+        return {}
+    try:
+        doc = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    scenes = doc.get("scenes") if isinstance(doc, dict) else None
+    if not isinstance(scenes, dict):
+        return {}
+    return {str(k): dict(v) for k, v in scenes.items() if isinstance(v, dict)}
+
+
+def _update_golden(
+    *,
+    goldens_dir: Path,
+    profile: VisualProfile,
+    scene: str,
+    png_bytes: bytes,
+    actual_img: Image.Image,
+    dpr: float,
+) -> Path:
+    target = golden_path(goldens_dir, profile.name, scene)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(png_bytes)
+
+    scenes = _load_existing_manifest_scenes(goldens_dir, profile.name)
+    scenes[scene] = {
+        "file": target.name,
+        "sha256": hashlib.sha256(png_bytes).hexdigest(),
+        "width": actual_img.width,
+        "height": actual_img.height,
+        "dpr": dpr,
+    }
+    write_golden_manifest(goldens_dir, profile, scenes)
+    return target
+
+
+def _evaluate_scene(
+    *,
+    client: BridgeClient,
+    profile: VisualProfile,
+    scene: str,
+    locator: dict[str, Any] | None,
+    visual_mode: str,
+    goldens_dir: Path,
+    report_dir: Path,
+    visual_always_report: bool,
+    written_entries: list[VisualReportEntry],
+) -> tuple[Any, Image.Image, list[MaskRect], float]:
+    png_bytes, shot = _capture_png(client, locator=locator)
+    dpr = float(shot.get("dpr") or 1.0)
+    actual_img = load_rgb_image(png_bytes)
+
+    logical_size = _logical_size_and_assert_dimensions(
+        client, profile, scene, actual_img, locator, dpr
+    )
+    stats = analyze_render_sanity(actual_img)
+    assert stats.non_uniform is True, (
+        f"{profile.name}/{scene}: rendered image is uniform: {stats!r}"
+    )
+    assert stats.edge_density > _MIN_EDGE_DENSITY, (
+        f"{profile.name}/{scene}: edge_density {stats.edge_density:.5f} <= {_MIN_EDGE_DENSITY}"
+    )
+
+    root_locator = _WINDOW_ROOT_LOCATOR if locator is None else locator
+    masks = _collect_dynamic_masks(client, root_locator, dpr)
+    target_golden = golden_path(goldens_dir, profile.name, scene)
+
+    if visual_mode == "sanity":
+        entry = VisualReportEntry(
+            profile=profile.name,
+            scene=scene,
+            status="sanity",
+            dpr=dpr,
+            logical_size=logical_size,
+            render_stats=stats,
+            actual_image=actual_img,
+        )
+        if visual_always_report:
+            write_scene_report(report_dir, entry)
+            written_entries.append(entry)
+        return stats, actual_img, masks, dpr
+
+    if visual_mode == "update":
+        _update_golden(
+            goldens_dir=goldens_dir,
+            profile=profile,
+            scene=scene,
+            png_bytes=png_bytes,
+            actual_img=actual_img,
+            dpr=dpr,
+        )
+        entry = VisualReportEntry(
+            profile=profile.name,
+            scene=scene,
+            status="updated",
+            dpr=dpr,
+            logical_size=logical_size,
+            render_stats=stats,
+            actual_image=actual_img,
+        )
+        if visual_always_report:
+            write_scene_report(report_dir, entry)
+            written_entries.append(entry)
+        return stats, actual_img, masks, dpr
+
+    if visual_mode != "compare":
+        raise AssertionError(f"Unsupported visual_mode: {visual_mode!r}")
+
+    assert target_golden.is_file(), (
+        f"Missing golden image {target_golden} for {profile.name}/{scene}. "
+        "Run `make docker-visual-update-goldens` to generate reference baselines."
+    )
+    golden_img = load_rgb_image(target_golden)
+    result, diff_img, masked_img = compare_images(
+        golden_img,
+        actual_img,
+        masks=masks,
+        thresholds=CompareThresholds(),
+    )
+    entry = VisualReportEntry(
+        profile=profile.name,
+        scene=scene,
+        status="passed" if result.passed else "failed",
+        dpr=dpr,
+        logical_size=logical_size,
+        comparison=result,
+        render_stats=stats,
+        expected_image=golden_img,
+        actual_image=actual_img,
+        diff_image=diff_img,
+        masked_image=masked_img,
+    )
+    report_file: Path | None = None
+    if not result.passed or visual_always_report:
+        report_file = write_scene_report(report_dir, entry)
+        written_entries.append(entry)
+    assert result.passed, (
+        f"Visual diff failed for {profile.name}/{scene}: "
+        f"ssim={result.ssim:.6f}, changed_pixel_ratio={result.changed_pixel_ratio:.6f}, "
+        f"changed_pixels={result.changed_pixels}, report={report_file}"
+    )
+    return stats, actual_img, masks, dpr
+
+
+def _pick_unmasked_block(
+    width: int,
+    height: int,
+    masks: list[MaskRect],
+    *,
+    block_size: int = 60,
+) -> tuple[int, int]:
+    def _overlaps(x0: int, y0: int) -> bool:
+        x1 = x0 + block_size
+        y1 = y0 + block_size
+        for mask in masks:
+            mx0 = int(mask.x)
+            my0 = int(mask.y)
+            mx1 = mx0 + int(mask.w)
+            my1 = my0 + int(mask.h)
+            if x0 < mx1 and x1 > mx0 and y0 < my1 and y1 > my0:
+                return True
+        return False
+
+    center_x = max(0, (width - block_size) // 2)
+    center_y = max(0, (height - block_size) // 2)
+    if not _overlaps(center_x, center_y):
+        return center_x, center_y
+
+    for y0 in range(0, max(1, height - block_size + 1), 20):
+        for x0 in range(0, max(1, width - block_size + 1), 20):
+            if not _overlaps(x0, y0):
+                return x0, y0
+    raise AssertionError(
+        f"Could not locate an unmasked {block_size}x{block_size} region in {width}x{height}"
+    )
+
+
+def _flush_index_report(report_dir: Path, written_entries: list[VisualReportEntry]) -> None:
+    if written_entries:
+        write_index_report(report_dir, written_entries)
+
+
+def test_visual_dark_1x_and_day_1x_baselines(
+    studio_launcher: Callable[..., StudioSession],
+    visual_mode: str,
+    visual_goldens_dir: Path,
+    visual_report_dir: Path,
+    visual_always_report: bool,
+    tmp_path: Path,
+) -> None:
+    replay_csv = tmp_path / "deterministic_replay.csv"
+    build_deterministic_replay_csv(replay_csv)
+
+    written_entries: list[VisualReportEntry] = []
+    main_stats: dict[str, Any] = {}
+    canvas_stats: dict[str, Any] = {}
+
+    try:
+        for profile_name in ("dark_1x", "day_1x"):
+            profile = VISUAL_PROFILES[profile_name]
+            session = _launch_visual_profile(studio_launcher, profile, replay_csv)
+
+            stats_main, img_main, masks_main, _ = _evaluate_scene(
+                client=session.client,
+                profile=profile,
+                scene="main_replay_stopped",
+                locator=None,
+                visual_mode=visual_mode,
+                goldens_dir=visual_goldens_dir,
+                report_dir=visual_report_dir,
+                visual_always_report=visual_always_report,
+                written_entries=written_entries,
+            )
+            main_stats[profile_name] = stats_main
+
+            if profile_name == "dark_1x":
+                cap2_bytes, _ = _capture_png(session.client, locator=None)
+                cap2_img = load_rgb_image(cap2_bytes)
+                det_result, _, _ = compare_images(
+                    img_main,
+                    cap2_img,
+                    masks=masks_main,
+                    thresholds=CompareThresholds(),
+                )
+                assert det_result.passed is True, f"Determinism check failed: {det_result!r}"
+                assert det_result.ssim >= 0.999, (
+                    f"Expected ssim >= 0.999, got {det_result.ssim:.6f}"
+                )
+                assert det_result.changed_pixel_ratio <= 0.001, (
+                    "Expected changed_pixel_ratio <= 0.001, "
+                    f"got {det_result.changed_pixel_ratio:.6f}"
+                )
+
+            stats_canvas, _, _, _ = _evaluate_scene(
+                client=session.client,
+                profile=profile,
+                scene="workspace_canvas",
+                locator=_CANVAS_LOCATOR,
+                visual_mode=visual_mode,
+                goldens_dir=visual_goldens_dir,
+                report_dir=visual_report_dir,
+                visual_always_report=visual_always_report,
+                written_entries=written_entries,
+            )
+            canvas_stats[profile_name] = stats_canvas
+
+            _ensure_channels_dock_open(session.client)
+            _evaluate_scene(
+                client=session.client,
+                profile=profile,
+                scene="channels_dock_open",
+                locator=None,
+                visual_mode=visual_mode,
+                goldens_dir=visual_goldens_dir,
+                report_dir=visual_report_dir,
+                visual_always_report=visual_always_report,
+                written_entries=written_entries,
+            )
+
+        assert (main_stats["day_1x"].mean_luma - main_stats["dark_1x"].mean_luma) > 35.0, (
+            f"day_1x main_replay_stopped mean_luma ({main_stats['day_1x'].mean_luma:.2f}) "
+            f"not substantially brighter than dark_1x ({main_stats['dark_1x'].mean_luma:.2f})"
+        )
+        assert (canvas_stats["day_1x"].mean_luma - canvas_stats["dark_1x"].mean_luma) > 35.0, (
+            f"day_1x workspace_canvas mean_luma ({canvas_stats['day_1x'].mean_luma:.2f}) "
+            f"not substantially brighter than dark_1x ({canvas_stats['dark_1x'].mean_luma:.2f})"
+        )
+    finally:
+        _flush_index_report(visual_report_dir, written_entries)
+
+
+def test_visual_dark_2x_hidpi(
+    studio_launcher: Callable[..., StudioSession],
+    visual_mode: str,
+    visual_goldens_dir: Path,
+    visual_report_dir: Path,
+    visual_always_report: bool,
+    tmp_path: Path,
+) -> None:
+    replay_csv = tmp_path / "deterministic_replay.csv"
+    build_deterministic_replay_csv(replay_csv)
+
+    profile = VISUAL_PROFILES["dark_2x"]
+    session = _launch_visual_profile(studio_launcher, profile, replay_csv)
+    written_entries: list[VisualReportEntry] = []
+
+    try:
+        state = session.client.get_state()
+        state_dpr = float(state.get("dpr") or 1.0)
+        assert state_dpr >= 2.0, f"Expected HiDPI state dpr >= 2.0, got {state_dpr!r}"
+
+        _, img_main, _, shot_dpr = _evaluate_scene(
+            client=session.client,
+            profile=profile,
+            scene="main_replay_stopped",
+            locator=None,
+            visual_mode=visual_mode,
+            goldens_dir=visual_goldens_dir,
+            report_dir=visual_report_dir,
+            visual_always_report=visual_always_report,
+            written_entries=written_entries,
+        )
+        assert shot_dpr >= 2.0, f"Expected HiDPI screenshot dpr >= 2.0, got {shot_dpr!r}"
+        assert img_main.width >= round(profile.window_width * shot_dpr * 0.95)
+        assert img_main.height >= round(profile.window_height * shot_dpr * 0.95)
+
+        _evaluate_scene(
+            client=session.client,
+            profile=profile,
+            scene="workspace_canvas",
+            locator=_CANVAS_LOCATOR,
+            visual_mode=visual_mode,
+            goldens_dir=visual_goldens_dir,
+            report_dir=visual_report_dir,
+            visual_always_report=visual_always_report,
+            written_entries=written_entries,
+        )
+    finally:
+        _flush_index_report(visual_report_dir, written_entries)
+
+
+def test_visual_ui_scale_125(
+    studio_launcher: Callable[..., StudioSession],
+    visual_mode: str,
+    visual_goldens_dir: Path,
+    visual_report_dir: Path,
+    visual_always_report: bool,
+    tmp_path: Path,
+) -> None:
+    replay_csv = tmp_path / "deterministic_replay.csv"
+    build_deterministic_replay_csv(replay_csv)
+
+    base_profile = VISUAL_PROFILES["dark_1x"]
+    scaled_profile = VISUAL_PROFILES["dark_ui_scale_125"]
+
+    base_session = _launch_visual_profile(studio_launcher, base_profile, replay_csv)
+    scaled_session = _launch_visual_profile(studio_launcher, scaled_profile, replay_csv)
+    written_entries: list[VisualReportEntry] = []
+
+    try:
+        scaled_state = scaled_session.client.get_state()
+        assert scaled_state.get("ui_scale") == pytest.approx(1.25, abs=0.01)
+
+        base_heights = {
+            eid: int(base_session.client.get_widget_info({"e2e_id": eid})["geometry"]["h"])
+            for eid in _CHROME_BAR_E2E_IDS
+        }
+        scaled_heights = {
+            eid: int(scaled_session.client.get_widget_info({"e2e_id": eid})["geometry"]["h"])
+            for eid in _CHROME_BAR_E2E_IDS
+        }
+        grown_bars = [eid for eid in _CHROME_BAR_E2E_IDS if scaled_heights[eid] > base_heights[eid]]
+        assert len(grown_bars) >= 2, (
+            f"Expected at least two chrome bars to grow at ui_scale=1.25; "
+            f"base={base_heights!r}, scaled={scaled_heights!r}"
+        )
+        sum_100 = sum(base_heights.values())
+        sum_125 = sum(scaled_heights.values())
+        assert sum_125 > sum_100 * 1.12, (
+            f"Expected total chrome height at 1.25 ({sum_125}) > 1.12 * baseline ({sum_100})"
+        )
+
+        _evaluate_scene(
+            client=scaled_session.client,
+            profile=scaled_profile,
+            scene="main_replay_stopped",
+            locator=None,
+            visual_mode=visual_mode,
+            goldens_dir=visual_goldens_dir,
+            report_dir=visual_report_dir,
+            visual_always_report=visual_always_report,
+            written_entries=written_entries,
+        )
+        _evaluate_scene(
+            client=scaled_session.client,
+            profile=scaled_profile,
+            scene="workspace_canvas",
+            locator=_CANVAS_LOCATOR,
+            visual_mode=visual_mode,
+            goldens_dir=visual_goldens_dir,
+            report_dir=visual_report_dir,
+            visual_always_report=visual_always_report,
+            written_entries=written_entries,
+        )
+    finally:
+        _flush_index_report(visual_report_dir, written_entries)
+
+
+def test_visual_compare_and_html_diff_report_end_to_end(
+    studio_launcher: Callable[..., StudioSession],
+    tmp_path: Path,
+) -> None:
+    replay_csv = tmp_path / "deterministic_replay.csv"
+    build_deterministic_replay_csv(replay_csv)
+
+    profile = VISUAL_PROFILES["dark_1x"]
+    session = _launch_visual_profile(studio_launcher, profile, replay_csv)
+
+    goldens_dir = tmp_path / "goldens"
+    report_dir = tmp_path / "report"
+    scene = "workspace_canvas"
+    golden_file = golden_path(goldens_dir, profile.name, scene)
+    golden_file.parent.mkdir(parents=True, exist_ok=True)
+
+    cap1_bytes, shot1 = _capture_png(session.client, locator=_CANVAS_LOCATOR)
+    golden_file.write_bytes(cap1_bytes)
+    golden_img = load_rgb_image(golden_file)
+    dpr = float(shot1.get("dpr") or 1.0)
+    canvas_geom = session.client.get_widget_info(_CANVAS_LOCATOR)["geometry"]
+    logical_size = (int(canvas_geom["w"]), int(canvas_geom["h"]))
+    masks = _collect_dynamic_masks(session.client, _CANVAS_LOCATOR, dpr)
+
+    cap2_bytes, _ = _capture_png(session.client, locator=_CANVAS_LOCATOR)
+    cap2_img = load_rgb_image(cap2_bytes)
+
+    pass_result, _, _ = compare_images(
+        golden_img,
+        cap2_img,
+        masks=masks,
+        thresholds=CompareThresholds(),
+    )
+    assert pass_result.passed is True, f"Live canvas re-capture failed: {pass_result!r}"
+    assert pass_result.ssim >= 0.999
+
+    block_size = 100
+    x0, y0 = _pick_unmasked_block(golden_img.width, golden_img.height, masks, block_size=block_size)
+    arr = np.asarray(golden_img, dtype=np.uint8).copy()
+    patch = arr[y0 : y0 + block_size, x0 : x0 + block_size]
+    arr[y0 : y0 + block_size, x0 : x0 + block_size] = np.where(patch < 128, 255, 0).astype(np.uint8)
+    Image.fromarray(arr, mode="RGB").save(golden_file, format="PNG")
+    mutated_img = load_rgb_image(golden_file)
+
+    fail_result, diff_img, masked_img = compare_images(
+        mutated_img,
+        cap2_img,
+        masks=masks,
+        thresholds=CompareThresholds(),
+    )
+    assert fail_result.passed is False
+    assert fail_result.changed_pixels >= block_size * block_size
+
+    entry = VisualReportEntry(
+        profile=profile.name,
+        scene=scene,
+        status="failed",
+        dpr=dpr,
+        logical_size=logical_size,
+        comparison=fail_result,
+        render_stats=analyze_render_sanity(cap2_img),
+        expected_image=mutated_img,
+        actual_image=cap2_img,
+        diff_image=diff_img,
+        masked_image=masked_img,
+    )
+    scene_report_path = write_scene_report(report_dir, entry)
+    index_path = write_index_report(report_dir, [entry])
+
+    scene_dir = scene_report_path.parent
+    for expected_file in (
+        scene_dir / "report.html",
+        index_path,
+        scene_dir / "diff.png",
+        scene_dir / "expected.png",
+        scene_dir / "actual.png",
+        scene_dir / "masked.png",
+    ):
+        assert expected_file.is_file(), f"Missing report artifact: {expected_file}"
+
+    report_html = (scene_dir / "report.html").read_text(encoding="utf-8")
+    index_html = index_path.read_text(encoding="utf-8")
+    assert f"{fail_result.ssim:.6f}" in report_html
+    assert str(fail_result.changed_pixels) in report_html
+    assert profile.name in index_html and scene in index_html

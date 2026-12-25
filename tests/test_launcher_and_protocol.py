@@ -346,6 +346,15 @@ def test_bridge_client_rpc_success_error_and_async_dispatch(tmp_path: Path) -> N
         close_res = client.close_window(force=True, async_dispatch=True)
         assert close_res["echo"] == {"force": True}
 
+        size_res = client.set_window_size(1440, 900, x=10, y=20)
+        assert size_res["echo"] == {"width": 1440, "height": 900, "x": 10, "y": 20}
+
+        size_min_res = client.set_window_size(1280, 720)
+        assert size_min_res["echo"] == {"width": 1280, "height": 720}
+
+        clear_res = client.clear_focus()
+        assert clear_res["echo"] == {}
+
         shot_path = tmp_path / "shots" / "cap.png"
         client.screenshot(output_path=shot_path)
         assert shot_path.read_bytes() == png_bytes
@@ -372,6 +381,13 @@ def test_bridge_client_rpc_success_error_and_async_dispatch(tmp_path: Path) -> N
             close_req = next(r for r in server.requests if r["method"] == "close_window")
             assert close_req["async_dispatch"] is True
             assert close_req["timeout_s"] == 5.0
+            size_reqs = [r for r in server.requests if r["method"] == "set_window_size"]
+            assert [r["params"] for r in size_reqs] == [
+                {"width": 1440, "height": 900, "x": 10, "y": 20},
+                {"width": 1280, "height": 720},
+            ]
+            clear_req = next(r for r in server.requests if r["method"] == "clear_focus")
+            assert clear_req["params"] == {}
             assert all(r["timeout_s"] == 5.0 for r in server.requests)
 
         with pytest.raises(ValueError, match="text, index, or data"):

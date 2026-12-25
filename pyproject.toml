@@ -5,7 +5,10 @@ description = "Dedicated non-blocking out-of-process E2E regression suite for nu
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "numpy>=2.0,<3",
+    "pillow>=11.0,<13",
     "pytest>=8.3,<9",
+    "scikit-image>=0.25,<1",
 ]
 
 [dependency-groups]
@@ -18,6 +21,7 @@ testpaths = ["tests", "suites"]
 addopts = "-ra"
 markers = [
     "e2e: out-of-process end-to-end UI and protocol tests against nulz studio",
+    "visual: QPainter visual regression and structural render sanity checks",
     "xvfb_xdotool: Linux Xvfb native pointer drag-and-drop sanity checks",
 ]
 

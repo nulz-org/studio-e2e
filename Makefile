@@ -2,8 +2,12 @@ STUDIO_DIR ?= ../studio
 STUDIO_PYTHON ?= $(STUDIO_DIR)/tmp/qt-test-env/bin/python
 QPA_PLATFORM ?= offscreen
 ARTIFACTS_DIR ?= artifacts
+VISUAL_MODE ?= auto
+VISUAL_GOLDENS_DIR ?= visual/goldens
+VISUAL_REPORT_DIR ?= $(ARTIFACTS_DIR)/visual-report
+DOCKER_VISUAL_IMAGE ?= nulz-studio-e2e-visual:local
 
-.PHONY: sync lint format-check test-unit test-e2e test-all clean
+.PHONY: sync lint format-check test-unit test-e2e test-visual docker-visual-build docker-visual-test docker-visual-update-goldens test-all clean
 
 sync:
 	uv sync
@@ -24,6 +28,31 @@ test-e2e:
 		--studio-python "$(STUDIO_PYTHON)" \
 		--qpa-platform "$(QPA_PLATFORM)" \
 		--artifacts-dir "$(ARTIFACTS_DIR)"
+
+test-visual:
+	uv run pytest -q suites/test_visual_regression.py \
+		--studio-dir "$(STUDIO_DIR)" \
+		--studio-python "$(STUDIO_PYTHON)" \
+		--qpa-platform "$(QPA_PLATFORM)" \
+		--artifacts-dir "$(ARTIFACTS_DIR)" \
+		--visual-mode "$(VISUAL_MODE)" \
+		--visual-goldens-dir "$(VISUAL_GOLDENS_DIR)" \
+		--visual-report-dir "$(VISUAL_REPORT_DIR)"
+
+docker-visual-build:
+	docker build -f Dockerfile.e2e-visual -t "$(DOCKER_VISUAL_IMAGE)" .
+
+docker-visual-test:
+	docker run --rm \
+		-v "$(abspath $(STUDIO_DIR)):/workspace/studio:ro" \
+		-v "$(CURDIR):/workspace/studio-e2e" \
+		"$(DOCKER_VISUAL_IMAGE)" --mode compare
+
+docker-visual-update-goldens:
+	docker run --rm \
+		-v "$(abspath $(STUDIO_DIR)):/workspace/studio:ro" \
+		-v "$(CURDIR):/workspace/studio-e2e" \
+		"$(DOCKER_VISUAL_IMAGE)" --mode update
 
 test-all: lint test-unit test-e2e
 

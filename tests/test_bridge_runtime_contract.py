@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFrame,
+    QLineEdit,
     QMainWindow,
     QMenu,
     QPushButton,
@@ -232,6 +233,10 @@ def main() -> None:
     tree.setColumnCount(1)
     tree.addTopLevelItem(QTreeWidgetItem(["Item A"]))
     layout.addWidget(tree)
+
+    line_edit = QLineEdit("focus target", central)
+    line_edit.setProperty("e2e_id", "test.line_edit")
+    layout.addWidget(line_edit)
 
     disabled_act = QAction("Disabled Action", win)
     disabled_act.setProperty("e2e_id", "act.disabled")
@@ -584,6 +589,47 @@ def main() -> None:
         assert hasattr(deferred, "trigger"), f"expected DeferredAction, got {deferred!r}"
         tree.clear()
         deferred.trigger()
+
+        # 13b. get_state includes dpr/ui_scale; set_window_size and clear_focus work live.
+        win_state = run_with_qt_loop(app, lambda: client.get_state())
+        assert isinstance(win_state["dpr"], (int, float)) and not isinstance(
+            win_state["dpr"], bool
+        ), win_state
+        assert float(win_state["dpr"]) >= 1.0, win_state
+        assert "ui_scale" in win_state, win_state
+
+        resize_res = run_with_qt_loop(app, lambda: client.set_window_size(800, 600))
+        assert resize_res["geometry"]["w"] == 800, resize_res
+        assert resize_res["geometry"]["h"] == 600, resize_res
+        assert float(resize_res["dpr"]) >= 1.0, resize_res
+        assert win.width() == 800 and win.height() == 600
+
+        for bad_params in (
+            {"width": 0, "height": 600},
+            {"width": True, "height": 600},
+            {"width": 800, "height": -1},
+            {"width": 800, "height": 600, "x": True},
+        ):
+            bad_code = None
+            try:
+                run_with_qt_loop(
+                    app,
+                    lambda p=bad_params: client.call("set_window_size", p),
+                )
+            except ClientBridgeError as exc:
+                bad_code = exc.code
+            assert bad_code == "BAD_REQUEST", f"expected BAD_REQUEST for {bad_params}, got {bad_code!r}"
+
+        win.activateWindow()
+        line_edit.setFocus()
+        app.processEvents()
+        QApplication.sendPostedEvents(None, 0)
+        assert QApplication.focusWidget() is line_edit
+        cleared = run_with_qt_loop(app, lambda: client.clear_focus())
+        assert cleared == {"cleared": True, "previous_class": "QLineEdit"}, cleared
+        assert QApplication.focusWidget() is None
+        cleared_again = run_with_qt_loop(app, lambda: client.clear_focus())
+        assert cleared_again == {"cleared": False, "previous_class": None}, cleared_again
     finally:
         controller.stop()
 

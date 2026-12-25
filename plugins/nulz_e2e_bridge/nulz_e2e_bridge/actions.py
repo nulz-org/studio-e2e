@@ -132,11 +132,31 @@ def _handle_ping(win: Any, params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _window_dpr(win: Any) -> float:
+    dpr_fn = getattr(win, "devicePixelRatioF", None)
+    if callable(dpr_fn):
+        with contextlib.suppress(RuntimeError, TypeError, ValueError):
+            raw = dpr_fn()
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                return float(raw)
+    return 1.0
+
+
 def _handle_get_state(win: Any, params: dict[str, Any]) -> dict[str, Any]:
     del params
     geom = win.geometry()
     theme_obj = getattr(win, "theme", None)
     theme_name = str(getattr(theme_obj, "name", "")) if theme_obj is not None else ""
+    raw_ui_scale = getattr(
+        getattr(getattr(win, "controller", None), "settings", None),
+        "ui_scale",
+        None,
+    )
+    ui_scale = (
+        float(raw_ui_scale)
+        if isinstance(raw_ui_scale, (int, float)) and not isinstance(raw_ui_scale, bool)
+        else None
+    )
 
     modal = QApplication.activeModalWidget()
     popup = QApplication.activePopupWidget()
@@ -179,6 +199,8 @@ def _handle_get_state(win: Any, params: dict[str, Any]) -> dict[str, Any]:
         "window_title": str(win.windowTitle()),
         "window_visible": bool(win.isVisible()),
         "geometry": rect_to_dict(geom.x(), geom.y(), geom.width(), geom.height()),
+        "dpr": _window_dpr(win),
+        "ui_scale": ui_scale,
         "theme": theme_name,
         "active_modal": widget_info(modal) if modal is not None else None,
         "active_popup": widget_info(popup) if popup is not None else None,
@@ -922,6 +944,54 @@ def _handle_close_window(
     return {"closed": closed, "forced": False, "widget": info}
 
 
+def _handle_set_window_size(win: Any, params: dict[str, Any]) -> dict[str, Any]:
+    width = params.get("width")
+    height = params.get("height")
+    if isinstance(width, bool) or not isinstance(width, int) or width <= 0:
+        raise BridgeError(
+            "BAD_REQUEST",
+            f"set_window_size 'width' must be a positive integer, got {width!r}",
+        )
+    if isinstance(height, bool) or not isinstance(height, int) or height <= 0:
+        raise BridgeError(
+            "BAD_REQUEST",
+            f"set_window_size 'height' must be a positive integer, got {height!r}",
+        )
+    x = params.get("x")
+    y = params.get("y")
+    if x is not None and (isinstance(x, bool) or not isinstance(x, int)):
+        raise BridgeError(
+            "BAD_REQUEST",
+            f"set_window_size 'x' must be an integer, got {x!r}",
+        )
+    if y is not None and (isinstance(y, bool) or not isinstance(y, int)):
+        raise BridgeError(
+            "BAD_REQUEST",
+            f"set_window_size 'y' must be an integer, got {y!r}",
+        )
+    if x is not None and y is not None:
+        win.move(x, y)
+    win.resize(width, height)
+    for _ in range(2):
+        QApplication.processEvents()
+        QApplication.sendPostedEvents(None, 0)
+    geom = win.geometry()
+    return {
+        "geometry": rect_to_dict(geom.x(), geom.y(), geom.width(), geom.height()),
+        "dpr": _window_dpr(win),
+    }
+
+
+def _handle_clear_focus(win: Any, params: dict[str, Any]) -> dict[str, Any]:
+    del win, params
+    focused = QApplication.focusWidget()
+    if focused is not None and _is_alive(focused):
+        previous_class = type(focused).__name__
+        focused.clearFocus()
+        return {"cleared": True, "previous_class": previous_class}
+    return {"cleared": False, "previous_class": None}
+
+
 def _handle_process_events(win: Any, params: dict[str, Any]) -> dict[str, Any]:
     del win
     rounds = max(1, min(100, int(params.get("rounds", 2))))
@@ -1218,6 +1288,8 @@ ACTIONS: dict[str, ActionHandler] = {
     "drag_drop_mime": _handle_drag_drop_mime,
     "mouse_drag": _handle_mouse_drag,
     "screenshot": _handle_screenshot,
+    "set_window_size": _handle_set_window_size,
+    "clear_focus": _handle_clear_focus,
     "close_window": _handle_close_window,
     "process_events": _handle_process_events,
     "dialog_action": _handle_dialog_action,

@@ -84,6 +84,37 @@ def register_pytest_options(parser: pytest.Parser) -> None:
         default=None,
         help="Directory where screenshots, widget trees, and logs are saved on test failure.",
     )
+    group.addoption(
+        "--visual-mode",
+        action="store",
+        default="auto",
+        choices=("auto", "sanity", "compare", "update"),
+        help=(
+            "Visual regression mode: auto selects compare when "
+            "NULZ_E2E_VISUAL_DOCKER=1, else sanity."
+        ),
+    )
+    group.addoption(
+        "--visual-goldens-dir",
+        action="store",
+        default=str(REPO_ROOT / "visual" / "goldens"),
+        help="Directory holding golden visual baseline PNGs and manifest.json.",
+    )
+    group.addoption(
+        "--visual-report-dir",
+        action="store",
+        default=None,
+        help=(
+            "Directory where visual regression HTML diff reports are written "
+            "(defaults to <artifacts-dir>/visual-report or artifacts/visual-report)."
+        ),
+    )
+    group.addoption(
+        "--visual-always-report",
+        action="store_true",
+        default=False,
+        help="Write HTML visual reports even when scenes pass or run in sanity mode.",
+    )
 
 
 @pytest.fixture
@@ -118,6 +149,37 @@ def artifacts_dir(request: pytest.FixtureRequest) -> Path | None:
     if raw is None or not str(raw).strip():
         return None
     return Path(raw).expanduser().resolve()
+
+
+@pytest.fixture
+def visual_mode(request: pytest.FixtureRequest) -> str:
+    raw = str(request.config.getoption("--visual-mode")).strip().lower()
+    if raw == "auto":
+        return "compare" if os.environ.get("NULZ_E2E_VISUAL_DOCKER") == "1" else "sanity"
+    return raw
+
+
+@pytest.fixture
+def visual_goldens_dir(request: pytest.FixtureRequest) -> Path:
+    return Path(request.config.getoption("--visual-goldens-dir")).expanduser().resolve()
+
+
+@pytest.fixture
+def visual_report_dir(
+    request: pytest.FixtureRequest,
+    artifacts_dir: Path | None,
+) -> Path:
+    raw = request.config.getoption("--visual-report-dir")
+    if raw is not None and str(raw).strip():
+        return Path(raw).expanduser().resolve()
+    if artifacts_dir is not None:
+        return (artifacts_dir / "visual-report").resolve()
+    return (REPO_ROOT / "artifacts" / "visual-report").resolve()
+
+
+@pytest.fixture
+def visual_always_report(request: pytest.FixtureRequest) -> bool:
+    return bool(request.config.getoption("--visual-always-report"))
 
 
 @pytest.fixture

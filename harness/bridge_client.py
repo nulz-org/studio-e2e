@@ -598,6 +598,24 @@ class BridgeClient:
             params["locator"] = dict(locator)
         return self.call("dialog_action", params, async_dispatch=async_dispatch)
 
+    def set_window_size(
+        self,
+        width: int,
+        height: int,
+        *,
+        x: int | None = None,
+        y: int | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"width": int(width), "height": int(height)}
+        if x is not None:
+            params["x"] = int(x)
+        if y is not None:
+            params["y"] = int(y)
+        return self.call("set_window_size", params)
+
+    def clear_focus(self) -> dict[str, Any]:
+        return self.call("clear_focus", {})
+
     def process_events(self, *, rounds: int = 2, delay_ms: int = 0) -> dict[str, Any]:
         return self.call(
             "process_events",
