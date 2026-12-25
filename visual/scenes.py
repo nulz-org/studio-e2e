@@ -15,7 +15,7 @@ VISUAL_WINDOW_HEIGHT = 900
 VISUAL_SEEK_TIME_S = 12.5
 VISUAL_STUDIO_VERSION = "0.0.0-e2e"
 
-DYNAMIC_MASK_E2E_IDS: tuple[str, ...] = (
+DYNAMIC_MASK_UI_IDS: tuple[str, ...] = (
     "status.meta",
     "status.health_row",
     "status.fps_overlay",
@@ -323,7 +323,7 @@ def write_golden_manifest(
 
 
 __all__ = [
-    "DYNAMIC_MASK_E2E_IDS",
+    "DYNAMIC_MASK_UI_IDS",
     "VISUAL_PROFILES",
     "VISUAL_SEEK_TIME_S",
     "VISUAL_STUDIO_VERSION",

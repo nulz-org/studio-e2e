@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from visual import (
-    DYNAMIC_MASK_E2E_IDS,
+    DYNAMIC_MASK_UI_IDS,
     VISUAL_PROFILES,
     VISUAL_SEEK_TIME_S,
     VISUAL_STUDIO_VERSION,
@@ -294,7 +294,7 @@ def test_workspace_settings_and_golden_manifest(tmp_path: Path) -> None:
     assert VISUAL_STUDIO_VERSION == "0.0.0-e2e"
     assert set(VISUAL_PROFILES) == {"dark_1x", "day_1x", "dark_2x", "dark_ui_scale_125"}
     assert VISUAL_PROFILES["dark_2x"].xvfb_geometry == "3200x2000x24"
-    assert "shell.clock.group" in DYNAMIC_MASK_E2E_IDS
+    assert "shell.clock.group" in DYNAMIC_MASK_UI_IDS
 
     ws = build_visual_workspace()
     assert ws["version"] == 1

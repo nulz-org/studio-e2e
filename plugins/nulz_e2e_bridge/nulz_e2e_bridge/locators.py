@@ -60,9 +60,9 @@ def _is_alive(obj: QObject | None) -> bool:
     return True
 
 
-def _widget_e2e_id(widget: QObject) -> str:
+def _widget_ui_id(widget: QObject) -> str:
     try:
-        raw = widget.property("e2e_id")
+        raw = widget.property("ui_id")
     except (RuntimeError, TypeError):
         return ""
     if raw is None:
@@ -90,7 +90,7 @@ def _dynamic_properties(widget: QObject) -> dict[str, Any]:
     props: dict[str, Any] = {}
     for raw_name in widget.dynamicPropertyNames():
         name = bytes(raw_name.data()).decode("utf-8", "ignore")
-        if not name or name == "e2e_id" or name.startswith("_q_"):
+        if not name or name == "ui_id" or name.startswith("_q_"):
             continue
         try:
             val = widget.property(name)
@@ -155,7 +155,7 @@ def widget_info(widget: QWidget) -> dict[str, Any]:
 
     return {
         "class": type(widget).__name__,
-        "e2e_id": _widget_e2e_id(widget),
+        "ui_id": _widget_ui_id(widget),
         "object_name": widget.objectName(),
         "visible": bool(widget.isVisible()),
         "enabled": bool(widget.isEnabled()),
@@ -180,7 +180,7 @@ def action_info(action: QAction, *, action_key: str = "") -> dict[str, Any]:
     checkable = bool(action.isCheckable())
     return {
         "text": action.text(),
-        "e2e_id": _widget_e2e_id(action),
+        "ui_id": _widget_ui_id(action),
         "object_name": action.objectName(),
         "action_key": action_key or str(action.property("action_id") or ""),
         "enabled": bool(action.isEnabled()),
@@ -291,8 +291,8 @@ def _widget_candidates_text(widget: QWidget) -> list[str]:
 def _matches_locator(
     widget: QWidget,
     *,
-    e2e_id: str | None,
-    e2e_id_prefix: str | None,
+    ui_id: str | None,
+    ui_id_prefix: str | None,
     object_name: str | None,
     class_name: str | None,
     allow_inherits: bool,
@@ -303,9 +303,9 @@ def _matches_locator(
 ) -> bool:
     if visible_only and not widget.isVisible():
         return False
-    if e2e_id is not None and _widget_e2e_id(widget) != e2e_id:
+    if ui_id is not None and _widget_ui_id(widget) != ui_id:
         return False
-    if e2e_id_prefix is not None and not _widget_e2e_id(widget).startswith(e2e_id_prefix):
+    if ui_id_prefix is not None and not _widget_ui_id(widget).startswith(ui_id_prefix):
         return False
     if object_name is not None and widget.objectName() != object_name:
         return False
@@ -339,8 +339,8 @@ def _matches_locator(
 def _search_roots(
     roots: list[QWidget],
     *,
-    e2e_id: str | None,
-    e2e_id_prefix: str | None,
+    ui_id: str | None,
+    ui_id_prefix: str | None,
     object_name: str | None,
     class_name: str | None,
     properties: dict[str, Any] | None,
@@ -363,8 +363,8 @@ def _search_roots(
                     continue
                 if _matches_locator(
                     widget,
-                    e2e_id=e2e_id,
-                    e2e_id_prefix=e2e_id_prefix,
+                    ui_id=ui_id,
+                    ui_id_prefix=ui_id_prefix,
                     object_name=object_name,
                     class_name=class_name,
                     allow_inherits=allow_inherits,
@@ -416,8 +416,8 @@ def _parse_locator_fields(
         return str(val)
 
     return (
-        _opt_str("e2e_id"),
-        _opt_str("e2e_id_prefix"),
+        _opt_str("ui_id"),
+        _opt_str("ui_id_prefix"),
         _opt_str("object_name"),
         _opt_str("class_name"),
         properties,
@@ -441,8 +441,8 @@ def find_widgets(
             f"locator 'within' nesting exceeds maximum depth of {MAX_WITHIN_DEPTH}",
         )
     (
-        e2e_id,
-        e2e_id_prefix,
+        ui_id,
+        ui_id_prefix,
         object_name,
         class_name,
         properties,
@@ -453,8 +453,8 @@ def find_widgets(
     ) = _parse_locator_fields(locator)
 
     kwargs: dict[str, Any] = {
-        "e2e_id": e2e_id,
-        "e2e_id_prefix": e2e_id_prefix,
+        "ui_id": ui_id,
+        "ui_id_prefix": ui_id_prefix,
         "object_name": object_name,
         "class_name": class_name,
         "properties": properties,
@@ -620,18 +620,18 @@ def _match_action(
     action: QAction,
     key: str,
     *,
-    e2e_id: str | None,
+    ui_id: str | None,
     action_key: str | None,
     text: str | None,
 ) -> bool:
-    if text is not None and e2e_id is None and action_key is None and action.isSeparator():
+    if text is not None and ui_id is None and action_key is None and action.isSeparator():
         return False
-    if e2e_id is not None and _widget_e2e_id(action) != e2e_id:
+    if ui_id is not None and _widget_ui_id(action) != ui_id:
         return False
     if action_key is not None:
         prop_id = str(action.property("action_id") or "")
-        act_e2e = _widget_e2e_id(action)
-        if action_key not in (key, prop_id) and act_e2e != f"menu.{action_key}":
+        act_ui_id = _widget_ui_id(action)
+        if action_key not in (key, prop_id) and act_ui_id != f"menu.{action_key}":
             return False
     if text is not None:
         raw_txt = action.text()
@@ -643,14 +643,14 @@ def _match_action(
 def find_action_with_origin(
     main_window: QWidget,
     *,
-    e2e_id: str | None = None,
+    ui_id: str | None = None,
     action_key: str | None = None,
     text: str | None = None,
     strict: bool = False,
 ) -> tuple[QAction, QMenu | None]:
     """Resolve a QAction and return ``(action, popup_origin)`` if matched inside an active popup menu."""
-    if e2e_id is None and action_key is None and text is None:
-        raise BridgeError("BAD_REQUEST", "trigger_action requires e2e_id, action_key, or text")
+    if ui_id is None and action_key is None and text is None:
+        raise BridgeError("BAD_REQUEST", "trigger_action requires ui_id, action_key, or text")
 
     tiers: list[tuple[list[tuple[QAction, str]], QMenu | None]] = []
 
@@ -707,7 +707,7 @@ def find_action_with_origin(
         for act, key in tier:
             if id(act) in seen_match:
                 continue
-            if _match_action(act, key, e2e_id=e2e_id, action_key=action_key, text=text):
+            if _match_action(act, key, ui_id=ui_id, action_key=action_key, text=text):
                 seen_match.add(id(act))
                 matches.append((act, key))
         if matches:
@@ -722,14 +722,14 @@ def find_action_with_origin(
     raise BridgeError(
         "NOT_FOUND",
         "no matching QAction found",
-        {"e2e_id": e2e_id, "action_key": action_key, "text": text},
+        {"ui_id": ui_id, "action_key": action_key, "text": text},
     )
 
 
 def find_action(
     main_window: QWidget,
     *,
-    e2e_id: str | None = None,
+    ui_id: str | None = None,
     action_key: str | None = None,
     text: str | None = None,
     strict: bool = False,
@@ -737,7 +737,7 @@ def find_action(
     """Resolve a QAction across popup menus, window.menu_actions, menubar, and top-level trees."""
     action, _origin = find_action_with_origin(
         main_window,
-        e2e_id=e2e_id,
+        ui_id=ui_id,
         action_key=action_key,
         text=text,
         strict=strict,

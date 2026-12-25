@@ -18,7 +18,7 @@ from visual.report import (
     write_scene_report,
 )
 from visual.scenes import (
-    DYNAMIC_MASK_E2E_IDS,
+    DYNAMIC_MASK_UI_IDS,
     VISUAL_PROFILES,
     VISUAL_SEEK_TIME_S,
     VISUAL_STUDIO_VERSION,
@@ -33,7 +33,7 @@ from visual.scenes import (
 )
 
 __all__ = [
-    "DYNAMIC_MASK_E2E_IDS",
+    "DYNAMIC_MASK_UI_IDS",
     "VISUAL_PROFILES",
     "VISUAL_SEEK_TIME_S",
     "VISUAL_STUDIO_VERSION",

@@ -26,17 +26,17 @@ _REQUIRED_SHELL_IDS = frozenset(
 )
 
 
-def _collect_e2e_ids(node: Any) -> set[str]:
+def _collect_ui_ids(node: Any) -> set[str]:
     found: set[str] = set()
     if isinstance(node, dict):
-        e2e_id = node.get("e2e_id")
-        if isinstance(e2e_id, str) and e2e_id:
-            found.add(e2e_id)
+        ui_id = node.get("ui_id")
+        if isinstance(ui_id, str) and ui_id:
+            found.add(ui_id)
         for value in node.values():
-            found.update(_collect_e2e_ids(value))
+            found.update(_collect_ui_ids(value))
     elif isinstance(node, list):
         for item in node:
-            found.update(_collect_e2e_ids(item))
+            found.update(_collect_ui_ids(item))
     return found
 
 
@@ -86,14 +86,14 @@ def test_theme_toggle_fps_overlay_and_screenshot(
     initial_state = client.get_state()
     assert initial_state["theme"] == "dark"
 
-    client.trigger_action(e2e_id="menu.view.theme")
+    client.trigger_action(ui_id="menu.view.theme")
     day_state = client.wait_for_state(
         lambda s: s.get("theme") == "day",
         description="theme switched to day",
     )
     assert day_state["theme"] == "day"
 
-    client.trigger_action(e2e_id="menu.view.theme")
+    client.trigger_action(ui_id="menu.view.theme")
     dark_state = client.wait_for_state(
         lambda s: s.get("theme") == "dark",
         description="theme restored to dark",
@@ -101,14 +101,14 @@ def test_theme_toggle_fps_overlay_and_screenshot(
     assert dark_state["theme"] == "dark"
 
     initial_fps = bool(dark_state["fps_overlay_visible"])
-    client.trigger_action(e2e_id="menu.view.fps_overlay")
+    client.trigger_action(ui_id="menu.view.fps_overlay")
     toggled_fps_state = client.wait_for_state(
         lambda s: bool(s.get("fps_overlay_visible")) is (not initial_fps),
         description="FPS overlay toggled",
     )
     assert bool(toggled_fps_state["fps_overlay_visible"]) is (not initial_fps)
 
-    client.trigger_action(e2e_id="menu.view.fps_overlay")
+    client.trigger_action(ui_id="menu.view.fps_overlay")
     restored_fps_state = client.wait_for_state(
         lambda s: bool(s.get("fps_overlay_visible")) is initial_fps,
         description="FPS overlay restored",
@@ -133,10 +133,10 @@ def test_theme_toggle_fps_overlay_and_screenshot(
 
 def test_dump_tree_and_menubar_actions(studio_session: StudioSession) -> None:
     tree = studio_session.client.dump_tree(include_actions=True)
-    ids = _collect_e2e_ids(tree)
+    ids = _collect_ui_ids(tree)
 
     missing = sorted(_REQUIRED_SHELL_IDS - ids)
-    assert missing == [], f"Missing shell e2e_ids in dump_tree(): {missing}"
+    assert missing == [], f"Missing shell ui_ids in dump_tree(): {missing}"
 
     menu_actions = {eid for eid in ids if eid.startswith("menu.") and eid != "menu.bar"}
-    assert menu_actions, "Expected menubar action e2e_ids when include_actions=True"
+    assert menu_actions, "Expected menubar action ui_ids when include_actions=True"

@@ -29,7 +29,7 @@ from visual.comparator import (
 )
 from visual.report import VisualReportEntry, write_index_report, write_scene_report
 from visual.scenes import (
-    DYNAMIC_MASK_E2E_IDS,
+    DYNAMIC_MASK_UI_IDS,
     VISUAL_PROFILES,
     VISUAL_SEEK_TIME_S,
     VISUAL_STUDIO_VERSION,
@@ -42,9 +42,9 @@ from visual.scenes import (
 
 pytestmark = [pytest.mark.e2e, pytest.mark.visual]
 
-_WINDOW_ROOT_LOCATOR: dict[str, str] = {"e2e_id": "shell.window"}
-_CANVAS_LOCATOR: dict[str, str] = {"e2e_id": "workspace.canvas"}
-_CHROME_BAR_E2E_IDS: tuple[str, ...] = ("tabs.bar", "status.bar", "shell.toolbar.main")
+_WINDOW_ROOT_LOCATOR: dict[str, str] = {"ui_id": "shell.window"}
+_CANVAS_LOCATOR: dict[str, str] = {"ui_id": "workspace.canvas"}
+_CHROME_BAR_UI_IDS: tuple[str, ...] = ("tabs.bar", "status.bar", "shell.toolbar.main")
 _REPLAY_SEEK_TOLERANCE_S = 0.15
 _MIN_EDGE_DENSITY = 0.005
 _FULL_WINDOW_SIZE_TOLERANCE_FRAC = 0.05
@@ -155,7 +155,7 @@ def _ensure_channels_dock_open(client: BridgeClient) -> None:
     channels_state = state.get("dock_states", {}).get("channels")
     assert isinstance(channels_state, dict), f"Missing channels dock in dock_states: {state!r}"
     if not bool(channels_state.get("visible")):
-        client.click({"e2e_id": "dock.rail_tab.channels"})
+        client.click({"ui_id": "dock.rail_tab.channels"})
         client.wait_for_state(
             lambda s: bool(s.get("dock_states", {}).get("channels", {}).get("visible")),
             description="channels dock opened",
@@ -171,8 +171,8 @@ def _collect_dynamic_masks(
 ) -> list[MaskRect]:
     root_info = client.get_widget_info(root_locator)
     masks: list[MaskRect] = []
-    for e2e_id in DYNAMIC_MASK_E2E_IDS:
-        res = client.query({"e2e_id": e2e_id, "visible_only": True})
+    for ui_id in DYNAMIC_MASK_UI_IDS:
+        res = client.query({"ui_id": ui_id, "visible_only": True})
         matches = res.get("matches")
         if not isinstance(matches, list):
             continue
@@ -183,7 +183,7 @@ def _collect_dynamic_masks(
                     root_info,
                     dpr=dpr,
                     padding=2,
-                    label=e2e_id,
+                    label=ui_id,
                 )
                 if mask is not None:
                     masks.append(mask)
@@ -695,8 +695,8 @@ def test_visual_ui_scale_125(
 
     base_session = _launch_visual_profile(studio_launcher, base_profile, replay_csv)
     base_heights = {
-        eid: int(base_session.client.get_widget_info({"e2e_id": eid})["geometry"]["h"])
-        for eid in _CHROME_BAR_E2E_IDS
+        uid: int(base_session.client.get_widget_info({"ui_id": uid})["geometry"]["h"])
+        for uid in _CHROME_BAR_UI_IDS
     }
     base_session.stop(force=True)
 
@@ -709,10 +709,10 @@ def test_visual_ui_scale_125(
         assert scaled_state.get("ui_scale") == pytest.approx(1.25, abs=0.01)
 
         scaled_heights = {
-            eid: int(scaled_session.client.get_widget_info({"e2e_id": eid})["geometry"]["h"])
-            for eid in _CHROME_BAR_E2E_IDS
+            uid: int(scaled_session.client.get_widget_info({"ui_id": uid})["geometry"]["h"])
+            for uid in _CHROME_BAR_UI_IDS
         }
-        grown_bars = [eid for eid in _CHROME_BAR_E2E_IDS if scaled_heights[eid] > base_heights[eid]]
+        grown_bars = [uid for uid in _CHROME_BAR_UI_IDS if scaled_heights[uid] > base_heights[uid]]
         assert len(grown_bars) >= 2, (
             f"Expected at least two chrome bars to grow at ui_scale=1.25; "
             f"base={base_heights!r}, scaled={scaled_heights!r}"

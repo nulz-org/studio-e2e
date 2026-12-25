@@ -27,7 +27,7 @@ def test_workspace_tab_lifecycle_new_switch_and_delete(
     original_active_id = initial_state["active_tab_id"]
 
     try:
-        client.click({"e2e_id": "tabs.new_btn"}, async_dispatch=True)
+        client.click({"ui_id": "tabs.new_btn"}, async_dispatch=True)
         client.wait_for_modal(class_name="QInputDialog")
         client.type_text("E2E Temp Tab", clear=True)
         client.dialog_action("accept")
@@ -48,14 +48,14 @@ def test_workspace_tab_lifecycle_new_switch_and_delete(
             idx for idx, tab in enumerate(after_create["tabs"]) if tab["id"] == new_tab["id"]
         )
 
-        client.click_tab({"e2e_id": "tabs.qtabbar"}, index=original_idx)
+        client.click_tab({"ui_id": "tabs.qtabbar"}, index=original_idx)
         switched_back = client.wait_for_state(
             lambda s: s.get("active_tab_id") == original_active_id,
             description="switched back to original tab",
         )
         assert switched_back["active_tab_id"] == original_active_id
 
-        client.click_tab({"e2e_id": "tabs.qtabbar"}, index=new_idx)
+        client.click_tab({"ui_id": "tabs.qtabbar"}, index=new_idx)
         switched_new = client.wait_for_state(
             lambda s: s.get("active_tab_id") == new_tab["id"],
             description="switched to newly created tab",
@@ -63,7 +63,7 @@ def test_workspace_tab_lifecycle_new_switch_and_delete(
         assert switched_new["active_tab_id"] == new_tab["id"]
 
         client.click_tab(
-            {"e2e_id": "tabs.qtabbar"},
+            {"ui_id": "tabs.qtabbar"},
             index=new_idx,
             context_menu=True,
             async_dispatch=True,
@@ -96,16 +96,16 @@ def test_add_widget_modal_and_card_hover_resize_handles(
     before_ids = set(client.get_state()["widget_ids"])
 
     try:
-        client.trigger_action(e2e_id="menu.view.add_widget", async_dispatch=True)
-        client.wait_for_modal(e2e_id="dialog.widget_editor")
+        client.trigger_action(ui_id="menu.view.add_widget", async_dispatch=True)
+        client.wait_for_modal(ui_id="dialog.widget_editor")
 
-        client.wait_for({"e2e_id": "dialog.widget_editor.type"})
-        client.wait_for({"e2e_id": "dialog.widget_editor.title"})
-        client.wait_for({"e2e_id": "dialog.widget_editor.save_btn"})
+        client.wait_for({"ui_id": "dialog.widget_editor.type"})
+        client.wait_for({"ui_id": "dialog.widget_editor.title"})
+        client.wait_for({"ui_id": "dialog.widget_editor.save_btn"})
 
-        client.select_combo({"e2e_id": "dialog.widget_editor.type"}, text="Note")
-        client.set_text({"e2e_id": "dialog.widget_editor.title"}, "E2E Test Note")
-        client.click({"e2e_id": "dialog.widget_editor.save_btn"})
+        client.select_combo({"ui_id": "dialog.widget_editor.type"}, text="Note")
+        client.set_text({"ui_id": "dialog.widget_editor.title"}, "E2E Test Note")
+        client.click({"ui_id": "dialog.widget_editor.save_btn"})
         client.wait_for_no_modal()
 
         after_state = client.wait_for_state(
@@ -114,13 +114,13 @@ def test_add_widget_modal_and_card_hover_resize_handles(
         )
         new_id = next(iter(set(after_state["widget_ids"]) - before_ids))
 
-        card_loc = {"e2e_id": f"card.{new_id}"}
-        resize_br_loc = {"e2e_id": f"card.{new_id}.resize.br"}
-        collapse_loc = {"e2e_id": f"card.{new_id}.collapse"}
-        body_loc = {"e2e_id": f"card.{new_id}.body"}
+        card_loc = {"ui_id": f"card.{new_id}"}
+        resize_br_loc = {"ui_id": f"card.{new_id}.resize.br"}
+        collapse_loc = {"ui_id": f"card.{new_id}.collapse"}
+        body_loc = {"ui_id": f"card.{new_id}.body"}
 
         client.wait_for(card_loc)
-        title_info = client.get_widget_info({"e2e_id": f"card.{new_id}.title"})
+        title_info = client.get_widget_info({"ui_id": f"card.{new_id}.title"})
         assert title_info.get("text") == "E2E Test Note"
 
         client.hover(card_loc)
