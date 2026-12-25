@@ -48,4 +48,8 @@ jobs:
       - name: Sync locked environment
         run: uv sync --frozen
       - name: Run standalone unit tests
-        run: uv run --frozen pytest -q tests/test_launcher_and_protocol.py tests/test_visual_engine.py
+        run: >-
+          uv run --frozen pytest -q
+          tests/test_launcher_and_protocol.py
+          tests/test_visual_engine.py
+          tests/test_virtual_lab_unit.py

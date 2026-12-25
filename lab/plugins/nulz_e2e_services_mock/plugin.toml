@@ -1,0 +1,9 @@
+[plugin]
+id = "nulz.e2e.services_mock"
+name = "nulz E2E Services Mock"
+version = "0.1.0"
+api_version = "1.0"
+entrypoint = "nulz_e2e_services_mock:E2EServicesMockPlugin"
+default_enabled = false
+capabilities = []
+description = "Toolkit-free mock PluginCatalogService and UpdateService injector for E2E testing."

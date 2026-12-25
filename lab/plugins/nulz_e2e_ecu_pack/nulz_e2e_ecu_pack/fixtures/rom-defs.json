@@ -1,0 +1,218 @@
+{
+  "schema_version": 1,
+  "roms": [
+    {
+      "rom_id": {
+        "xmlid": "E2E_SYNTH_8K",
+        "internal_id_address": 16,
+        "internal_id_string": "E2E_SYNTH_8K",
+        "file_size": 8192,
+        "endian": "big",
+        "checksum_module": "e2e_synth",
+        "ecu_id": "E2E_SYNTH_8K",
+        "make": "Nulz",
+        "model": "VirtualECU"
+      },
+      "checksum_layout": {
+        "key": "e2e_synth_sum16",
+        "rom_size": 8192,
+        "recalculation_order": [
+          "main_sum16"
+        ],
+        "sum16": [
+          {
+            "key": "main_sum16",
+            "field": 8190,
+            "start": 0,
+            "end": 8190
+          }
+        ]
+      },
+      "live_tuning": {
+        "protocol": "e2e-live",
+        "allowed_windows": [
+          [
+            256,
+            1536
+          ]
+        ],
+        "capabilities": [
+          "ram_patch",
+          "readback_verify",
+          "revert"
+        ],
+        "bus_coexistence": "shared_can_control"
+      },
+      "tables": [
+        {
+          "id": "fuel_main",
+          "name": "Primary Fuel Map",
+          "category": "Fuel",
+          "type": "3D",
+          "storage_type": "uint16",
+          "endian": "big",
+          "size_x": 4,
+          "size_y": 4,
+          "address": 512,
+          "mirrors": [
+            768
+          ],
+          "scaling": {
+            "units": "AFR",
+            "expression": "x*0.01",
+            "to_raw": "x*100",
+            "format": "0.00",
+            "fine": 0.1,
+            "coarse": 0.5
+          },
+          "x_axis": {
+            "kind": "rom",
+            "address": 288,
+            "storage_type": "uint16",
+            "endian": "big",
+            "length": 4,
+            "name": "Engine RPM",
+            "channel_key": "engine_rpm",
+            "semantics": [
+              "rpm"
+            ],
+            "scaling": {
+              "units": "RPM",
+              "expression": "x",
+              "to_raw": "x",
+              "format": "0"
+            }
+          },
+          "y_axis": {
+            "kind": "rom",
+            "address": 320,
+            "storage_type": "uint16",
+            "endian": "big",
+            "length": 4,
+            "name": "Throttle",
+            "channel_key": "throttle_pos",
+            "semantics": [
+              "throttle"
+            ],
+            "scaling": {
+              "units": "%",
+              "expression": "x*0.1",
+              "to_raw": "x*10",
+              "format": "0.0"
+            }
+          },
+          "live_tuning": {
+            "live_tunable": true,
+            "mode": "ram_patch"
+          }
+        },
+        {
+          "id": "boost_target",
+          "name": "Target Boost",
+          "category": "Boost",
+          "type": "2D",
+          "storage_type": "uint16",
+          "endian": "big",
+          "size_x": 4,
+          "size_y": 1,
+          "address": 576,
+          "mirrors": [
+            832
+          ],
+          "scaling": {
+            "units": "kPa",
+            "expression": "x*0.1",
+            "to_raw": "x*10",
+            "format": "0.0",
+            "fine": 1.0,
+            "coarse": 5.0
+          },
+          "x_axis": {
+            "kind": "rom",
+            "address": 288,
+            "storage_type": "uint16",
+            "endian": "big",
+            "length": 4,
+            "name": "Engine RPM",
+            "channel_key": "engine_rpm",
+            "semantics": [
+              "rpm"
+            ],
+            "scaling": {
+              "units": "RPM",
+              "expression": "x",
+              "to_raw": "x",
+              "format": "0"
+            }
+          },
+          "live_tuning": {
+            "live_tunable": true,
+            "mode": "ram_patch"
+          }
+        },
+        {
+          "id": "rev_limit",
+          "name": "Rev Limit",
+          "category": "Limiters",
+          "type": "1D",
+          "storage_type": "uint16",
+          "endian": "big",
+          "size_x": 1,
+          "size_y": 1,
+          "address": 608,
+          "mirrors": [
+            864
+          ],
+          "scaling": {
+            "units": "RPM",
+            "expression": "x",
+            "to_raw": "x",
+            "format": "0",
+            "fine": 50.0,
+            "coarse": 250.0
+          }
+        },
+        {
+          "id": "launch_enable",
+          "name": "Launch Control",
+          "category": "Switches",
+          "type": "Switch",
+          "storage_type": "uint8",
+          "size_x": 1,
+          "size_y": 1,
+          "address": 624,
+          "states": [
+            {
+              "name": "Disabled",
+              "data_hex": "00"
+            },
+            {
+              "name": "Enabled",
+              "data_hex": "01"
+            }
+          ]
+        },
+        {
+          "id": "feature_flags",
+          "name": "Feature Flags",
+          "category": "Switches",
+          "type": "BitwiseSwitch",
+          "storage_type": "uint8",
+          "size_x": 1,
+          "size_y": 1,
+          "address": 628,
+          "bits": [
+            {
+              "name": "FlatFootShift",
+              "position": 0
+            },
+            {
+              "name": "AutoBlip",
+              "position": 1
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
