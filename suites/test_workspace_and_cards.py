@@ -32,7 +32,11 @@ def test_workspace_tab_lifecycle_new_switch_and_delete(
     try:
         client.click({"ui_id": "tabs.new_btn"}, async_dispatch=True)
         client.wait_for_modal(class_name="QInputDialog")
-        client.type_text("E2E Temp Tab", clear=True)
+        client.type_text(
+            "E2E Temp Tab",
+            locator={"class_name": "QLineEdit", "scope": "modal"},
+            clear=True,
+        )
         client.dialog_action("accept")
         client.wait_for_no_modal()
 

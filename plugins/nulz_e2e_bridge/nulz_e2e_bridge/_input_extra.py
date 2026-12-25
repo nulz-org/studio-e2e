@@ -103,6 +103,28 @@ def _resolve_key(key: str, text: str) -> tuple[int, str]:
     raise BridgeError("BAD_REQUEST", f"unknown key name: {key!r}")
 
 
+def resolve_focus_target(fallback: QWidget | None = None) -> QWidget | None:
+    """Resolve the active keyboard target, preferring an open modal over stale main-window focus."""
+    focused = QApplication.focusWidget()
+    modal = QApplication.activeModalWidget()
+    if modal is not None and _is_alive(modal):
+        if (
+            focused is not None
+            and _is_alive(focused)
+            and (focused is modal or modal.isAncestorOf(focused))
+        ):
+            return focused
+        modal_focus = modal.focusWidget()
+        if _is_alive(modal_focus):
+            return modal_focus
+        return modal
+    if focused is not None and _is_alive(focused):
+        return focused
+    if fallback is not None and _is_alive(fallback):
+        return fallback
+    return None
+
+
 def prepare_key_press(
     key: str,
     *,
@@ -110,7 +132,7 @@ def prepare_key_press(
     widget: QWidget | None = None,
     text: str = "",
 ) -> tuple[QWidget, Callable[[], None]]:
-    target = widget if widget is not None else QApplication.focusWidget()
+    target = widget if widget is not None else resolve_focus_target()
     if target is None:
         raise BridgeError("NOT_FOUND", "no focused widget available for key_press")
     mods = parse_modifiers(modifiers)
@@ -146,7 +168,7 @@ def type_text(
     widget: QWidget | None = None,
     clear: bool = False,
 ) -> QWidget:
-    target = widget if widget is not None else QApplication.focusWidget()
+    target = widget if widget is not None else resolve_focus_target()
     if target is None:
         raise BridgeError("NOT_FOUND", "no focused widget available for type_text")
     target.setFocus(Qt.FocusReason.MouseFocusReason)

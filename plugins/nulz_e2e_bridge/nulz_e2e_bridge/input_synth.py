@@ -10,6 +10,7 @@ from ._input_extra import (
     prepare_click_tab,
     prepare_drag_drop_mime,
     prepare_key_press,
+    resolve_focus_target,
     type_text,
 )
 from ._input_pointer import (
@@ -48,6 +49,7 @@ __all__ = [
     "prepare_key_press",
     "prepare_right_click",
     "resolve_event_target",
+    "resolve_focus_target",
     "right_click",
     "type_text",
 ]
