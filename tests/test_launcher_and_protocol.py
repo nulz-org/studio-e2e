@@ -9,11 +9,10 @@ import socketserver
 import sys
 import threading
 import time
-from collections.abc import Callable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -25,9 +24,13 @@ from harness.app_launcher import (
     build_isolated_env,
     build_isolated_settings,
     build_launch_command,
+    launch_studio,
 )
 from harness.bridge_client import DEFAULT_TAB_BAR_LOCATOR, BridgeClient, BridgeError
 from harness.mcp_client import McpError, McpHttpClient, McpStdioClient
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 class _MockBridgeServer(socketserver.ThreadingTCPServer):
@@ -226,7 +229,7 @@ def test_bridge_client_rpc_success_error_and_async_dispatch(tmp_path: Path) -> N
     png_bytes = b"\x89PNG\r\n\x1a\nfake"
 
     def _handler(req: dict[str, Any]) -> dict[str, Any]:
-        if req["token"] != "secret-token":
+        if req["token"] != "secret-token":  # noqa: S105
             return {
                 "id": req["id"],
                 "ok": False,
@@ -255,7 +258,7 @@ def test_bridge_client_rpc_success_error_and_async_dispatch(tmp_path: Path) -> N
 
     server, thread = _start_mock_bridge(_handler)
     try:
-        host, port = server.server_address
+        host, port = server.server_address[0], server.server_address[1]
         client = BridgeClient(str(host), int(port), "secret-token", timeout=5.0)
         assert client.ping() == {"pong": True}
 
@@ -365,7 +368,7 @@ def test_bridge_client_rpc_success_error_and_async_dispatch(tmp_path: Path) -> N
         with server.lock:
             click_req = next(r for r in server.requests if r["method"] == "click")
             assert click_req["async_dispatch"] is True
-            assert click_req["token"] == "secret-token"
+            assert click_req["token"] == "secret-token"  # noqa: S105
             assert click_req["timeout_s"] == 5.0
             tab_req = next(r for r in server.requests if r["method"] == "click_tab")
             assert tab_req["async_dispatch"] is True
@@ -420,22 +423,22 @@ def test_bridge_client_resolves_relative_paths_against_client_cwd(
 
     server, thread = _start_mock_bridge(_handler)
     try:
-        host, port = server.server_address
+        host, port = server.server_address[0], server.server_address[1]
         client = BridgeClient(str(host), int(port), "secret-token", timeout=5.0)
 
         client.screenshot(output_path="rel_shots/cap.png")
         client.dialog_action("set_file", file_path="rel_data/sample.dbc")
 
-        expected_shot = os.path.abspath("rel_shots/cap.png")
-        expected_file = os.path.abspath("rel_data/sample.dbc")
+        expected_shot = str(Path("rel_shots/cap.png").resolve())
+        expected_file = str(Path("rel_data/sample.dbc").resolve())
 
         with server.lock:
             shot_req = next(r for r in server.requests if r["method"] == "screenshot")
             dlg_req = next(r for r in server.requests if r["method"] == "dialog_action")
 
-        assert os.path.isabs(shot_req["params"]["output_path"])
+        assert Path(shot_req["params"]["output_path"]).is_absolute()
         assert shot_req["params"]["output_path"] == expected_shot
-        assert os.path.isabs(dlg_req["params"]["file_path"])
+        assert Path(dlg_req["params"]["file_path"]).is_absolute()
         assert dlg_req["params"]["file_path"] == expected_file
         assert (tmp_path / "rel_shots" / "cap.png").read_bytes() == png_bytes
     finally:
@@ -473,7 +476,7 @@ def test_bridge_client_wait_helpers() -> None:
 
     server, thread = _start_mock_bridge(_handler)
     try:
-        host, port = server.server_address
+        host, port = server.server_address[0], server.server_address[1]
         client = BridgeClient(str(host), int(port), "tok", timeout=5.0)
 
         match = client.wait_for({"ui_id": "will.appear"}, timeout=2.0, poll_interval=0.01)
@@ -495,10 +498,10 @@ def test_bridge_client_wait_helpers() -> None:
 
 
 def test_mcp_http_client_and_stdio_client(tmp_path: Path) -> None:
-    expected_token = "mcp-test-bearer-token-123456"
+    expected_token = "mcp-test-bearer-token-123456"  # noqa: S105
 
     class _Handler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             del format, args
 
         def _write(self, status: int, payload: dict[str, Any]) -> None:
@@ -573,7 +576,7 @@ def test_mcp_http_client_and_stdio_client(tmp_path: Path) -> None:
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
-        host, port = httpd.server_address
+        host, port = httpd.server_address[0], httpd.server_address[1]
         config_dir = tmp_path / "config"
         config_dir.mkdir()
         (config_dir / "mcp-runtime.json").write_text(
@@ -594,7 +597,7 @@ def test_mcp_http_client_and_stdio_client(tmp_path: Path) -> None:
             client.call_rpc("does/not/exist")
         assert rpc_err.value.code == -32601
 
-        unauth_client = McpHttpClient(config_dir, token="bad", timeout=5.0)
+        unauth_client = McpHttpClient(config_dir, token="bad", timeout=5.0)  # noqa: S106
         with pytest.raises(McpError) as http_err:
             unauth_client.list_tools()
         assert http_err.value.status == 401
@@ -603,17 +606,12 @@ def test_mcp_http_client_and_stdio_client(tmp_path: Path) -> None:
 
     fake_stdio = tmp_path / "fake_stdio.py"
     fake_stdio.write_text(
-        "\n".join(
-            [
-                "import json, sys",
-                "for line in sys.stdin:",
-                "    msg = json.loads(line)",
-                "    resp = {'jsonrpc': '2.0', 'id': msg['id'], 'result': {'echo': msg['method']}}",
-                "    sys.stdout.write(json.dumps(resp) + '\\n')",
-                "    sys.stdout.flush()",
-            ]
-        )
-        + "\n",
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    resp = {'jsonrpc': '2.0', 'id': msg['id'], 'result': {'echo': msg['method']}}\n"
+        "    sys.stdout.write(json.dumps(resp) + '\\n')\n"
+        "    sys.stdout.flush()\n",
         encoding="utf-8",
     )
     with McpStdioClient([sys.executable, str(fake_stdio)], timeout=5.0) as proc:
@@ -626,20 +624,19 @@ def test_mcp_http_client_and_stdio_client(tmp_path: Path) -> None:
 def test_mcp_stdio_skips_notifications_and_raises_null_id_error(tmp_path: Path) -> None:
     fake_notif = tmp_path / "fake_stdio_notif.py"
     fake_notif.write_text(
-        "\n".join(
-            [
-                "import json, sys",
-                "for line in sys.stdin:",
-                "    msg = json.loads(line)",
-                "    notif = {'jsonrpc': '2.0', 'method': 'notifications/message', 'params': {'level': 'info'}}",
-                "    null_frame = {'jsonrpc': '2.0', 'id': None, 'result': {'ignored': True}}",
-                "    resp = {'jsonrpc': '2.0', 'id': msg['id'], 'result': {'echo': msg['method']}}",
-                "    for frame in (notif, null_frame, resp):",
-                "        sys.stdout.write(json.dumps(frame) + '\\n')",
-                "    sys.stdout.flush()",
-            ]
-        )
-        + "\n",
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    notif = {\n"
+        "        'jsonrpc': '2.0',\n"
+        "        'method': 'notifications/message',\n"
+        "        'params': {'level': 'info'},\n"
+        "    }\n"
+        "    null_frame = {'jsonrpc': '2.0', 'id': None, 'result': {'ignored': True}}\n"
+        "    resp = {'jsonrpc': '2.0', 'id': msg['id'], 'result': {'echo': msg['method']}}\n"
+        "    for frame in (notif, null_frame, resp):\n"
+        "        sys.stdout.write(json.dumps(frame) + '\\n')\n"
+        "    sys.stdout.flush()\n",
         encoding="utf-8",
     )
     with McpStdioClient([sys.executable, str(fake_notif)], timeout=5.0) as proc:
@@ -647,20 +644,132 @@ def test_mcp_stdio_skips_notifications_and_raises_null_id_error(tmp_path: Path) 
 
     fake_err = tmp_path / "fake_stdio_err.py"
     fake_err.write_text(
-        "\n".join(
-            [
-                "import json, sys",
-                "for line in sys.stdin:",
-                "    _ = json.loads(line)",
-                "    resp = {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32700, 'message': 'Parse error'}}",
-                "    sys.stdout.write(json.dumps(resp) + '\\n')",
-                "    sys.stdout.flush()",
-            ]
-        )
-        + "\n",
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    _ = json.loads(line)\n"
+        "    resp = {\n"
+        "        'jsonrpc': '2.0',\n"
+        "        'id': None,\n"
+        "        'error': {'code': -32700, 'message': 'Parse error'},\n"
+        "    }\n"
+        "    sys.stdout.write(json.dumps(resp) + '\\n')\n"
+        "    sys.stdout.flush()\n",
         encoding="utf-8",
     )
     with McpStdioClient([sys.executable, str(fake_err)], timeout=5.0) as proc:
         with pytest.raises(McpError, match="Parse error") as err_info:
             proc.request("ping")
         assert err_info.value.code == -32700
+
+
+def test_launch_studio_cleans_up_process_and_streams_on_startup_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import harness.app_launcher as launcher_mod
+
+    class _FakeProc:
+        def __init__(self, *, exit_code: int | None = None) -> None:
+            self.exit_code = exit_code
+            self.terminated = False
+            self.killed = False
+            self.waited = False
+
+        def poll(self) -> int | None:
+            return self.exit_code
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self.exit_code = -15
+
+        def kill(self) -> None:
+            self.killed = True
+            self.exit_code = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            self.waited = True
+            return 0 if self.exit_code is None else self.exit_code
+
+    # 1. Early process exit closes stdout/stderr streams before reading diagnostics.
+    streams_1: list[Any] = []
+    diag_closed_states: list[tuple[bool, bool]] = []
+    proc_1 = _FakeProc(exit_code=42)
+
+    def _fake_popen_1(cmd: list[str], **kwargs: Any) -> _FakeProc:
+        del cmd
+        streams_1.extend([kwargs["stdout"], kwargs["stderr"]])
+        return proc_1
+
+    real_format_diag = launcher_mod._format_diagnostics
+
+    def _spy_format_diag(stdout_path: Path, stderr_path: Path, log_path: Path) -> str:
+        diag_closed_states.append((streams_1[0].closed, streams_1[1].closed))
+        return real_format_diag(stdout_path, stderr_path, log_path)
+
+    monkeypatch.setattr(launcher_mod.subprocess, "Popen", _fake_popen_1)
+    monkeypatch.setattr(launcher_mod, "_format_diagnostics", _spy_format_diag)
+
+    cfg_1 = LaunchConfig(
+        case_dir=tmp_path / "early_exit",
+        studio_dir=tmp_path,
+        startup_timeout=1.0,
+    )
+    with pytest.raises(RuntimeError, match="exited prematurely"):
+        launch_studio(cfg_1)
+    assert diag_closed_states == [(True, True)]
+    assert proc_1.terminated is False
+
+    # 2. KeyboardInterrupt during handshake terminates the process and closes both streams.
+    streams_2: list[Any] = []
+    proc_2 = _FakeProc(exit_code=None)
+
+    def _fake_popen_2(cmd: list[str], **kwargs: Any) -> _FakeProc:
+        del cmd
+        streams_2.extend([kwargs["stdout"], kwargs["stderr"]])
+        return proc_2
+
+    def _interrupt_wait(*args: Any, **kwargs: Any) -> tuple[dict[str, Any] | None, int | None]:
+        del args, kwargs
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(launcher_mod.subprocess, "Popen", _fake_popen_2)
+    monkeypatch.setattr(launcher_mod, "_wait_for_handshake", _interrupt_wait)
+
+    cfg_2 = LaunchConfig(
+        case_dir=tmp_path / "kbd_interrupt",
+        studio_dir=tmp_path,
+        startup_timeout=1.0,
+    )
+    with pytest.raises(KeyboardInterrupt):
+        launch_studio(cfg_2)
+    assert proc_2.terminated is True
+    assert proc_2.waited is True
+    assert all(fh.closed for fh in streams_2)
+
+    # 3. Malformed handshake payload (KeyError) terminates the process and closes both streams.
+    streams_3: list[Any] = []
+    proc_3 = _FakeProc(exit_code=None)
+
+    def _fake_popen_3(cmd: list[str], **kwargs: Any) -> _FakeProc:
+        del cmd
+        streams_3.extend([kwargs["stdout"], kwargs["stderr"]])
+        return proc_3
+
+    def _bad_handshake(*args: Any, **kwargs: Any) -> tuple[dict[str, Any] | None, int | None]:
+        del args, kwargs
+        return ({"host": "127.0.0.1"}, None)
+
+    monkeypatch.setattr(launcher_mod.subprocess, "Popen", _fake_popen_3)
+    monkeypatch.setattr(launcher_mod, "_wait_for_handshake", _bad_handshake)
+
+    cfg_3 = LaunchConfig(
+        case_dir=tmp_path / "bad_handshake",
+        studio_dir=tmp_path,
+        startup_timeout=1.0,
+    )
+    with pytest.raises(KeyError):
+        launch_studio(cfg_3)
+    assert proc_3.terminated is True
+    assert proc_3.waited is True
+    assert all(fh.closed for fh in streams_3)

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from harness.app_launcher import StudioSession
 from harness.mcp_client import McpStdioClient
+
+if TYPE_CHECKING:
+    from harness.app_launcher import StudioSession
 
 pytestmark = pytest.mark.e2e
 

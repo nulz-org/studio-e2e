@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from typing import TYPE_CHECKING, Any
 
 import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 from harness.fixtures import (
     artifacts_dir,
@@ -48,7 +51,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 def pytest_runtest_makereport(
     item: pytest.Item,
     call: pytest.CallInfo[object],
-) -> Generator[None, None, None]:
+) -> Generator[None, Any, None]:
     del call
     outcome = yield
     report = outcome.get_result()

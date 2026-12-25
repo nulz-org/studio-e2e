@@ -5,10 +5,12 @@ from __future__ import annotations
 import copy
 import json
 import math
-from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from pathlib import Path
 
 VISUAL_WINDOW_WIDTH = 1440
 VISUAL_WINDOW_HEIGHT = 900

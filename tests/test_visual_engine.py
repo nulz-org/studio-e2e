@@ -99,7 +99,9 @@ def test_compare_tolerance_within_vs_above() -> None:
 
     for y in range(20, 140):
         for x in range(20, 220):
-            r, g, b = base.getpixel((x, y))
+            pixel = base.getpixel((x, y))
+            assert isinstance(pixel, tuple) and len(pixel) == 3
+            r, g, b = pixel
             w_px[x, y] = (min(255, r + 3), g, b)
             a_px[x, y] = (min(255, r + 24), g, b)
 
@@ -539,15 +541,15 @@ def test_docker_visual_files_are_valid_and_complete() -> None:
         "libxkbcommon-x11-0",
         "ENV PYTHON_VERSION=",
         "UV_PROJECT_ENVIRONMENT=/opt/nulz-e2e-venv",
-        "uv sync --frozen --no-install-project",
-        "/tmp/.X11-unix",
+        "uv sync --frozen --no-dev --no-install-project",
+        "/tmp/.X11-unix",  # noqa: S108
         "NULZ_E2E_VISUAL_DOCKER=1",
         "/etc/fonts/local.conf",
     ):
         assert token in dockerfile, f"Missing {token!r} in Dockerfile.e2e-visual"
 
     local_conf_path = repo_root / "docker" / "local.conf"
-    tree = ET.parse(local_conf_path)
+    tree = ET.parse(local_conf_path)  # noqa: S314
     assert tree.getroot().tag == "fontconfig"
     local_conf_text = local_conf_path.read_text(encoding="utf-8")
     assert "Liberation Sans" in local_conf_text

@@ -1,5 +1,10 @@
+SHELL := /bin/bash
+UV ?= uv
+UV_RUN ?= $(UV) run --frozen
 STUDIO_DIR ?= ../studio
-STUDIO_PYTHON ?= $(STUDIO_DIR)/tmp/qt-test-env/bin/python
+STUDIO_QT_ENV ?= $(STUDIO_DIR)/tmp/qt-test-env
+STUDIO_PYTHON ?=
+STUDIO_PYTHON_ARGS := $(if $(strip $(STUDIO_PYTHON)),--studio-python "$(STUDIO_PYTHON)",)
 QPA_PLATFORM ?= offscreen
 ARTIFACTS_DIR ?= artifacts
 VISUAL_MODE ?= auto
@@ -8,32 +13,96 @@ VISUAL_REPORT_DIR ?= $(ARTIFACTS_DIR)/visual-report
 DOCKER_VISUAL_IMAGE ?= nulz-studio-e2e-visual:local
 DOCKER_PLATFORM ?= linux/amd64
 
-.PHONY: sync lint format-check test-unit test-e2e test-visual docker-visual-build docker-visual-test docker-visual-update-goldens test-all clean
+.PHONY: help sync check static-check lint format-check typecheck typecheck-bridge check-deps check-deadcode check-file-limits check-shell check-workflows check-toml hooks-install test-unit test-e2e test-visual docker-visual-build docker-visual-test docker-visual-update-goldens test-all clean
+
+help:
+	@echo "nulz studio E2E targets:"
+	@echo "  make check              Run full static analysis (ruff, format, ty, deptry, vulture, file-limits, shellcheck, actionlint, tombi)"
+	@echo "  make static-check       Alias for make check"
+	@echo "  make lint               Run ruff check across the repository"
+	@echo "  make format-check       Run ruff format --check across the repository"
+	@echo "  make typecheck          Run strict ty type checking on toolkit-free harness, visual, tests, suites, and scripts"
+	@echo "  make typecheck-bridge   Run strict ty type checking on plugins/nulz_e2e_bridge against STUDIO_QT_ENV/STUDIO_PYTHON"
+	@echo "  make check-deps         Run deptry dependency checks"
+	@echo "  make check-deadcode     Run vulture dead-code detection"
+	@echo "  make check-file-limits  Enforce [tool.file_limits] physical line-count limits"
+	@echo "  make check-shell        Run shellcheck on tracked and untracked shell scripts"
+	@echo "  make check-workflows    Run actionlint (with shellcheck) on GitHub Actions workflows"
+	@echo "  make check-toml         Run tombi lint across tracked TOML files"
+	@echo "  make hooks-install      Install local pre-commit hooks from .pre-commit-config.yaml"
+	@echo "  make test-unit          Run unit and contract tests under tests/"
+	@echo "  make test-e2e           Run live out-of-process E2E suites under suites/"
+	@echo "  make test-visual        Run visual regression suite"
+	@echo "  make test-all           Run check, typecheck-bridge, test-unit, and test-e2e"
 
 sync:
-	uv sync
+	$(UV) sync
 
 lint:
-	uv run ruff check .
-	uv run ruff format --check .
+	$(UV_RUN) ruff check .
 
 format-check:
-	uv run ruff format --check .
+	$(UV_RUN) ruff format --check .
+
+typecheck:
+	$(UV_RUN) ty check --exclude plugins/nulz_e2e_bridge
+	$(UV_RUN) ty check --python-platform win32 --exclude plugins/nulz_e2e_bridge
+
+typecheck-bridge:
+	$(UV_RUN) ty check --python "$(if $(strip $(STUDIO_PYTHON)),$(STUDIO_PYTHON),$(STUDIO_QT_ENV))" --extra-search-path "$(STUDIO_DIR)" plugins/nulz_e2e_bridge
+
+check-deps:
+	$(UV_RUN) deptry .
+
+check-deadcode:
+	$(UV_RUN) vulture
+
+check-file-limits:
+	$(UV_RUN) python scripts/check_file_limits.py
+
+check-shell:
+	@set -euo pipefail; \
+	files=(); \
+	if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then \
+		while IFS= read -r -d '' f; do \
+			[[ -f "$$f" && ! -L "$$f" ]] && files+=("$$f"); \
+		done < <(git ls-files -z --cached --others --exclude-standard -- '*.sh'); \
+	else \
+		while IFS= read -r -d '' f; do \
+			[[ -f "$$f" && ! -L "$$f" ]] && files+=("$$f"); \
+		done < <(find . -path './.git' -prune -o -path './.venv' -prune -o -path './artifacts' -prune -o -path './tmp' -prune -o -type f -name '*.sh' -print0); \
+	fi; \
+	if (( $${#files[@]} > 0 )); then \
+		$(UV_RUN) shellcheck -- "$${files[@]}"; \
+	fi
+
+check-workflows:
+	$(UV_RUN) actionlint -shellcheck shellcheck
+
+check-toml:
+	$(UV_RUN) tombi lint --offline --error-on-warnings
+
+static-check: lint format-check typecheck check-deps check-deadcode check-file-limits check-shell check-workflows check-toml
+
+check: static-check
+
+hooks-install:
+	$(UV_RUN) pre-commit install
 
 test-unit:
-	uv run pytest -q tests --studio-dir "$(STUDIO_DIR)" --studio-python "$(STUDIO_PYTHON)"
+	$(UV_RUN) pytest -q tests --studio-dir "$(STUDIO_DIR)" $(STUDIO_PYTHON_ARGS)
 
 test-e2e:
-	uv run pytest -q suites \
+	$(UV_RUN) pytest -q suites \
 		--studio-dir "$(STUDIO_DIR)" \
-		--studio-python "$(STUDIO_PYTHON)" \
+		$(STUDIO_PYTHON_ARGS) \
 		--qpa-platform "$(QPA_PLATFORM)" \
 		--artifacts-dir "$(ARTIFACTS_DIR)"
 
 test-visual:
-	uv run pytest -q suites/test_visual_regression.py \
+	$(UV_RUN) pytest -q suites/test_visual_regression.py \
 		--studio-dir "$(STUDIO_DIR)" \
-		--studio-python "$(STUDIO_PYTHON)" \
+		$(STUDIO_PYTHON_ARGS) \
 		--qpa-platform "$(QPA_PLATFORM)" \
 		--artifacts-dir "$(ARTIFACTS_DIR)" \
 		--visual-mode "$(VISUAL_MODE)" \
@@ -61,7 +130,7 @@ docker-visual-update-goldens:
 		-v "$(CURDIR):/workspace/studio-e2e" \
 		"$(DOCKER_VISUAL_IMAGE)" --mode update
 
-test-all: lint test-unit test-e2e
+test-all: check typecheck-bridge test-unit test-e2e
 
 clean:
 	rm -rf "$(ARTIFACTS_DIR)" .pytest_cache .ruff_cache

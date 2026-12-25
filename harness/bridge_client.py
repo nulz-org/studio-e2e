@@ -8,9 +8,11 @@ import os
 import socket
 import threading
 import time
-from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
 DEFAULT_TAB_BAR_LOCATOR: dict[str, str] = {"ui_id": "tabs.qtabbar"}
 _UNSET: Any = object()
@@ -18,7 +20,7 @@ _UNSET: Any = object()
 
 def _resolve_client_path(path: Path | str) -> Path:
     """Resolve relative paths against the client cwd while preserving symlinks."""
-    return Path(os.path.abspath(os.path.expanduser(str(path))))
+    return Path(os.path.abspath(Path(path).expanduser()))  # noqa: PTH100
 
 
 class BridgeError(RuntimeError):
@@ -152,7 +154,7 @@ class BridgeClient:
     def _safe_state_summary(self) -> str:
         try:
             state = self.get_state()
-        except Exception as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             return f"<state unavailable: {exc}>"
         return json.dumps(state, ensure_ascii=False, sort_keys=True)
 
@@ -209,7 +211,9 @@ class BridgeClient:
             except BridgeError as exc:
                 last_error = str(exc)
             if time.monotonic() >= deadline:
-                detail = f"; last error: {last_error}" if last_error else ""
+                detail = (
+                    f"; last error: {last_error}" if last_error is not None and last_error else ""
+                )
                 raise TimeoutError(
                     f"Timed out after {timeout:.2f}s waiting for locator {locator!r}{detail}; "
                     f"state={self._safe_state_summary()}"
@@ -273,7 +277,7 @@ class BridgeClient:
             if ui_id is not None and modal.get("ui_id") != ui_id:
                 return False
             modal_cls = modal.get("class") or modal.get("class_name")
-            return class_name is None or modal_cls == class_name
+            return class_name is None or (isinstance(modal_cls, str) and modal_cls == class_name)
 
         desc_parts = ["active modal"]
         if ui_id is not None:
@@ -294,7 +298,7 @@ class BridgeClient:
     # Input & UI actions
     # ------------------------------------------------------------------
 
-    def click(
+    def click(  # noqa: PLR0913
         self,
         locator: dict[str, Any],
         *,
@@ -407,7 +411,7 @@ class BridgeClient:
         *,
         text: str | None = None,
         index: int | None = None,
-        data: Any = _UNSET,
+        data: object = _UNSET,
         emit_activated: bool = True,
     ) -> dict[str, Any]:
         if text is None and index is None and data is _UNSET:
@@ -424,14 +428,14 @@ class BridgeClient:
             params["data"] = data
         return self.call("select_combo", params)
 
-    def select_list_item(
+    def select_list_item(  # noqa: PLR0913
         self,
         locator: dict[str, Any],
         *,
         text: str | None = None,
         text_contains: str | None = None,
         row: int | None = None,
-        user_data: Any = None,
+        user_data: object = None,
         column: int = 0,
         click: bool = True,
         double_click: bool = False,
@@ -459,7 +463,7 @@ class BridgeClient:
             params["user_data"] = user_data
         return self.call("select_list_item", params, async_dispatch=async_dispatch)
 
-    def click_tab(
+    def click_tab(  # noqa: PLR0913
         self,
         locator: dict[str, Any] | None = None,
         *,
@@ -482,7 +486,7 @@ class BridgeClient:
             params["text"] = text
         return self.call("click_tab", params, async_dispatch=async_dispatch)
 
-    def trigger_action(
+    def trigger_action(  # noqa: PLR0913
         self,
         *,
         ui_id: str | None = None,
@@ -523,7 +527,7 @@ class BridgeClient:
             params["pos"] = [int(pos[0]), int(pos[1])]
         return self.call("drag_drop_mime", params)
 
-    def mouse_drag(
+    def mouse_drag(  # noqa: PLR0913
         self,
         source_locator: dict[str, Any],
         *,
@@ -574,7 +578,7 @@ class BridgeClient:
                 target_path.write_bytes(base64.b64decode(encoded))
         return result
 
-    def dialog_action(
+    def dialog_action(  # noqa: PLR0913
         self,
         action: str = "accept",
         *,

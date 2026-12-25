@@ -62,7 +62,7 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python \
 RUN uv python install "${PYTHON_VERSION}"
 
 COPY pyproject.toml uv.lock /tmp/e2e-deps/
-RUN uv sync --frozen --no-install-project --python "${PYTHON_VERSION}" --project /tmp/e2e-deps \
+RUN uv sync --frozen --no-dev --no-install-project --python "${PYTHON_VERSION}" --project /tmp/e2e-deps \
     && rm -rf /tmp/e2e-deps /tmp/uv-cache \
     && chmod -R a+rX /opt/uv-python /opt/nulz-e2e-venv
 

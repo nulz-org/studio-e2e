@@ -9,8 +9,9 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 MCP_RUNTIME_FILE_NAME = "mcp-runtime.json"
@@ -27,7 +28,7 @@ class McpError(RuntimeError):
         *,
         code: int | str | None = None,
         status: int | None = None,
-        data: Any = None,
+        data: object = None,
     ) -> None:
         self.code = code
         self.status = status
@@ -50,10 +51,17 @@ def _normalize_base_url(raw_url: str) -> str:
     return base
 
 
+def _validate_http_url(url: str) -> str:
+    scheme = urlsplit(url).scheme.lower()
+    if scheme not in ("http", "https"):
+        raise McpError(f"Unsupported MCP URL scheme {scheme!r} in {url!r}")
+    return url
+
+
 class McpHttpClient:
     """Direct loopback client for nulz studio's Streamable HTTP MCP server."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         config_dir: Path,
         *,
@@ -100,9 +108,11 @@ class McpHttpClient:
         auth_path = self.config_dir / MCP_AUTH_FILE_NAME
         while True:
             doc = _read_json_file(auth_path)
-            raw_token = doc.get("token") if doc is not None else None
-            if isinstance(raw_token, str) and raw_token.strip():
-                return raw_token.strip()
+            raw_token: object = doc.get("token") if doc is not None else None
+            if isinstance(raw_token, str):
+                stripped = raw_token.strip()
+                if stripped:
+                    return stripped
             if time.monotonic() >= deadline:
                 raise McpError(
                     f"Timed out after {self.discovery_timeout:.2f}s waiting for {auth_path}"
@@ -116,9 +126,10 @@ class McpHttpClient:
             token = self._resolve_token()
             if token:
                 headers["Authorization"] = f"Bearer {token}"
-        req = Request(f"{base_url}/health", method="GET", headers=headers)
+        url = _validate_http_url(f"{base_url}/health")
+        req = Request(url, method="GET", headers=headers)  # noqa: S310
         try:
-            with urlopen(req, timeout=self.timeout) as resp:
+            with urlopen(req, timeout=self.timeout) as resp:  # noqa: S310
                 body = resp.read().decode("utf-8")
         except HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace").strip()
@@ -154,9 +165,10 @@ class McpHttpClient:
         }
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        req = Request(f"{base_url}/mcp", data=body, method="POST", headers=headers)
+        url = _validate_http_url(f"{base_url}/mcp")
+        req = Request(url, data=body, method="POST", headers=headers)  # noqa: S310
         try:
-            with urlopen(req, timeout=self.timeout) as resp:
+            with urlopen(req, timeout=self.timeout) as resp:  # noqa: S310
                 raw = resp.read()
         except HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace").strip()
@@ -233,7 +245,7 @@ class McpStdioClient:
         self._seq_lock = threading.Lock()
         self._seq = 0
 
-    def __enter__(self) -> McpStdioClient:
+    def __enter__(self) -> Self:
         self.start()
         return self
 
@@ -257,7 +269,7 @@ class McpStdioClient:
         self._stdout_queue = queue.Queue()
         with self._stderr_lock:
             self._stderr_lines = []
-        proc = subprocess.Popen(
+        proc = subprocess.Popen(  # noqa: S603
             self.command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -268,19 +280,23 @@ class McpStdioClient:
             env=self.env,
             cwd=str(self.cwd) if self.cwd is not None else None,
         )
+        stdout = proc.stdout
+        stderr = proc.stderr
+        if stdout is None or stderr is None:
+            proc.kill()
+            proc.wait(timeout=3.0)
+            raise RuntimeError("Failed to capture stdout/stderr pipes for MCP subprocess")
         self._process = proc
 
         def _read_stdout() -> None:
-            assert proc.stdout is not None
             try:
-                for line in proc.stdout:
+                for line in stdout:
                     self._stdout_queue.put(line)
             finally:
                 self._stdout_queue.put(None)
 
         def _read_stderr() -> None:
-            assert proc.stderr is not None
-            for line in proc.stderr:
+            for line in stderr:
                 with self._stderr_lock:
                     self._stderr_lines.append(line)
                     if len(self._stderr_lines) > 200:
@@ -321,6 +337,56 @@ class McpStdioClient:
                 with contextlib.suppress(OSError):
                     stream.close()
 
+    def _read_next_stdout_line(
+        self,
+        proc: subprocess.Popen[str],
+        method: str,
+        deadline: float,
+    ) -> str:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise McpError(
+                f"Timed out waiting for --mcp-stdio response to {method!r}; "
+                f"stderr={self._stderr_tail()}"
+            )
+        try:
+            raw_line = self._stdout_queue.get(timeout=remaining)
+        except queue.Empty as exc:
+            raise McpError(
+                f"Timed out waiting for --mcp-stdio response to {method!r}; "
+                f"stderr={self._stderr_tail()}"
+            ) from exc
+        if raw_line is None:
+            code = proc.poll()
+            raise McpError(
+                f"--mcp-stdio exited before replying to {method!r} (returncode={code}); "
+                f"stderr={self._stderr_tail()}"
+            )
+        return raw_line
+
+    @staticmethod
+    def _parse_matching_response(
+        stripped: str,
+        *,
+        method: str,
+        req_id: int,
+    ) -> dict[str, Any] | None:
+        try:
+            response = json.loads(stripped)
+        except ValueError as exc:
+            raise McpError(
+                f"Invalid JSON from --mcp-stdio for {method!r}: {exc}; line={stripped!r}"
+            ) from exc
+        if isinstance(response, dict):
+            if "id" not in response:
+                return None
+            resp_id = response["id"]
+            if resp_id is None and "error" not in response:
+                return None
+            if resp_id is not None and resp_id != req_id:
+                return None
+        return _extract_jsonrpc_result(response, method=method)
+
     def request(
         self,
         method: str,
@@ -328,7 +394,8 @@ class McpStdioClient:
         *,
         timeout: float | None = None,
     ) -> dict[str, Any]:
-        if self._process is None or self._process.stdin is None:
+        proc = self._process
+        if proc is None or proc.stdin is None:
             raise McpError("McpStdioClient is not started")
         req_id = self._next_id()
         payload = {
@@ -339,8 +406,8 @@ class McpStdioClient:
         }
         line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
         try:
-            self._process.stdin.write(line)
-            self._process.stdin.flush()
+            proc.stdin.write(line)
+            proc.stdin.flush()
         except OSError as exc:
             raise McpError(
                 f"Failed writing to --mcp-stdio stdin: {exc}; stderr={self._stderr_tail()}"
@@ -348,43 +415,12 @@ class McpStdioClient:
 
         deadline = time.monotonic() + (self.timeout if timeout is None else float(timeout))
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise McpError(
-                    f"Timed out waiting for --mcp-stdio response to {method!r}; "
-                    f"stderr={self._stderr_tail()}"
-                )
-            try:
-                raw_line = self._stdout_queue.get(timeout=remaining)
-            except queue.Empty as exc:
-                raise McpError(
-                    f"Timed out waiting for --mcp-stdio response to {method!r}; "
-                    f"stderr={self._stderr_tail()}"
-                ) from exc
-            if raw_line is None:
-                code = self._process.poll()
-                raise McpError(
-                    f"--mcp-stdio exited before replying to {method!r} (returncode={code}); "
-                    f"stderr={self._stderr_tail()}"
-                )
-            stripped = raw_line.strip()
+            stripped = self._read_next_stdout_line(proc, method, deadline).strip()
             if not stripped:
                 continue
-            try:
-                response = json.loads(stripped)
-            except ValueError as exc:
-                raise McpError(
-                    f"Invalid JSON from --mcp-stdio for {method!r}: {exc}; line={stripped!r}"
-                ) from exc
-            if isinstance(response, dict):
-                if "id" not in response:
-                    continue
-                resp_id = response["id"]
-                if resp_id is None and "error" not in response:
-                    continue
-                if resp_id is not None and resp_id != req_id:
-                    continue
-            return _extract_jsonrpc_result(response, method=method)
+            result = self._parse_matching_response(stripped, method=method, req_id=req_id)
+            if result is not None:
+                return result
 
     def initialize(
         self,

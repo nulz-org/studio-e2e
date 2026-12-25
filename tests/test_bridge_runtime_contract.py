@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 from harness.app_launcher import BRIDGE_PLUGIN_DIR, REPO_ROOT
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_bridge_runtime_contract_offscreen(
@@ -620,7 +623,9 @@ def main() -> None:
                 )
             except ClientBridgeError as exc:
                 bad_code = exc.code
-            assert bad_code == "BAD_REQUEST", f"expected BAD_REQUEST for {bad_params}, got {bad_code!r}"
+            assert bad_code == "BAD_REQUEST", (
+                f"expected BAD_REQUEST for {bad_params}, got {bad_code!r}"
+            )
 
         win.activateWindow()
         line_edit.setFocus()
@@ -721,9 +726,25 @@ def main() -> None:
     finally:
         close_ctrl_2.stop()
 
-    # 15. E2EBridgePlugin.register_ui prefers ctx.override_services / ctx.register_shutdown_listener,
-    # falls back cleanly to window methods and configure_services, prevents listener leaks on
-    # repeated register_ui, and restores AA_DontUseNativeDialogs idempotently.
+    # 14b. Deferred non-force close_window suppresses RuntimeError from target.close().
+    class _RuntimeErrorCloseWindow(QMainWindow):
+        def close(self) -> bool:
+            raise RuntimeError("Internal C++ object already deleted")
+
+    err_close_win = _RuntimeErrorCloseWindow()
+    deferred_close = dispatch_action(
+        "close_window",
+        err_close_win,
+        {"force": False},
+        async_dispatch=False,
+    )
+    assert hasattr(deferred_close, "trigger")
+    deferred_close.trigger()
+
+    # 15. E2EBridgePlugin.register_ui prefers ctx.override_services /
+    # ctx.register_shutdown_listener, falls back cleanly to window methods and
+    # configure_services, prevents listener leaks on repeated register_ui, and restores
+    # AA_DontUseNativeDialogs idempotently.
     class _LayeredServiceWindow(QMainWindow):
         def __init__(self) -> None:
             super().__init__()
@@ -899,7 +920,9 @@ def main() -> None:
         layered_ctx = _PluginCtx(layered_win)
         plugin = E2EBridgePlugin()
         plugin.register_ui(layered_ctx)
-        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
+        assert (
+            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
+        )
         assert layered_win.configure_calls == 0
         assert len(layered_ctx.override_calls) == 1
         assert set(layered_ctx.override_calls[0]) == {"dialogs"}
@@ -915,7 +938,9 @@ def main() -> None:
 
         # Re-registering without rollback restores prior state and leaks zero listeners.
         plugin.register_ui(layered_ctx)
-        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
+        assert (
+            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
+        )
         assert layered_win.configure_calls == 0
         assert len(layered_ctx.override_calls) == 2
         assert len(layered_win.override_calls) == 2
@@ -932,7 +957,9 @@ def main() -> None:
         )
         layered_cleanup = layered_ctx.cleanups[-1]
         layered_cleanup()
-        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
+        assert (
+            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
+        )
         assert layered_win.configure_calls == 0
         assert layered_win.undo_calls == 2
         assert len(layered_win.shutdown_listeners) == 0
@@ -954,13 +981,17 @@ def main() -> None:
 
         # Closed window skips service undo while restoring Qt attribute and clearing listener.
         plugin.register_ui(layered_ctx)
-        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
+        assert (
+            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
+        )
         assert len(layered_win.shutdown_listeners) == 1
         services_before_closed = layered_win.services
         undo_before_closed = layered_win.undo_calls
         layered_win.closed = True
         layered_ctx.rollback()
-        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
+        assert (
+            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
+        )
         assert layered_win.undo_calls == undo_before_closed
         assert layered_win.services is services_before_closed
         assert len(layered_win.shutdown_listeners) == 0
@@ -971,7 +1002,9 @@ def main() -> None:
         fb_ctx = _FallbackPluginCtx(fb_win)
         fb_plugin = E2EBridgePlugin()
         fb_plugin.register_ui(fb_ctx)
-        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
+        assert (
+            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
+        )
         assert fb_win.configure_calls == 0
         assert len(fb_win.override_calls) == 1
         assert len(fb_win.shutdown_listeners) == 1
@@ -986,7 +1019,9 @@ def main() -> None:
         assert len(fb_ctx.cleanups) == 2
 
         fb_ctx.cleanups[-1]()
-        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
+        assert (
+            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
+        )
         assert fb_win.undo_calls == 2
         assert len(fb_win.shutdown_listeners) == 0
         assert fb_win.services.dialogs is fb_initial.dialogs
@@ -998,7 +1033,9 @@ def main() -> None:
         legacy_ctx = _FallbackPluginCtx(legacy_win)
         legacy_plugin = E2EBridgePlugin()
         legacy_plugin.register_ui(legacy_ctx)
-        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
+        assert (
+            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
+        )
         assert isinstance(legacy_win.services.dialogs, QtDialogService)
         assert legacy_win.services.dialogs.native is False
         assert len(legacy_ctx.cleanups) == 1
@@ -1012,7 +1049,9 @@ def main() -> None:
         )
         legacy_cleanup = legacy_ctx.cleanups[-1]
         legacy_cleanup()
-        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
+        assert (
+            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
+        )
         assert legacy_win.services.dialogs is legacy_initial.dialogs
         assert legacy_win.services.dialogs.native is True
         assert legacy_win.services.plugin_catalog is sibling_catalog
@@ -1024,11 +1063,15 @@ def main() -> None:
 
         # Closed legacy window skips configure_services while restoring the Qt attribute.
         legacy_plugin.register_ui(legacy_ctx)
-        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
+        assert (
+            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
+        )
         legacy_calls_before_closed = legacy_win.configure_calls
         legacy_win.closed = True
         legacy_ctx.cleanups[-1]()
-        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
+        assert (
+            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
+        )
         assert legacy_win.configure_calls == legacy_calls_before_closed
 
         # Newer ctx with override_services wrapping legacy window falls back to configure_services.
@@ -1041,7 +1084,9 @@ def main() -> None:
         assert isinstance(legacy_win_2.services.dialogs, QtDialogService)
         assert legacy_win_2.services.dialogs.native is False
         override_only_ctx.cleanups[-1]()
-        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
+        assert (
+            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
+        )
         assert legacy_win_2.configure_calls == 2
         assert legacy_win_2.services.dialogs.native is True
     finally:

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
-from harness.app_launcher import StudioSession
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from harness.app_launcher import StudioSession
 
 pytestmark = pytest.mark.e2e
 
@@ -97,7 +100,10 @@ def test_non_native_file_dialog(
     studio_session: StudioSession,
     tmp_path: Path,
 ) -> None:
-    """Verify QFileDialog opens non-natively via WorkbenchServices DI and AA_DontUseNativeDialogs."""
+    """Verify QFileDialog opens non-natively.
+
+    Uses WorkbenchServices DI and AA_DontUseNativeDialogs.
+    """
     client = studio_session.client
     dbc_path = tmp_path / "sample.dbc"
     dbc_path.write_text(
@@ -134,7 +140,10 @@ def test_non_native_file_dialog(
 
 
 def test_non_native_color_dialog(studio_session: StudioSession) -> None:
-    """Verify QColorDialog opens non-natively via WorkbenchServices DI and AA_DontUseNativeDialogs."""
+    """Verify QColorDialog opens non-natively.
+
+    Uses WorkbenchServices DI and AA_DontUseNativeDialogs.
+    """
     client = studio_session.client
     try:
         client.trigger_action(ui_id="menu.ch.colors", async_dispatch=True)

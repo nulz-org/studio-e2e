@@ -9,16 +9,12 @@ import os
 import re
 import subprocess
 import time
-from collections.abc import Callable
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
 from PIL import Image
 
-from harness.app_launcher import StudioSession
-from harness.bridge_client import BridgeClient
 from visual.comparator import (
     CompareThresholds,
     MaskRect,
@@ -39,6 +35,13 @@ from visual.scenes import (
     golden_path,
     write_golden_manifest,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    from harness.app_launcher import StudioSession
+    from harness.bridge_client import BridgeClient
 
 pytestmark = [pytest.mark.e2e, pytest.mark.visual]
 
@@ -612,11 +615,12 @@ def test_visual_dark_2x_hidpi(
         required_w = profile.window_width * profile.qt_scale_factor
         required_h = profile.window_height * profile.qt_scale_factor
         if screen_size is not None and (screen_size[0] < required_w or screen_size[1] < required_h):
-            pytest.skip(
+            skip_reason = (
                 f"X11 screen {screen_size[0]}x{screen_size[1]} is smaller than required HiDPI "
                 f"window {required_w}x{required_h}; run with 3200x2000x24 Xvfb geometry or "
                 '-m "not visual_hidpi".'
             )
+            pytest.skip(skip_reason)  # ty: ignore[invalid-argument-type, too-many-positional-arguments]
 
     replay_csv = tmp_path / "deterministic_replay.csv"
     build_deterministic_replay_csv(replay_csv)

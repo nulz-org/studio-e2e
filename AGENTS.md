@@ -27,10 +27,12 @@ Run locally before opening a pull request:
 
 | Gate | Command | Scope |
 | --- | --- | --- |
-| Lint & Format | `make lint` | `ruff check .` and `ruff format --check .` |
+| Static Analysis | `make check` (alias `make static-check`) | `ruff check`, `ruff format --check`, strict `ty` (host and `win32`, excluding `plugins/nulz_e2e_bridge`), `deptry`, `vulture`, `scripts/check_file_limits.py`, `shellcheck`, `actionlint`, and `tombi` |
+| Bridge Type Check | `make typecheck-bridge` | Strict `ty` check on `plugins/nulz_e2e_bridge` against `STUDIO_QT_ENV`/`STUDIO_PYTHON` and `STUDIO_DIR` |
+| Pre-commit Hooks | `make hooks-install` | Installs local Git hooks from `.pre-commit-config.yaml` |
 | Unit & Contract Tests | `make test-unit` | `tests/` (harness, bridge plugin contract, bridge runtime contract, visual engine) |
 | Live E2E Suites | `make test-e2e` | `suites/` against an isolated `nulz studio` subprocess |
-| Full Suite | `make test-all` | Runs `lint`, `test-unit`, and `test-e2e` |
+| Full Suite | `make test-all` | Runs `check`, `typecheck-bridge`, `test-unit`, and `test-e2e` |
 
 ---
 

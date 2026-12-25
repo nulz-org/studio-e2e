@@ -1,0 +1,17 @@
+toml-version = "v1.0.0"
+
+[files]
+exclude = [
+  ".git/**",
+  ".venv/**",
+  "artifacts/**",
+  "tmp/**",
+  "dist/**",
+  "build/**",
+]
+
+[lint.rules]
+tables-out-of-order = "off"
+
+[schema]
+enabled = false

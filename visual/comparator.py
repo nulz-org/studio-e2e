@@ -104,11 +104,9 @@ def load_rgb_image(source: Image.Image | Path | bytes) -> Image.Image:
         with Image.open(source) as opened:
             opened.load()
             return _to_rgb(opened)
-    if isinstance(source, bytes):
-        with Image.open(io.BytesIO(source)) as opened:
-            opened.load()
-            return _to_rgb(opened)
-    raise TypeError(f"Unsupported image source type: {type(source).__name__}")
+    with Image.open(io.BytesIO(source)) as opened:
+        opened.load()
+        return _to_rgb(opened)
 
 
 def _extract_geometry(info: Mapping[str, Any]) -> tuple[float, float, float, float] | None:
@@ -176,9 +174,8 @@ def _compute_ssim(
     *,
     changed_pixels: int,
     max_channel_diff: int,
-    unmasked_pixels: int,
 ) -> float:
-    if unmasked_pixels == 0:
+    if not np.any(unmasked):
         return 0.0
     if max_channel_diff == 0:
         return 1.0
@@ -306,7 +303,6 @@ def compare_images(
             unmasked,
             changed_pixels=changed_pixels,
             max_channel_diff=max_channel_diff,
-            unmasked_pixels=unmasked_pixels,
         )
 
         ssim_ok = ssim >= thresholds.min_ssim

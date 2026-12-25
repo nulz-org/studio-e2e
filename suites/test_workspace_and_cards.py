@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import pytest
 
-from harness.app_launcher import StudioSession
+if TYPE_CHECKING:
+    from harness.app_launcher import StudioSession
 
 pytestmark = pytest.mark.e2e
 
