@@ -11,17 +11,20 @@ import secrets
 import socketserver
 import threading
 import traceback
-from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QEvent, QObject, QTimer
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QWidget
 
 from . import PLUGIN_ID
 from .actions import ACTIONS, ActionResult, DeferredAction, dispatch_action
 from .locators import BridgeError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -34,6 +37,15 @@ READY_RETRY_INTERVAL_MS = 15
 MAX_READY_RETRIES = 200
 
 
+@dataclass(frozen=True)
+class _ParsedRequest:
+    req_id: object
+    method: str
+    params: dict[str, Any]
+    async_dispatch: bool
+    timeout_s: float
+
+
 class _CallState:
     """Thread-safe completion holder decoupled from QEvent C++ lifetime."""
 
@@ -43,14 +55,14 @@ class _CallState:
         self._lock = threading.Lock()
         self.result: dict[str, Any] | None = None
         self.error: BridgeError | None = None
-        self.deferred_trigger: Callable[[], None] | None = None
+        self.deferred_trigger: Callable[[], object] | None = None
 
     def finish(
         self,
         *,
         result: dict[str, Any] | None = None,
         error: BridgeError | None = None,
-        deferred_trigger: Callable[[], None] | None = None,
+        deferred_trigger: Callable[[], object] | None = None,
     ) -> bool:
         with self._lock:
             if self.done.is_set():
@@ -77,7 +89,7 @@ class _DeferredEvent(QEvent):
 
     EVENT_TYPE = QEvent.Type(QEvent.registerEventType())
 
-    def __init__(self, trigger: Callable[[], None]) -> None:
+    def __init__(self, trigger: Callable[[], object]) -> None:
         super().__init__(self.EVENT_TYPE)
         self.trigger = trigger
 
@@ -104,7 +116,7 @@ class _MainThreadInvoker(QObject):
         except BridgeError as exc:
             state.finish(error=exc)
             return
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - report handler crashes as RPC errors
             state.finish(
                 error=BridgeError(
                     "INTERNAL_ERROR",
@@ -118,7 +130,7 @@ class _MainThreadInvoker(QObject):
             state.finish(result=res.result, deferred_trigger=res.trigger)
             return
 
-        state.finish(result=res if isinstance(res, dict) else {})
+        state.finish(result=res)
 
 
 class _ShowReadyWatcher(QObject):
@@ -185,7 +197,7 @@ class _BridgeTCPServer(socketserver.ThreadingTCPServer):
 
 
 def _error_response(
-    req_id: Any,
+    req_id: object,
     code: str,
     message: str,
     details: dict[str, Any] | None = None,
@@ -201,24 +213,9 @@ def _error_response(
     }
 
 
-def _process_request(
-    controller: BridgeServerController,
-    payload: Any,
-    *,
-    _deferred_sink: list[Callable[[], None]] | None = None,
-) -> dict[str, Any]:
-    if not isinstance(payload, dict):
-        return _error_response(None, "BAD_REQUEST", "request must be a JSON object")
-
-    req_id = payload.get("id")
-    raw_token = payload.get("token")
-    if not isinstance(raw_token, str) or not hmac.compare_digest(raw_token, controller.token):
-        return _error_response(req_id, "UNAUTHORIZED", "invalid or missing auth token")
-
-    method = payload.get("method")
-    if not isinstance(method, str) or not method:
-        return _error_response(req_id, "BAD_REQUEST", "request requires non-empty string 'method'")
-
+def _parse_dispatch_options(
+    req_id: object, payload: dict[str, Any]
+) -> tuple[dict[str, Any], bool, float] | dict[str, Any]:
     params = payload.get("params", {})
     if not isinstance(params, dict):
         return _error_response(req_id, "BAD_REQUEST", "'params' must be a JSON object")
@@ -230,29 +227,81 @@ def _process_request(
     raw_timeout = payload.get("timeout_s", DEFAULT_TIMEOUT_S)
     if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
         return _error_response(req_id, "BAD_REQUEST", "'timeout_s' must be a number")
-    timeout_s = max(0.1, float(raw_timeout))
+    return params, async_dispatch, max(0.1, float(raw_timeout))
+
+
+def _parse_request(payload: object, expected_token: str) -> _ParsedRequest | dict[str, Any]:
+    if not isinstance(payload, dict):
+        return _error_response(None, "BAD_REQUEST", "request must be a JSON object")
+
+    req_id = payload.get("id")
+    raw_token = payload.get("token")
+    if not isinstance(raw_token, str) or not hmac.compare_digest(raw_token, expected_token):
+        return _error_response(req_id, "UNAUTHORIZED", "invalid or missing auth token")
+
+    method = payload.get("method")
+    if not isinstance(method, str) or not method:
+        return _error_response(req_id, "BAD_REQUEST", "request requires non-empty string 'method'")
+
+    options = _parse_dispatch_options(req_id, payload)
+    if isinstance(options, dict):
+        return options
+    params, async_dispatch, timeout_s = options
 
     if method not in ACTIONS:
         return _error_response(req_id, "UNKNOWN_METHOD", f"unknown RPC method: {method!r}")
 
+    return _ParsedRequest(
+        req_id=req_id,
+        method=method,
+        params=params,
+        async_dispatch=async_dispatch,
+        timeout_s=timeout_s,
+    )
+
+
+def _process_request(
+    controller: BridgeServerController,
+    payload: object,
+    *,
+    _deferred_sink: list[Callable[[], object]] | None = None,
+) -> dict[str, Any]:
+    parsed = _parse_request(payload, controller.token)
+    if isinstance(parsed, dict):
+        return parsed
+
     try:
         result = controller.invoke_on_main_thread(
             lambda: dispatch_action(
-                method,
+                parsed.method,
                 controller.window,
-                params,
-                async_dispatch=async_dispatch,
+                parsed.params,
+                async_dispatch=parsed.async_dispatch,
             ),
-            async_dispatch=async_dispatch,
-            timeout_s=timeout_s,
+            async_dispatch=parsed.async_dispatch,
+            timeout_s=parsed.timeout_s,
             _deferred_sink=_deferred_sink,
         )
     except BridgeError as exc:
-        return _error_response(req_id, exc.code, exc.message, exc.details)
-    except Exception as exc:
-        return _error_response(req_id, "INTERNAL_ERROR", str(exc))
+        return _error_response(parsed.req_id, exc.code, exc.message, exc.details)
+    except Exception as exc:  # noqa: BLE001 - report dispatch failures as RPC errors
+        return _error_response(parsed.req_id, "INTERNAL_ERROR", str(exc))
 
-    return {"id": req_id, "ok": True, "result": result}
+    return {"id": parsed.req_id, "ok": True, "result": result}
+
+
+def _handle_line(
+    controller: BridgeServerController,
+    raw_line: bytes,
+    deferred_sink: list[Callable[[], object]],
+) -> dict[str, Any]:
+    if len(raw_line) > MAX_LINE_BYTES:
+        return _error_response(None, "BAD_REQUEST", "request line exceeds maximum length")
+    try:
+        payload = json.loads(raw_line.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return _error_response(None, "BAD_REQUEST", f"invalid JSON request: {exc}")
+    return _process_request(controller, payload, _deferred_sink=deferred_sink)
 
 
 class _BridgeRequestHandler(socketserver.StreamRequestHandler):
@@ -268,22 +317,10 @@ class _BridgeRequestHandler(socketserver.StreamRequestHandler):
                 break
             if not raw_line:
                 break
-            deferred_sink: list[Callable[[], None]] = []
-            if len(raw_line) > MAX_LINE_BYTES:
-                resp = _error_response(None, "BAD_REQUEST", "request line exceeds maximum length")
-            elif not raw_line.strip():
+            if len(raw_line) <= MAX_LINE_BYTES and not raw_line.strip():
                 continue
-            else:
-                try:
-                    payload = json.loads(raw_line.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    resp = _error_response(None, "BAD_REQUEST", f"invalid JSON request: {exc}")
-                else:
-                    resp = _process_request(
-                        controller,
-                        payload,
-                        _deferred_sink=deferred_sink,
-                    )
+            deferred_sink: list[Callable[[], object]] = []
+            resp = _handle_line(controller, raw_line, deferred_sink)
             encoded = (json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
                 "utf-8"
             )
@@ -299,7 +336,7 @@ class _BridgeRequestHandler(socketserver.StreamRequestHandler):
 class BridgeServerController:
     """Owns the loopback TCP RPC server, Qt main-thread invoker, and handshake lifecycle."""
 
-    def __init__(self, window: Any) -> None:
+    def __init__(self, window: QWidget) -> None:
         self.window = window
         self.token = secrets.token_urlsafe(24)
         self.port = 0
@@ -337,7 +374,7 @@ class BridgeServerController:
         if self.window.isVisible():
             self._watcher.trigger()
 
-    def post_deferred(self, trigger: Callable[[], None]) -> None:
+    def post_deferred(self, trigger: Callable[[], object]) -> None:
         """Queue a post-response deferred action onto the Qt GUI thread."""
         with self._lock:
             if self._stopped:
@@ -354,7 +391,7 @@ class BridgeServerController:
         *,
         async_dispatch: bool = False,
         timeout_s: float = DEFAULT_TIMEOUT_S,
-        _deferred_sink: list[Callable[[], None]] | None = None,
+        _deferred_sink: list[Callable[[], object]] | None = None,
     ) -> dict[str, Any]:
         del async_dispatch
         state = _CallState(fn)
@@ -418,7 +455,7 @@ class BridgeServerController:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, dest)
+        tmp.replace(dest)
 
     def stop(self) -> None:
         """Idempotently remove event filters and shut down the loopback TCP server."""

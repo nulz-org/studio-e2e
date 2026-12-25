@@ -6,15 +6,17 @@ import html
 import json
 import re
 import shutil
-from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
-from PIL import Image
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from pathlib import Path
 
-from visual.comparator import ComparisonResult, RenderStats
+    from PIL import Image
+
+    from visual.comparator import ComparisonResult, RenderStats
 
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
@@ -322,7 +324,7 @@ def _render_metrics_rows(entry: VisualReportEntry) -> list[str]:
 
 
 def _render_swipe_section(expected_file: str | None, actual_file: str | None) -> str:
-    if not expected_file or not actual_file:
+    if expected_file is None or actual_file is None or not expected_file or not actual_file:
         return ""
     return f"""
 <section class="card">
@@ -334,7 +336,14 @@ def _render_swipe_section(expected_file: str | None, actual_file: str | None) ->
   </div>
   <div class="swipe-controls">
     <span>Expected</span>
-    <input id="swipe-slider" type="range" min="0" max="100" value="50" aria-label="Swipe comparison">
+    <input
+      id="swipe-slider"
+      type="range"
+      min="0"
+      max="100"
+      value="50"
+      aria-label="Swipe comparison"
+    >
     <span>Actual</span>
     <span id="swipe-readout" class="mono">50% expected / 50% actual</span>
   </div>
@@ -370,7 +379,8 @@ def write_scene_report(report_dir: Path, entry: VisualReportEntry) -> Path:
         if filename is not None
     )
     images_section = (
-        f'<section class="card"><h2>Images</h2><div class="image-grid">{image_boxes}</div></section>'
+        '<section class="card"><h2>Images</h2>'
+        f'<div class="image-grid">{image_boxes}</div></section>'
         if image_boxes
         else ""
     )
@@ -439,6 +449,59 @@ def _serialize_index_row(
     }
 
 
+def _load_existing_index_rows(index_json_path: Path) -> dict[str, dict[str, Any]]:
+    if not index_json_path.is_file():
+        return {}
+    try:
+        existing = json.loads(index_json_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(existing, list):
+        return {}
+    return {
+        item["key"]: item
+        for item in existing
+        if isinstance(item, dict) and isinstance(item.get("key"), str)
+    }
+
+
+def _resolve_entry_has_report(report_dir: Path, entry: VisualReportEntry) -> bool:
+    scene_dir = report_dir / _scene_dir_name(entry)
+    report_file = scene_dir / "report.html"
+    if entry.has_report is False:
+        if scene_dir.is_dir() and not scene_dir.is_symlink() and report_file.is_file():
+            shutil.rmtree(scene_dir)
+        return False
+    return report_file.is_file()
+
+
+def _count_statuses(rows_data: Sequence[dict[str, Any]]) -> dict[str, int]:
+    counts = {"passed": 0, "failed": 0, "updated": 0, "sanity": 0}
+    for row in rows_data:
+        key = str(row.get("status", "")).strip().lower()
+        if key in counts:
+            counts[key] += 1
+    return counts
+
+
+def _render_index_row_html(row: dict[str, Any]) -> str:
+    rel_href = str(row.get("rel_href") or "").strip()
+    label = f"{_esc(row['profile'])} / {_esc(row['scene'])}"
+    link_html = f'<a href="{_esc(rel_href)}">{label}</a>' if rel_href else f"<span>{label}</span>"
+    return (
+        "<tr>"
+        f"<td>{link_html}</td>"
+        f"<td>{_badge_html(str(row['status']))}</td>"
+        f'<td class="mono">{_esc(row["ssim_text"])}</td>'
+        f'<td class="mono">{_esc(row["changed_text"])}</td>'
+        f'<td class="mono">{_esc(row["luma_text"])}</td>'
+        f'<td class="mono">{_esc(row["size_text"])}</td>'
+        f'<td class="mono">{float(row["dpr"]):.2f}</td>'
+        f"<td>{_esc(row['notes'])}</td>"
+        "</tr>"
+    )
+
+
 def write_index_report(
     report_dir: Path,
     entries: Sequence[VisualReportEntry],
@@ -453,29 +516,10 @@ def write_index_report(
     """
     report_dir.mkdir(parents=True, exist_ok=True)
     index_json_path = report_dir / "index.json"
-    merged: dict[str, dict[str, Any]] = {}
-    if merge_existing and index_json_path.is_file():
-        try:
-            existing = json.loads(index_json_path.read_text(encoding="utf-8"))
-            if isinstance(existing, list):
-                for item in existing:
-                    if isinstance(item, dict) and isinstance(item.get("key"), str):
-                        merged[item["key"]] = item
-        except (OSError, ValueError):
-            merged = {}
+    merged = _load_existing_index_rows(index_json_path) if merge_existing else {}
 
     for entry in entries:
-        scene_dir = report_dir / _scene_dir_name(entry)
-        if entry.has_report is False:
-            if (
-                scene_dir.is_dir()
-                and not scene_dir.is_symlink()
-                and (scene_dir / "report.html").is_file()
-            ):
-                shutil.rmtree(scene_dir)
-            has_report = False
-        else:
-            has_report = (scene_dir / "report.html").is_file()
+        has_report = _resolve_entry_has_report(report_dir, entry)
         row = _serialize_index_row(entry, has_report=has_report)
         merged[row["key"]] = row
 
@@ -486,32 +530,8 @@ def write_index_report(
         newline="\n",
     )
 
-    counts = {"passed": 0, "failed": 0, "updated": 0, "sanity": 0}
-    for row in rows_data:
-        key = str(row.get("status", "")).strip().lower()
-        if key in counts:
-            counts[key] += 1
-
-    table_rows: list[str] = []
-    for row in rows_data:
-        rel_href = str(row.get("rel_href") or "").strip()
-        label = f"{_esc(row['profile'])} / {_esc(row['scene'])}"
-        link_html = (
-            f'<a href="{_esc(rel_href)}">{label}</a>' if rel_href else f"<span>{label}</span>"
-        )
-        table_rows.append(
-            "<tr>"
-            f"<td>{link_html}</td>"
-            f"<td>{_badge_html(str(row['status']))}</td>"
-            f'<td class="mono">{_esc(row["ssim_text"])}</td>'
-            f'<td class="mono">{_esc(row["changed_text"])}</td>'
-            f'<td class="mono">{_esc(row["luma_text"])}</td>'
-            f'<td class="mono">{_esc(row["size_text"])}</td>'
-            f'<td class="mono">{float(row["dpr"]):.2f}</td>'
-            f"<td>{_esc(row['notes'])}</td>"
-            "</tr>"
-        )
-
+    counts = _count_statuses(rows_data)
+    table_rows = [_render_index_row_html(row) for row in rows_data]
     rows_html = (
         "\n".join(table_rows)
         if table_rows
@@ -530,10 +550,18 @@ def write_index_report(
     <span class="muted">Total scenes: {len(rows_data)}</span>
   </div>
   <div class="summary-grid">
-    <div class="summary-tile"><div class="label">Passed</div><div class="value">{counts["passed"]}</div></div>
-    <div class="summary-tile"><div class="label">Failed</div><div class="value">{counts["failed"]}</div></div>
-    <div class="summary-tile"><div class="label">Updated</div><div class="value">{counts["updated"]}</div></div>
-    <div class="summary-tile"><div class="label">Sanity</div><div class="value">{counts["sanity"]}</div></div>
+    <div class="summary-tile">
+      <div class="label">Passed</div><div class="value">{counts["passed"]}</div>
+    </div>
+    <div class="summary-tile">
+      <div class="label">Failed</div><div class="value">{counts["failed"]}</div>
+    </div>
+    <div class="summary-tile">
+      <div class="label">Updated</div><div class="value">{counts["updated"]}</div>
+    </div>
+    <div class="summary-tile">
+      <div class="label">Sanity</div><div class="value">{counts["sanity"]}</div>
+    </div>
   </div>
   <section class="card">
     <table>

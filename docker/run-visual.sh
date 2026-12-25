@@ -160,8 +160,7 @@ start_xvfb_wm() {
   ACTIVE_XVFB_PID=$!
 
   local ready=0
-  local attempt
-  for attempt in $(seq 1 50); do
+  for _ in $(seq 1 50); do
     if ! kill -0 "$ACTIVE_XVFB_PID" 2>/dev/null; then
       echo "error: Xvfb exited early for display $display ($geometry)" >&2
       cleanup_x11
@@ -185,7 +184,7 @@ start_xvfb_wm() {
 
   local wm_ready=0
   local wm_prop=""
-  for attempt in $(seq 1 25); do
+  for _ in $(seq 1 25); do
     if ! kill -0 "$ACTIVE_WM_PID" 2>/dev/null; then
       echo "error: openbox exited early for display $display" >&2
       cleanup_x11
@@ -210,7 +209,7 @@ run_pytest_common() {
   local display="$1"
   shift
 
-  local sync_flags=(--frozen)
+  local sync_flags=(--frozen --no-dev)
   if [[ -x "$UV_PROJECT_ENVIRONMENT/bin/pytest" ]]; then
     sync_flags+=(--no-sync)
   fi

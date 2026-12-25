@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 from harness.app_launcher import BRIDGE_PLUGIN_DIR, BRIDGE_PLUGIN_ID
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_plugins_directory_layout_and_no_symlinks() -> None:
@@ -41,9 +44,15 @@ def test_bridge_plugin_contract_and_toolkit_free_core_load(
             f"plugin_id = {BRIDGE_PLUGIN_ID!r}",
             "report = verify_plugin_contract(plugin_dir)",
             "host_default = PluginHost()",
-            "recs_default = host_default.load_core(include_entry_points=False, plugin_dirs=(plugins_dir,), enabled_ids=())",
+            (
+                "recs_default = host_default.load_core("
+                "include_entry_points=False, plugin_dirs=(plugins_dir,), enabled_ids=())"
+            ),
             "host_enabled = PluginHost()",
-            "recs_enabled = host_enabled.load_core(include_entry_points=False, plugin_dirs=(plugins_dir,), enabled_ids=(plugin_id,))",
+            (
+                "recs_enabled = host_enabled.load_core("
+                "include_entry_points=False, plugin_dirs=(plugins_dir,), enabled_ids=(plugin_id,))"
+            ),
             "unloaded = host_enabled.unload_plugin(plugin_id)",
             "payload = {",
             "    'passed': report.passed,",
@@ -54,7 +63,10 @@ def test_bridge_plugin_contract_and_toolkit_free_core_load(
             "    'enabled_states': {r.plugin_id: r.state for r in recs_enabled},",
             "    'enabled_errors': {r.plugin_id: r.error for r in recs_enabled if r.error},",
             "    'unloaded': unloaded,",
-            "    'pyside6_imported': any(k == 'PySide6' or k.startswith('PySide6.') for k in sys.modules),",
+            (
+                "    'pyside6_imported': any("
+                "k == 'PySide6' or k.startswith('PySide6.') for k in sys.modules),"
+            ),
             "}",
             "print(json.dumps(payload))",
         ]

@@ -17,7 +17,7 @@ Tests launch `nulz studio` out of process against a source checkout or packaged 
 
 ## Quick Start
 
-Requires Python 3.11+, [`uv`](https://docs.astral.sh/uv/), and a local [`nulz-org/studio`](https://github.com/nulz-org/studio) checkout (default `../studio`) with its Qt environment prepared (for example via `make test-qt` in `studio`).
+Requires Python 3.11, [`uv`](https://docs.astral.sh/uv/), and a local [`nulz-org/studio`](https://github.com/nulz-org/studio) checkout (default `../studio`) with its Qt environment prepared (for example via `make test-qt` in `studio`).
 
 ```bash
 uv sync
@@ -27,7 +27,7 @@ make test-all
 Run individual targets as needed:
 
 ```bash
-make lint
+make check
 make test-unit
 make test-e2e QPA_PLATFORM=offscreen
 make test-visual VISUAL_MODE=sanity

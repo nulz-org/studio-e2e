@@ -6,11 +6,12 @@ import json
 import os
 import shutil
 import subprocess
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from harness.app_launcher import StudioSession
+if TYPE_CHECKING:
+    from harness.app_launcher import StudioSession
 
 pytestmark = pytest.mark.e2e
 
@@ -40,11 +41,12 @@ def _pick_demo_channel_key(studio_session: StudioSession) -> str:
     payload = _parse_mcp_json_content(mcp.call_tool("list_channels", {"only_active": False}))
     channels = payload.get("channels")
     if isinstance(channels, list) and channels:
-        keys = [
-            item["key"]
-            for item in channels
-            if isinstance(item, dict) and isinstance(item.get("key"), str) and item["key"]
-        ]
+        keys: list[str] = []
+        for item in channels:
+            if isinstance(item, dict):
+                key = item.get("key")
+                if isinstance(key, str) and key:
+                    keys.append(key)
         if "engine_rpm" in keys:
             return "engine_rpm"
         if keys:
@@ -174,7 +176,7 @@ def test_synthetic_channel_mime_drop_on_workspace_canvas(
 
 @pytest.mark.xvfb_xdotool
 @pytest.mark.skipif(
-    shutil.which("xdotool") is None or not os.environ.get("DISPLAY"),
+    shutil.which("xdotool") is None or not os.environ.get("DISPLAY", ""),
     reason="Requires Xvfb + xdotool",
 )
 def test_xvfb_xdotool_pointer_sanity(studio_session: StudioSession) -> None:

@@ -7,12 +7,93 @@ and ``verify_plugin_contract()`` succeed without PySide6 installed.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from nulz.plugins.api import PluginManifest
 
 from . import PLUGIN_API_VERSION, PLUGIN_ID, PLUGIN_NAME, PLUGIN_VERSION
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from PySide6.QtWidgets import QWidget
+
+    class _PluginContext(Protocol):
+        window: QWidget
+
+
+def _wrap_undo(undo_fn: Callable[..., object]) -> Callable[[], None]:
+    def _undo() -> None:
+        undo_fn()
+
+    return _undo
+
+
+def _install_non_native_dialogs(
+    ctx: _PluginContext,
+    window: QWidget,
+    dialog_cls: type[Any],
+) -> tuple[Callable[[], None] | None, object | None, object | None]:
+    ctx_override_fn = getattr(ctx, "override_services", None)
+    win_override_fn = getattr(window, "override_services", None)
+    if callable(ctx_override_fn) and callable(win_override_fn):
+        undo_raw = ctx_override_fn(dialogs=dialog_cls(native=False))
+        return (_wrap_undo(undo_raw) if callable(undo_raw) else None), None, None
+    if callable(win_override_fn):
+        undo_raw = win_override_fn(dialogs=dialog_cls(native=False))
+        return (_wrap_undo(undo_raw) if callable(undo_raw) else None), None, None
+
+    configure_services = getattr(window, "configure_services", None)
+    current_services = getattr(window, "services", None)
+    if (
+        callable(configure_services)
+        and current_services is not None
+        and callable(getattr(current_services, "with_overrides", None))
+    ):
+        prev_dialogs = current_services.dialogs
+        applied_dialogs = dialog_cls(native=False)
+        configure_services(current_services.with_overrides(dialogs=applied_dialogs))
+        return None, prev_dialogs, applied_dialogs
+    return None, None, None
+
+
+def _restore_services(
+    window: QWidget,
+    undo_services: Callable[[], None] | None,
+    prev_dialogs: object | None,
+    applied_dialogs: object | None,
+) -> None:
+    if getattr(window, "closed", False):
+        return
+    if undo_services is not None:
+        with contextlib.suppress(RuntimeError):
+            undo_services()
+        return
+    if applied_dialogs is None:
+        return
+    cur_services = getattr(window, "services", None)
+    restore_fn = getattr(window, "configure_services", None)
+    if (
+        callable(restore_fn)
+        and cur_services is not None
+        and getattr(cur_services, "dialogs", None) is applied_dialogs
+        and callable(getattr(cur_services, "with_overrides", None))
+    ):
+        with contextlib.suppress(RuntimeError):
+            restore_fn(cur_services.with_overrides(dialogs=prev_dialogs))
+
+
+def _register_shutdown(ctx: _PluginContext, window: QWidget, cleanup: Callable[[], None]) -> None:
+    ctx_reg_shutdown = getattr(ctx, "register_shutdown_listener", None)
+    if callable(ctx_reg_shutdown):
+        ctx_reg_shutdown(cleanup)
+    else:
+        win_reg_shutdown = getattr(window, "register_shutdown_listener", None)
+        if callable(win_reg_shutdown):
+            win_reg_shutdown(cleanup)
+    add_cleanup = getattr(ctx, "add_cleanup", None)
+    if callable(add_cleanup):
+        add_cleanup(cleanup)
 
 
 class E2EBridgePlugin:
@@ -32,11 +113,11 @@ class E2EBridgePlugin:
         self._controller: Any | None = None
         self._cleanup: Callable[[], None] | None = None
 
-    def register_core(self, ctx: Any) -> None:
+    def register_core(self, ctx: object) -> None:
         """No-op core hook keeping core plugin loading strictly toolkit-free."""
         del ctx
 
-    def register_ui(self, ctx: Any) -> None:
+    def register_ui(self, ctx: _PluginContext) -> None:
         """Enable non-native dialogs via DI/Qt attribute and start the loopback RPC server."""
         if self._cleanup is not None:
             self._cleanup()
@@ -44,20 +125,20 @@ class E2EBridgePlugin:
             self._controller.stop()
             self._controller = None
 
-        from nulz.qt_ui.services import QtDialogService
-        from PySide6.QtCore import QCoreApplication, Qt
+        from nulz.qt_ui.services import QtDialogService  # noqa: PLC0415
+        from PySide6.QtCore import QCoreApplication, Qt  # noqa: PLC0415
 
-        from .rpc_server import BridgeServerController
+        from .rpc_server import BridgeServerController  # noqa: PLC0415
 
         window = ctx.window
         prev_non_native = bool(
             QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs)
         )
-        QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs, True)
+        QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs, on=True)
 
         undo_services: Callable[[], None] | None = None
-        prev_dialogs: Any | None = None
-        applied_dialogs: Any | None = None
+        prev_dialogs: object | None = None
+        applied_dialogs: object | None = None
         controller: BridgeServerController | None = None
         cleaned_up = False
 
@@ -79,45 +160,16 @@ class E2EBridgePlugin:
             with contextlib.suppress(RuntimeError):
                 QCoreApplication.setAttribute(
                     Qt.ApplicationAttribute.AA_DontUseNativeDialogs,
-                    prev_non_native,
+                    on=prev_non_native,
                 )
-            if not getattr(window, "closed", False):
-                if undo_services is not None:
-                    with contextlib.suppress(RuntimeError):
-                        undo_services()
-                elif applied_dialogs is not None:
-                    cur_services = getattr(window, "services", None)
-                    restore_fn = getattr(window, "configure_services", None)
-                    if (
-                        callable(restore_fn)
-                        and cur_services is not None
-                        and getattr(cur_services, "dialogs", None) is applied_dialogs
-                        and callable(getattr(cur_services, "with_overrides", None))
-                    ):
-                        with contextlib.suppress(RuntimeError):
-                            restore_fn(cur_services.with_overrides(dialogs=prev_dialogs))
+            _restore_services(window, undo_services, prev_dialogs, applied_dialogs)
 
         self._cleanup = _cleanup
 
         try:
-            ctx_override_fn = getattr(ctx, "override_services", None)
-            win_override_fn = getattr(window, "override_services", None)
-            if callable(ctx_override_fn) and callable(win_override_fn):
-                undo_services = ctx_override_fn(dialogs=QtDialogService(native=False))
-            elif callable(win_override_fn):
-                undo_services = win_override_fn(dialogs=QtDialogService(native=False))
-            else:
-                configure_services = getattr(window, "configure_services", None)
-                current_services = getattr(window, "services", None)
-                if (
-                    callable(configure_services)
-                    and current_services is not None
-                    and callable(getattr(current_services, "with_overrides", None))
-                ):
-                    prev_dialogs = current_services.dialogs
-                    applied_dialogs = QtDialogService(native=False)
-                    configure_services(current_services.with_overrides(dialogs=applied_dialogs))
-
+            undo_services, prev_dialogs, applied_dialogs = _install_non_native_dialogs(
+                ctx, window, QtDialogService
+            )
             controller = BridgeServerController(window)
             self._controller = controller
             controller.start()
@@ -125,17 +177,7 @@ class E2EBridgePlugin:
             _cleanup()
             raise
 
-        ctx_reg_shutdown = getattr(ctx, "register_shutdown_listener", None)
-        if callable(ctx_reg_shutdown):
-            ctx_reg_shutdown(_cleanup)
-        else:
-            win_reg_shutdown = getattr(window, "register_shutdown_listener", None)
-            if callable(win_reg_shutdown):
-                win_reg_shutdown(_cleanup)
-
-        add_cleanup = getattr(ctx, "add_cleanup", None)
-        if callable(add_cleanup):
-            add_cleanup(_cleanup)
+        _register_shutdown(ctx, window, _cleanup)
 
 
 def create_plugin() -> E2EBridgePlugin:

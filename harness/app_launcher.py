@@ -12,7 +12,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Self, TextIO
 
 from harness.bridge_client import BridgeClient
 from harness.mcp_client import McpHttpClient
@@ -72,12 +72,12 @@ def build_isolated_settings(
             "desktop_notifications": False,
         },
     }
-    if overrides:
+    if overrides is not None:
         _deep_merge(settings, overrides)
     return settings
 
 
-def build_isolated_env(
+def build_isolated_env(  # noqa: PLR0913
     case_dir: Path,
     handshake_file: Path,
     *,
@@ -118,7 +118,7 @@ def build_isolated_env(
             parts = [studio_str, *[p for p in parts if p != studio_str]]
         env["PYTHONPATH"] = os.pathsep.join(parts)
 
-    if extra_env:
+    if extra_env is not None:
         env.update(extra_env)
     return env
 
@@ -181,21 +181,20 @@ def _format_diagnostics(
 def _read_handshake(path: Path) -> dict[str, Any] | None:
     try:
         raw = path.read_text(encoding="utf-8")
-    except OSError:
-        return None
-    if not raw.strip():
-        return None
-    try:
-        doc = json.loads(raw)
-    except ValueError:
+        doc = json.loads(raw) if raw.strip() else None
+    except (OSError, ValueError):
         return None
     if not isinstance(doc, dict):
         return None
     port = doc.get("port")
     token = doc.get("token")
-    if isinstance(port, bool) or not isinstance(port, int) or port <= 0:
-        return None
-    if not isinstance(token, str) or not token:
+    if (
+        isinstance(port, bool)
+        or not isinstance(port, int)
+        or port <= 0
+        or not isinstance(token, str)
+        or not token
+    ):
         return None
     return doc
 
@@ -209,7 +208,7 @@ def _close_stream(stream: TextIO | None) -> None:
 class StudioSession:
     """Running isolated nulz studio process paired with its BridgeClient."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         *,
         config: LaunchConfig,
@@ -251,7 +250,7 @@ class StudioSession:
         self._stderr_fh = stderr_fh
         self._stopped = False
 
-    def __enter__(self) -> StudioSession:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
@@ -302,11 +301,12 @@ class StudioSession:
                 )
             try:
                 self.exit_code = self.process.wait(timeout=self.config.shutdown_timeout)
+            except subprocess.TimeoutExpired:
+                pass
+            else:
                 self._close_handles()
                 self._stopped = True
                 return self.exit_code
-            except subprocess.TimeoutExpired:
-                pass
 
         self.process.terminate()
         try:
@@ -326,34 +326,28 @@ class StudioSession:
 
         if self.process.poll() is None:
             shot_path = dest_dir / "screenshot.png"
-            try:
+            with contextlib.suppress(Exception):
                 self.client.screenshot(output_path=shot_path)
                 if shot_path.exists():
                     saved.append(shot_path)
-            except Exception:
-                pass
 
             tree_path = dest_dir / "widget_tree.json"
-            try:
+            with contextlib.suppress(Exception):
                 tree = self.client.dump_tree(include_actions=True)
                 tree_path.write_text(
                     json.dumps(tree, indent=2, ensure_ascii=False) + "\n",
                     encoding="utf-8",
                 )
                 saved.append(tree_path)
-            except Exception:
-                pass
 
             state_path = dest_dir / "state.json"
-            try:
+            with contextlib.suppress(Exception):
                 state = self.client.get_state()
                 state_path.write_text(
                     json.dumps(state, indent=2, ensure_ascii=False) + "\n",
                     encoding="utf-8",
                 )
                 saved.append(state_path)
-            except Exception:
-                pass
 
         for src in (self.stdout_path, self.stderr_path, self.expected_log_file):
             if src.exists():
@@ -366,7 +360,7 @@ class StudioSession:
             dst = dest_dir / "handshake.json"
             redacted = dict(self.handshake)
             if "token" in redacted:
-                redacted["token"] = "<redacted>"
+                redacted["token"] = "<redacted>"  # noqa: S105
             with contextlib.suppress(OSError):
                 dst.write_text(
                     json.dumps(redacted, indent=2, ensure_ascii=False) + "\n",
@@ -377,25 +371,33 @@ class StudioSession:
         return saved
 
 
-def launch_studio(config: LaunchConfig) -> StudioSession:
-    """Create an isolated environment, launch nulz studio, and wait for bridge readiness."""
+@dataclass(frozen=True)
+class _LaunchContext:
+    case_dir: Path
+    home_dir: Path
+    config_dir: Path
+    logs_dir: Path
+    settings_path: Path
+    log_file: Path
+    expected_log_file: Path
+    handshake_file: Path
+    stdout_path: Path
+    stderr_path: Path
+
+
+def _prepare_launch_context(config: LaunchConfig) -> _LaunchContext:
     case_dir = Path(config.case_dir).resolve()
     home_dir = case_dir / "home"
     config_dir = case_dir / "config"
-    cache_dir = case_dir / "cache"
-    data_dir = case_dir / "data"
-    appdata_dir = case_dir / "appdata"
-    localappdata_dir = case_dir / "localappdata"
     logs_dir = case_dir / "logs"
-
     for directory in (
         case_dir,
         home_dir,
         config_dir,
-        cache_dir,
-        data_dir,
-        appdata_dir,
-        localappdata_dir,
+        case_dir / "cache",
+        case_dir / "data",
+        case_dir / "appdata",
+        case_dir / "localappdata",
         logs_dir,
     ):
         directory.mkdir(parents=True, exist_ok=True)
@@ -413,63 +415,98 @@ def launch_studio(config: LaunchConfig) -> StudioSession:
     with contextlib.suppress(OSError):
         handshake_file.unlink()
 
-    stdout_path = case_dir / "stdout.log"
-    stderr_path = case_dir / "stderr.log"
-
-    env = build_isolated_env(
-        case_dir,
-        handshake_file,
-        qpa_platform=config.qpa_platform,
-        studio_dir=config.studio_dir,
-        extra_env=config.extra_env,
+    return _LaunchContext(
+        case_dir=case_dir,
+        home_dir=home_dir,
+        config_dir=config_dir,
+        logs_dir=logs_dir,
+        settings_path=settings_path,
+        log_file=log_file,
+        expected_log_file=expected_log_file,
+        handshake_file=handshake_file,
+        stdout_path=case_dir / "stdout.log",
+        stderr_path=case_dir / "stderr.log",
     )
-    cmd = build_launch_command(config, settings_path, log_file)
 
-    stdout_fh = stdout_path.open("w", encoding="utf-8")
-    stderr_fh = stderr_path.open("w", encoding="utf-8")
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=stdout_fh,
-            stderr=stderr_fh,
-            env=env,
-            cwd=str(case_dir),
-        )
-    except BaseException:
-        _close_stream(stdout_fh)
-        _close_stream(stderr_fh)
-        raise
 
-    deadline = time.monotonic() + config.startup_timeout
-    handshake: dict[str, Any] | None = None
+@dataclass(frozen=True)
+class _RunningStartup:
+    proc: subprocess.Popen[bytes]
+    stdout_fh: TextIO
+    stderr_fh: TextIO
+
+    def abort(self, *, terminate: bool) -> None:
+        if terminate and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=3.0)
+        _close_stream(self.stdout_fh)
+        _close_stream(self.stderr_fh)
+
+
+def _wait_for_handshake(
+    proc: subprocess.Popen[bytes],
+    ctx: _LaunchContext,
+    deadline: float,
+) -> tuple[dict[str, Any] | None, int | None]:
     while time.monotonic() < deadline:
         exit_code = proc.poll()
         if exit_code is not None:
-            _close_stream(stdout_fh)
-            _close_stream(stderr_fh)
-            diag = _format_diagnostics(stdout_path, stderr_path, expected_log_file)
-            raise RuntimeError(
-                f"nulz studio exited prematurely (code={exit_code}) before writing handshake "
-                f"file {handshake_file}.\nCommand: {cmd!r}\n{diag}"
-            )
-        handshake = _read_handshake(handshake_file)
+            return None, exit_code
+        handshake = _read_handshake(ctx.handshake_file)
         if handshake is not None:
-            break
+            return handshake, None
         time.sleep(0.05)
+    return None, proc.poll()
 
-    if handshake is None:
-        proc.terminate()
+
+def _wait_for_bridge_ping(
+    proc: subprocess.Popen[bytes],
+    client: BridgeClient,
+    deadline: float,
+) -> tuple[Exception | None, int | None]:
+    last_ping_error: Exception | None = None
+    while time.monotonic() < deadline:
+        exit_code = proc.poll()
+        if exit_code is not None:
+            return last_ping_error, exit_code
         try:
-            proc.wait(timeout=3.0)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=3.0)
-        _close_stream(stdout_fh)
-        _close_stream(stderr_fh)
-        diag = _format_diagnostics(stdout_path, stderr_path, expected_log_file)
+            client.ping()
+        except (OSError, RuntimeError) as exc:
+            last_ping_error = exc
+            time.sleep(0.05)
+        else:
+            return None, None
+    exit_code = proc.poll()
+    if exit_code is None and last_ping_error is None:
+        last_ping_error = TimeoutError("Bridge ping deadline expired before attempting ping")
+    return last_ping_error, exit_code
+
+
+def _await_bridge_ready(
+    startup: _RunningStartup,
+    ctx: _LaunchContext,
+    cmd: list[str],
+    startup_timeout: float,
+) -> tuple[dict[str, Any], BridgeClient]:
+    deadline = time.monotonic() + startup_timeout
+    handshake, exit_code = _wait_for_handshake(startup.proc, ctx, deadline)
+    if exit_code is not None:
+        startup.abort(terminate=False)
+        diag = _format_diagnostics(ctx.stdout_path, ctx.stderr_path, ctx.expected_log_file)
+        raise RuntimeError(
+            f"nulz studio exited prematurely (code={exit_code}) before writing handshake "
+            f"file {ctx.handshake_file}.\nCommand: {cmd!r}\n{diag}"
+        )
+    if handshake is None:
+        startup.abort(terminate=True)
+        diag = _format_diagnostics(ctx.stdout_path, ctx.stderr_path, ctx.expected_log_file)
         raise TimeoutError(
-            f"Timed out after {config.startup_timeout:.2f}s waiting for bridge handshake file "
-            f"{handshake_file}.\nCommand: {cmd!r}\n{diag}"
+            f"Timed out after {startup_timeout:.2f}s waiting for bridge handshake file "
+            f"{ctx.handshake_file}.\nCommand: {cmd!r}\n{diag}"
         )
 
     host = str(handshake.get("host") or "127.0.0.1")
@@ -477,53 +514,72 @@ def launch_studio(config: LaunchConfig) -> StudioSession:
     token = str(handshake["token"])
     client = BridgeClient(host, port, token)
 
-    last_ping_error: Exception | None = None
     ping_deadline = max(deadline, time.monotonic() + 5.0)
-    while time.monotonic() < ping_deadline:
-        exit_code = proc.poll()
-        if exit_code is not None:
-            _close_stream(stdout_fh)
-            _close_stream(stderr_fh)
-            diag = _format_diagnostics(stdout_path, stderr_path, expected_log_file)
-            raise RuntimeError(
-                f"nulz studio exited (code={exit_code}) before responding to bridge ping.\n{diag}"
-            )
-        try:
-            client.ping()
-            last_ping_error = None
-            break
-        except Exception as exc:
-            last_ping_error = exc
-            time.sleep(0.05)
-
+    last_ping_error, exit_code = _wait_for_bridge_ping(startup.proc, client, ping_deadline)
+    if exit_code is not None:
+        startup.abort(terminate=False)
+        diag = _format_diagnostics(ctx.stdout_path, ctx.stderr_path, ctx.expected_log_file)
+        raise RuntimeError(
+            f"nulz studio exited (code={exit_code}) before responding to bridge ping.\n{diag}"
+        )
     if last_ping_error is not None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=3.0)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=3.0)
-        _close_stream(stdout_fh)
-        _close_stream(stderr_fh)
-        diag = _format_diagnostics(stdout_path, stderr_path, expected_log_file)
+        startup.abort(terminate=True)
+        diag = _format_diagnostics(ctx.stdout_path, ctx.stderr_path, ctx.expected_log_file)
         raise RuntimeError(
             f"Bridge server at {host}:{port} failed initial ping: {last_ping_error}\n{diag}"
         )
 
+    return handshake, client
+
+
+def launch_studio(config: LaunchConfig) -> StudioSession:
+    """Create an isolated environment, launch nulz studio, and wait for bridge readiness."""
+    ctx = _prepare_launch_context(config)
+    env = build_isolated_env(
+        ctx.case_dir,
+        ctx.handshake_file,
+        qpa_platform=config.qpa_platform,
+        studio_dir=config.studio_dir,
+        extra_env=config.extra_env,
+    )
+    cmd = build_launch_command(config, ctx.settings_path, ctx.log_file)
+
+    stdout_fh = ctx.stdout_path.open("w", encoding="utf-8")
+    stderr_fh = ctx.stderr_path.open("w", encoding="utf-8")
+    try:
+        proc = subprocess.Popen(  # noqa: S603
+            cmd,
+            stdout=stdout_fh,
+            stderr=stderr_fh,
+            env=env,
+            cwd=str(ctx.case_dir),
+        )
+    except BaseException:
+        _close_stream(stdout_fh)
+        _close_stream(stderr_fh)
+        raise
+
+    startup = _RunningStartup(proc=proc, stdout_fh=stdout_fh, stderr_fh=stderr_fh)
+    try:
+        handshake, client = _await_bridge_ready(startup, ctx, cmd, config.startup_timeout)
+    except BaseException:
+        startup.abort(terminate=True)
+        raise
+
     return StudioSession(
         config=config,
-        case_dir=case_dir,
-        home_dir=home_dir,
-        config_dir=config_dir,
-        logs_dir=logs_dir,
-        settings_path=settings_path,
-        log_file=log_file,
-        handshake_file=handshake_file,
+        case_dir=ctx.case_dir,
+        home_dir=ctx.home_dir,
+        config_dir=ctx.config_dir,
+        logs_dir=ctx.logs_dir,
+        settings_path=ctx.settings_path,
+        log_file=ctx.log_file,
+        handshake_file=ctx.handshake_file,
         handshake=handshake,
         process=proc,
         client=client,
-        stdout_path=stdout_path,
-        stderr_path=stderr_path,
+        stdout_path=ctx.stdout_path,
+        stderr_path=ctx.stderr_path,
         env=env,
         stdout_fh=stdout_fh,
         stderr_fh=stderr_fh,

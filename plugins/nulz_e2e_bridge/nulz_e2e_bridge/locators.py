@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, TypeVar
 
 from PySide6.QtCore import QObject, QPoint
 from PySide6.QtGui import QAction
@@ -29,6 +30,7 @@ from PySide6.QtWidgets import (
 
 VALID_SCOPES = frozenset({"auto", "popup", "modal", "window", "all"})
 MAX_WITHIN_DEPTH = 8
+_T = TypeVar("_T")
 
 
 class BridgeError(Exception):
@@ -44,6 +46,24 @@ class BridgeError(Exception):
         self.code = code
         self.message = message
         self.details = details or {}
+
+
+@dataclass(frozen=True)
+class _LocatorSpec:
+    ui_id: str | None
+    ui_id_prefix: str | None
+    object_name: str | None
+    class_name: str | None
+    properties: dict[str, Any] | None
+    text: str | None
+    text_contains: str | None
+    scope: str
+    visible_only: bool
+
+
+def optional_qt(value: _T | None) -> _T | None:
+    """Widen PySide6 stubs that declare nullable Qt C++ pointers as non-optional."""
+    return value
 
 
 def _strip_mnemonic(text: str) -> str:
@@ -105,6 +125,31 @@ def rect_to_dict(x: int, y: int, w: int, h: int) -> dict[str, int]:
     return {"x": int(x), "y": int(y), "w": int(w), "h": int(h)}
 
 
+def _widget_selection_info(widget: QWidget) -> tuple[str | None, int | None, int | None]:
+    if isinstance(widget, QComboBox):
+        return widget.currentText(), int(widget.currentIndex()), int(widget.count())
+    if isinstance(widget, (QTabBar, QTabWidget)):
+        idx = int(widget.currentIndex())
+        return (widget.tabText(idx) if idx >= 0 else ""), idx, int(widget.count())
+    if isinstance(widget, QTableWidget):
+        return None, int(widget.currentRow()), int(widget.rowCount())
+    if isinstance(widget, QListWidget):
+        return None, int(widget.currentRow()), int(widget.count())
+    if isinstance(widget, QTreeWidget):
+        return None, None, int(widget.topLevelItemCount())
+    return None, None, None
+
+
+def _widget_value(widget: QWidget) -> int | float | None:
+    if not isinstance(widget, (QAbstractSpinBox, QAbstractSlider, QProgressBar)):
+        return None
+    val_fn = getattr(widget, "value", None)
+    if not callable(val_fn):
+        return None
+    raw_val = val_fn()
+    return raw_val if isinstance(raw_val, (int, float)) else None
+
+
 def widget_info(widget: QWidget) -> dict[str, Any]:
     """Serialize observable state and geometry of a QWidget."""
     geom = widget.geometry()
@@ -123,36 +168,7 @@ def widget_info(widget: QWidget) -> dict[str, Any]:
         if checkable:
             checked = bool(widget.isChecked())
 
-    current_text: str | None = None
-    current_index: int | None = None
-    count: int | None = None
-    value: int | float | None = None
-
-    if isinstance(widget, QComboBox):
-        current_text = widget.currentText()
-        current_index = int(widget.currentIndex())
-        count = int(widget.count())
-    elif isinstance(widget, (QTabBar, QTabWidget)):
-        idx = int(widget.currentIndex())
-        current_index = idx
-        current_text = widget.tabText(idx) if idx >= 0 else ""
-        count = int(widget.count())
-    elif isinstance(widget, QTableWidget):
-        current_index = int(widget.currentRow())
-        count = int(widget.rowCount())
-    elif isinstance(widget, QListWidget):
-        current_index = int(widget.currentRow())
-        count = int(widget.count())
-    elif isinstance(widget, QTreeWidget):
-        count = int(widget.topLevelItemCount())
-
-    if isinstance(widget, (QAbstractSpinBox, QAbstractSlider, QProgressBar)):
-        val_fn = getattr(widget, "value", None)
-        if callable(val_fn):
-            raw_val = val_fn()
-            if isinstance(raw_val, (int, float)):
-                value = raw_val
-
+    current_text, current_index, count = _widget_selection_info(widget)
     return {
         "class": type(widget).__name__,
         "ui_id": _widget_ui_id(widget),
@@ -166,7 +182,7 @@ def widget_info(widget: QWidget) -> dict[str, Any]:
         "current_text": current_text,
         "current_index": current_index,
         "count": count,
-        "value": value,
+        "value": _widget_value(widget),
         "geometry": rect_to_dict(geom.x(), geom.y(), geom.width(), geom.height()),
         "global_geometry": rect_to_dict(
             global_origin.x(), global_origin.y(), geom.width(), geom.height()
@@ -230,7 +246,7 @@ def _roots_for_scope(main_window: QWidget, scope: str) -> list[QWidget]:
             _append_unique(roots, seen, top)
         return roots
 
-    # scope == "auto"
+    # Auto scope prioritizes popup, modal, active window, main window, then top-level widgets.
     _append_unique(roots, seen, popup)
     _append_unique(roots, seen, modal)
     _append_unique(roots, seen, active_win)
@@ -238,6 +254,10 @@ def _roots_for_scope(main_window: QWidget, scope: str) -> list[QWidget]:
     for top in QApplication.topLevelWidgets():
         _append_unique(roots, seen, top)
     return roots
+
+
+def _child_widgets(widget: QWidget) -> list[QWidget]:
+    return [child for child in widget.children() if isinstance(child, QWidget)]
 
 
 def _walk_widgets(
@@ -248,32 +268,20 @@ def _walk_widgets(
 ) -> list[QWidget]:
     collected: list[QWidget] = []
     seen: set[int] = set()
-    if not _is_alive(root):
+    if not _is_alive(root) or (visible_only and not root.isVisible()):
         return collected
-    if visible_only and not root.isVisible():
-        return collected
-    stack: list[QWidget] = []
-    if include_root:
-        stack.append(root)
-    else:
+    stack: list[QWidget] = [root] if include_root else _child_widgets(root)
+    if not include_root:
         seen.add(id(root))
-        for child in root.children():
-            if isinstance(child, QWidget):
-                stack.append(child)
     while stack:
         current = stack.pop(0)
-        if not _is_alive(current):
+        if not _is_alive(current) or id(current) in seen:
             continue
-        cid = id(current)
-        if cid in seen:
-            continue
-        seen.add(cid)
+        seen.add(id(current))
         if visible_only and not current.isVisible():
             continue
         collected.append(current)
-        for child in current.children():
-            if isinstance(child, QWidget):
-                stack.append(child)
+        stack.extend(_child_widgets(current))
     return collected
 
 
@@ -288,91 +296,77 @@ def _widget_candidates_text(widget: QWidget) -> list[str]:
     return values
 
 
-def _matches_locator(
-    widget: QWidget,
-    *,
-    ui_id: str | None,
-    ui_id_prefix: str | None,
-    object_name: str | None,
-    class_name: str | None,
-    allow_inherits: bool,
-    properties: dict[str, Any] | None,
-    text: str | None,
-    text_contains: str | None,
-    visible_only: bool,
-) -> bool:
-    if visible_only and not widget.isVisible():
-        return False
-    if ui_id is not None and _widget_ui_id(widget) != ui_id:
-        return False
-    if ui_id_prefix is not None and not _widget_ui_id(widget).startswith(ui_id_prefix):
-        return False
-    if object_name is not None and widget.objectName() != object_name:
-        return False
-    if class_name is not None:
-        meta = widget.metaObject()
-        qt_class = meta.className() if meta is not None else ""
-        py_class = type(widget).__name__
-        exact = py_class == class_name or qt_class == class_name
-        if not exact and not (allow_inherits and widget.inherits(class_name)):
-            return False
-    if properties:
-        for prop_name, expected in properties.items():
-            try:
-                actual = widget.property(str(prop_name))
-                if actual != expected:
-                    return False
-            except (RuntimeError, TypeError):
+def _matches_class(widget: QWidget, class_name: str, *, allow_inherits: bool) -> bool:
+    qt_class = widget.metaObject().className()
+    py_class = type(widget).__name__
+    exact = class_name in (py_class, qt_class)
+    return exact or (allow_inherits and bool(widget.inherits(class_name)))
+
+
+def _matches_properties(widget: QWidget, properties: dict[str, Any]) -> bool:
+    for prop_name, expected in properties.items():
+        try:
+            if widget.property(str(prop_name)) != expected:
                 return False
-    if text is not None:
-        candidates = _widget_candidates_text(widget)
-        if not any(c == text or _strip_mnemonic(c) == text for c in candidates):
+        except (RuntimeError, TypeError):
             return False
-    if text_contains is not None:
-        needle = text_contains.lower()
+    return True
+
+
+def _matches_text(widget: QWidget, spec: _LocatorSpec) -> bool:
+    if spec.text is not None:
+        candidates = _widget_candidates_text(widget)
+        if not any(c == spec.text or _strip_mnemonic(c) == spec.text for c in candidates):
+            return False
+    if spec.text_contains is not None:
+        needle = spec.text_contains.lower()
         candidates = _widget_candidates_text(widget)
         if not any(needle in c.lower() or needle in _strip_mnemonic(c).lower() for c in candidates):
             return False
     return True
 
 
+def _matches_identity(widget: QWidget, spec: _LocatorSpec) -> bool:
+    if spec.ui_id is not None and _widget_ui_id(widget) != spec.ui_id:
+        return False
+    if spec.ui_id_prefix is not None and not _widget_ui_id(widget).startswith(spec.ui_id_prefix):
+        return False
+    return spec.object_name is None or widget.objectName() == spec.object_name
+
+
+def _matches_locator(widget: QWidget, spec: _LocatorSpec, *, allow_inherits: bool) -> bool:
+    if spec.visible_only and not widget.isVisible():
+        return False
+    if not _matches_identity(widget, spec):
+        return False
+    if spec.class_name is not None and not _matches_class(
+        widget, spec.class_name, allow_inherits=allow_inherits
+    ):
+        return False
+    if spec.properties is not None and not _matches_properties(widget, spec.properties):
+        return False
+    return _matches_text(widget, spec)
+
+
 def _search_roots(
     roots: list[QWidget],
+    spec: _LocatorSpec,
     *,
-    ui_id: str | None,
-    ui_id_prefix: str | None,
-    object_name: str | None,
-    class_name: str | None,
-    properties: dict[str, Any] | None,
-    text: str | None,
-    text_contains: str | None,
-    visible_only: bool,
     include_root: bool = True,
 ) -> list[QWidget]:
-    for allow_inherits in (False, True) if class_name is not None else (False,):
+    for allow_inherits in (False, True) if spec.class_name is not None else (False,):
         matches: list[QWidget] = []
         seen: set[int] = set()
         for root in roots:
             for widget in _walk_widgets(
                 root,
-                visible_only=visible_only,
+                visible_only=spec.visible_only,
                 include_root=include_root,
             ):
                 wid = id(widget)
                 if wid in seen:
                     continue
-                if _matches_locator(
-                    widget,
-                    ui_id=ui_id,
-                    ui_id_prefix=ui_id_prefix,
-                    object_name=object_name,
-                    class_name=class_name,
-                    allow_inherits=allow_inherits,
-                    properties=properties,
-                    text=text,
-                    text_contains=text_contains,
-                    visible_only=visible_only,
-                ):
+                if _matches_locator(widget, spec, allow_inherits=allow_inherits):
                     seen.add(wid)
                     matches.append(widget)
         if matches:
@@ -380,19 +374,7 @@ def _search_roots(
     return []
 
 
-def _parse_locator_fields(
-    locator: dict[str, Any],
-) -> tuple[
-    str | None,
-    str | None,
-    str | None,
-    str | None,
-    dict[str, Any] | None,
-    str | None,
-    str | None,
-    str,
-    bool,
-]:
+def _parse_locator_fields(locator: dict[str, Any]) -> _LocatorSpec:
     if not isinstance(locator, dict):
         raise BridgeError("BAD_REQUEST", "locator must be a JSON object")
     scope = str(locator.get("scope", "auto") or "auto").strip().lower()
@@ -411,21 +393,77 @@ def _parse_locator_fields(
 
     def _opt_str(key: str) -> str | None:
         val = locator.get(key)
-        if val is None:
-            return None
-        return str(val)
+        return None if val is None else str(val)
 
-    return (
-        _opt_str("ui_id"),
-        _opt_str("ui_id_prefix"),
-        _opt_str("object_name"),
-        _opt_str("class_name"),
-        properties,
-        _opt_str("text"),
-        _opt_str("text_contains"),
-        scope,
-        visible_only,
+    return _LocatorSpec(
+        ui_id=_opt_str("ui_id"),
+        ui_id_prefix=_opt_str("ui_id_prefix"),
+        object_name=_opt_str("object_name"),
+        class_name=_opt_str("class_name"),
+        properties=properties,
+        text=_opt_str("text"),
+        text_contains=_opt_str("text_contains"),
+        scope=scope,
+        visible_only=visible_only,
     )
+
+
+def _find_within_widgets(
+    main_window: QWidget,
+    within: object,
+    spec: _LocatorSpec,
+    *,
+    depth: int,
+) -> list[QWidget]:
+    if not isinstance(within, dict):
+        raise BridgeError("BAD_REQUEST", "locator 'within' must be a JSON object")
+    parents = find_widgets(main_window, within, _depth=depth + 1)
+    if not parents:
+        return []
+    within_index = within.get("index")
+    if within.get("strict") and within_index is None and len(parents) > 1:
+        raise BridgeError(
+            "AMBIGUOUS",
+            f"'within' locator matched {len(parents)} widgets",
+            {"count": len(parents), "matches": [widget_info(w) for w in parents[:10]]},
+        )
+    if within_index is not None:
+        if isinstance(within_index, bool) or not isinstance(within_index, int):
+            raise BridgeError(
+                "BAD_REQUEST",
+                f"'within' locator index must be an integer, got {within_index!r}",
+            )
+        if within_index < 0 or within_index >= len(parents):
+            return []
+        parents = [parents[within_index]]
+    return _search_roots(parents, spec, include_root=False)
+
+
+def _auto_scope_search(main_window: QWidget, spec: _LocatorSpec) -> list[QWidget]:
+    # Auto scope prefers active popup, then active modal, then remaining windows.
+    popup = QApplication.activePopupWidget()
+    if popup is not None and _is_alive(popup):
+        hits = _search_roots([popup], spec)
+        if hits:
+            return hits
+
+    modal = QApplication.activeModalWidget()
+    if modal is not None and _is_alive(modal):
+        hits = _search_roots([modal], spec)
+        if hits:
+            return hits
+
+    fallback_roots: list[QWidget] = []
+    seen: set[int] = set()
+    if popup is not None:
+        seen.add(id(popup))
+    if modal is not None:
+        seen.add(id(modal))
+    _append_unique(fallback_roots, seen, QApplication.activeWindow())
+    _append_unique(fallback_roots, seen, main_window)
+    for top in QApplication.topLevelWidgets():
+        _append_unique(fallback_roots, seen, top)
+    return _search_roots(fallback_roots, spec)
 
 
 def find_widgets(
@@ -440,81 +478,13 @@ def find_widgets(
             "BAD_REQUEST",
             f"locator 'within' nesting exceeds maximum depth of {MAX_WITHIN_DEPTH}",
         )
-    (
-        ui_id,
-        ui_id_prefix,
-        object_name,
-        class_name,
-        properties,
-        text,
-        text_contains,
-        scope,
-        visible_only,
-    ) = _parse_locator_fields(locator)
-
-    kwargs: dict[str, Any] = {
-        "ui_id": ui_id,
-        "ui_id_prefix": ui_id_prefix,
-        "object_name": object_name,
-        "class_name": class_name,
-        "properties": properties,
-        "text": text,
-        "text_contains": text_contains,
-        "visible_only": visible_only,
-    }
-
+    spec = _parse_locator_fields(locator)
     within = locator.get("within")
     if within is not None:
-        if not isinstance(within, dict):
-            raise BridgeError("BAD_REQUEST", "locator 'within' must be a JSON object")
-        parents = find_widgets(main_window, within, _depth=_depth + 1)
-        if not parents:
-            return []
-        within_index = within.get("index")
-        if within.get("strict") and within_index is None and len(parents) > 1:
-            raise BridgeError(
-                "AMBIGUOUS",
-                f"'within' locator matched {len(parents)} widgets",
-                {"count": len(parents), "matches": [widget_info(w) for w in parents[:10]]},
-            )
-        if within_index is not None:
-            if isinstance(within_index, bool) or not isinstance(within_index, int):
-                raise BridgeError(
-                    "BAD_REQUEST",
-                    f"'within' locator index must be an integer, got {within_index!r}",
-                )
-            if within_index < 0 or within_index >= len(parents):
-                return []
-            parents = [parents[within_index]]
-        return _search_roots(parents, include_root=False, **kwargs)
-
-    if scope != "auto":
-        return _search_roots(_roots_for_scope(main_window, scope), **kwargs)
-
-    # Auto scope prefers active popup, then active modal, then remaining windows.
-    popup = QApplication.activePopupWidget()
-    if popup is not None and _is_alive(popup):
-        hits = _search_roots([popup], **kwargs)
-        if hits:
-            return hits
-
-    modal = QApplication.activeModalWidget()
-    if modal is not None and _is_alive(modal):
-        hits = _search_roots([modal], **kwargs)
-        if hits:
-            return hits
-
-    fallback_roots: list[QWidget] = []
-    seen: set[int] = set()
-    if popup is not None:
-        seen.add(id(popup))
-    if modal is not None:
-        seen.add(id(modal))
-    _append_unique(fallback_roots, seen, QApplication.activeWindow())
-    _append_unique(fallback_roots, seen, main_window)
-    for top in QApplication.topLevelWidgets():
-        _append_unique(fallback_roots, seen, top)
-    return _search_roots(fallback_roots, **kwargs)
+        return _find_within_widgets(main_window, within, spec, depth=_depth)
+    if spec.scope != "auto":
+        return _search_roots(_roots_for_scope(main_window, spec.scope), spec)
+    return _auto_scope_search(main_window, spec)
 
 
 def resolve_widget(main_window: QWidget, locator: dict[str, Any]) -> QWidget:
@@ -616,6 +586,68 @@ def _collect_menu_actions(menu: QMenu, out: list[tuple[QAction, str]], seen: set
             _collect_menu_actions(sub, out, seen)
 
 
+def _collect_menubar_actions(menubar: QWidget) -> list[tuple[QAction, str]]:
+    items: list[tuple[QAction, str]] = []
+    seen: set[int] = set()
+    for act in menubar.actions():
+        if not _is_alive(act):
+            continue
+        aid = id(act)
+        if aid not in seen:
+            seen.add(aid)
+            items.append((act, str(act.property("action_id") or "")))
+        sub = act.menu()
+        if isinstance(sub, QMenu):
+            _collect_menu_actions(sub, items, seen)
+    return items
+
+
+def _collect_child_actions(main_window: QWidget) -> list[tuple[QAction, str]]:
+    items: list[tuple[QAction, str]] = []
+    seen: set[int] = set()
+    tops: list[QWidget] = []
+    seen_tops: set[int] = set()
+    _append_unique(tops, seen_tops, main_window)
+    for top in QApplication.topLevelWidgets():
+        _append_unique(tops, seen_tops, top)
+    for top in tops:
+        for act in top.findChildren(QAction):
+            if _is_alive(act) and id(act) not in seen:
+                seen.add(id(act))
+                items.append((act, str(act.property("action_id") or "")))
+    return items
+
+
+def _collect_action_tiers(
+    main_window: QWidget,
+) -> list[tuple[list[tuple[QAction, str]], QMenu | None]]:
+    tiers: list[tuple[list[tuple[QAction, str]], QMenu | None]] = []
+
+    popup = QApplication.activePopupWidget()
+    if isinstance(popup, QMenu) and _is_alive(popup):
+        popup_items: list[tuple[QAction, str]] = []
+        _collect_menu_actions(popup, popup_items, set())
+        tiers.append((popup_items, popup))
+
+    menu_actions = getattr(main_window, "menu_actions", None)
+    if isinstance(menu_actions, dict):
+        dict_items: list[tuple[QAction, str]] = []
+        seen_dict: set[int] = set()
+        for key, act in menu_actions.items():
+            if isinstance(act, QAction) and _is_alive(act) and id(act) not in seen_dict:
+                seen_dict.add(id(act))
+                dict_items.append((act, str(key)))
+        tiers.append((dict_items, None))
+
+    menubar_fn = getattr(main_window, "menuBar", None)
+    menubar = menubar_fn() if callable(menubar_fn) else None
+    if isinstance(menubar, QWidget) and _is_alive(menubar):
+        tiers.append((_collect_menubar_actions(menubar), None))
+
+    tiers.append((_collect_child_actions(main_window), None))
+    return tiers
+
+
 def _match_action(
     action: QAction,
     key: str,
@@ -648,60 +680,11 @@ def find_action_with_origin(
     text: str | None = None,
     strict: bool = False,
 ) -> tuple[QAction, QMenu | None]:
-    """Resolve a QAction and return ``(action, popup_origin)`` if matched inside an active popup menu."""
+    """Resolve a QAction and return ``(action, popup_origin)`` if matched in a popup menu."""
     if ui_id is None and action_key is None and text is None:
         raise BridgeError("BAD_REQUEST", "trigger_action requires ui_id, action_key, or text")
 
-    tiers: list[tuple[list[tuple[QAction, str]], QMenu | None]] = []
-
-    popup = QApplication.activePopupWidget()
-    if isinstance(popup, QMenu) and _is_alive(popup):
-        popup_items: list[tuple[QAction, str]] = []
-        _collect_menu_actions(popup, popup_items, set())
-        tiers.append((popup_items, popup))
-
-    menu_actions = getattr(main_window, "menu_actions", None)
-    if isinstance(menu_actions, dict):
-        dict_items: list[tuple[QAction, str]] = []
-        seen_dict: set[int] = set()
-        for key, act in menu_actions.items():
-            if isinstance(act, QAction) and _is_alive(act) and id(act) not in seen_dict:
-                seen_dict.add(id(act))
-                dict_items.append((act, str(key)))
-        tiers.append((dict_items, None))
-
-    menubar_fn = getattr(main_window, "menuBar", None)
-    menubar = menubar_fn() if callable(menubar_fn) else None
-    if menubar is not None and _is_alive(menubar):
-        mb_items: list[tuple[QAction, str]] = []
-        seen_mb: set[int] = set()
-        for act in menubar.actions():
-            if not _is_alive(act):
-                continue
-            aid = id(act)
-            if aid not in seen_mb:
-                seen_mb.add(aid)
-                mb_items.append((act, str(act.property("action_id") or "")))
-            sub = act.menu()
-            if isinstance(sub, QMenu):
-                _collect_menu_actions(sub, mb_items, seen_mb)
-        tiers.append((mb_items, None))
-
-    child_items: list[tuple[QAction, str]] = []
-    seen_child: set[int] = set()
-    tops: list[QWidget] = []
-    seen_tops: set[int] = set()
-    _append_unique(tops, seen_tops, main_window)
-    for top in QApplication.topLevelWidgets():
-        _append_unique(tops, seen_tops, top)
-    for top in tops:
-        for act in top.findChildren(QAction):
-            if _is_alive(act) and id(act) not in seen_child:
-                seen_child.add(id(act))
-                child_items.append((act, str(act.property("action_id") or "")))
-    tiers.append((child_items, None))
-
-    for tier, popup_origin in tiers:
+    for tier, popup_origin in _collect_action_tiers(main_window):
         matches: list[tuple[QAction, str]] = []
         seen_match: set[int] = set()
         for act, key in tier:

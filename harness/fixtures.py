@@ -7,13 +7,15 @@ import os
 import re
 import shutil
 import sys
-from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from harness.app_launcher import REPO_ROOT, LaunchConfig, StudioSession, launch_studio
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
 
 DEFAULT_STUDIO_DIR = REPO_ROOT.parent / "studio"
 _UNSAFE_PATH_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
@@ -26,7 +28,7 @@ def resolve_studio_python(studio_dir: Path, explicit: str | Path | None) -> Path
     symlinks keep their ``pyvenv.cfg`` prefix intact.
     """
     if explicit is not None and str(explicit).strip():
-        return Path(os.path.abspath(Path(explicit).expanduser()))
+        return Path(os.path.abspath(Path(explicit).expanduser()))  # noqa: PTH100
     candidates = (
         studio_dir / "tmp" / "qt-test-env" / "bin" / "python",
         studio_dir / "tmp" / "qt-test-env" / "Scripts" / "python.exe",
@@ -35,8 +37,8 @@ def resolve_studio_python(studio_dir: Path, explicit: str | Path | None) -> Path
     )
     for candidate in candidates:
         if candidate.is_file():
-            return Path(os.path.abspath(candidate))
-    return Path(os.path.abspath(sys.executable))
+            return Path(os.path.abspath(candidate))  # noqa: PTH100
+    return Path(os.path.abspath(sys.executable))  # noqa: PTH100
 
 
 def _sanitize_node_id(node_id: str) -> str:
@@ -203,7 +205,7 @@ def visual_append_report(request: pytest.FixtureRequest) -> bool:
 @pytest.fixture(scope="session")
 def visual_report_session_init(
     request: pytest.FixtureRequest,
-    visual_append_report: bool,
+    visual_append_report: bool,  # noqa: FBT001
 ) -> Path:
     report_dir = _resolve_visual_report_dir(request.config)
     if not visual_append_report and report_dir.is_dir():
@@ -226,7 +228,7 @@ def visual_always_report(request: pytest.FixtureRequest) -> bool:
 
 
 @pytest.fixture
-def studio_launcher(
+def studio_launcher(  # noqa: PLR0913, PLR0917
     request: pytest.FixtureRequest,
     tmp_path: Path,
     studio_dir: Path,
@@ -238,7 +240,7 @@ def studio_launcher(
     """Factory fixture launching isolated StudioSession instances with automatic cleanup."""
     sessions: list[StudioSession] = []
 
-    def _launch(**overrides: Any) -> StudioSession:
+    def _launch(**overrides: Any) -> StudioSession:  # noqa: ANN401
         index = len(sessions)
         params: dict[str, Any] = {
             "case_dir": tmp_path / f"case_{index:02d}",
