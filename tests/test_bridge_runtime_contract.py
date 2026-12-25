@@ -1092,6 +1092,131 @@ def main() -> None:
     finally:
         QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs, saved_attr)
 
+    # 16. attach_external_sensor / detach_external_sensor rely only on public controller APIs.
+    class _FakeSensorConnection:
+        def __init__(self, bound_port: int = 43210) -> None:
+            self.bound_port = bound_port
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeTransportRegistry:
+        def __init__(self) -> None:
+            self.open_calls = 0
+            self.opened: list[_FakeSensorConnection] = []
+
+        def open(self, cfg) -> _FakeSensorConnection:
+            del cfg
+            self.open_calls += 1
+            conn = _FakeSensorConnection()
+            self.opened.append(conn)
+            return conn
+
+    class _FakeSensorController:
+        def __init__(self) -> None:
+            self.transport_registry = _FakeTransportRegistry()
+            self.active: list[str] = []
+            self.attach_calls: list[tuple[object, str | None, object]] = []
+            self.fail_attach: Exception | None = None
+
+        def attach_external_sensor(
+            self,
+            cfg,
+            *,
+            sensor_id: str | None = None,
+            connection=None,
+        ) -> str:
+            self.attach_calls.append((cfg, sensor_id, connection))
+            if self.fail_attach is not None:
+                raise self.fail_attach
+            resolved = sensor_id if sensor_id is not None else f"auto-{len(self.active) + 1}"
+            self.active.append(resolved)
+            return resolved
+
+        def active_external_sensors(self) -> list[str]:
+            return list(self.active)
+
+        def detach_external_sensor(self, sensor_id: str) -> bool:
+            if sensor_id not in self.active:
+                return False
+            self.active.remove(sensor_id)
+            return True
+
+    fake_ctrl = _FakeSensorController()
+    assert not hasattr(fake_ctrl, "_external_sensors")
+    fake_win = QMainWindow()
+    fake_win.controller = fake_ctrl
+
+    bad_sensor_code = None
+    try:
+        dispatch_action(
+            "attach_external_sensor",
+            fake_win,
+            {
+                "interface": "udp_json",
+                "channel": "udp://127.0.0.1:0",
+                "sensor_id": "   ",
+            },
+        )
+    except ServerBridgeError as exc:
+        bad_sensor_code = exc.code
+    assert bad_sensor_code == "BAD_REQUEST", f"expected BAD_REQUEST, got {bad_sensor_code!r}"
+    assert fake_ctrl.transport_registry.open_calls == 0
+
+    attach_res = dispatch_action(
+        "attach_external_sensor",
+        fake_win,
+        {
+            "interface": "udp_json",
+            "channel": "udp://127.0.0.1:0",
+            "sensor_id": " ext-wb ",
+        },
+    )
+    assert attach_res == {
+        "sensor_id": "ext-wb",
+        "bound_port": 43210,
+        "active_sensors": ["ext-wb"],
+    }, attach_res
+    assert fake_ctrl.transport_registry.open_calls == 1
+    first_conn = fake_ctrl.transport_registry.opened[0]
+    assert first_conn.closed is False
+    recorded_cfg, recorded_id, recorded_conn = fake_ctrl.attach_calls[0]
+    assert recorded_cfg.provider_id == "external-sensor"
+    assert recorded_cfg.interface == "udp_json"
+    assert recorded_cfg.channel == "udp://127.0.0.1:0"
+    assert recorded_cfg.listen_only is True
+    assert recorded_id == "ext-wb"
+    assert recorded_conn is first_conn
+
+    fake_ctrl.fail_attach = RuntimeError("boom")
+    boom_exc = None
+    try:
+        dispatch_action(
+            "attach_external_sensor",
+            fake_win,
+            {
+                "interface": "udp_json",
+                "channel": "udp://127.0.0.1:0",
+                "sensor_id": "ext-fail",
+            },
+        )
+    except RuntimeError as exc:
+        boom_exc = exc
+    assert boom_exc is not None and str(boom_exc) == "boom", f"unexpected error: {boom_exc!r}"
+    assert fake_ctrl.transport_registry.open_calls == 2
+    failed_conn = fake_ctrl.transport_registry.opened[1]
+    assert failed_conn.closed is True
+    assert fake_ctrl.active_external_sensors() == ["ext-wb"]
+    fake_ctrl.fail_attach = None
+
+    detach_res = dispatch_action(
+        "detach_external_sensor",
+        fake_win,
+        {"sensor_id": " ext-wb "},
+    )
+    assert detach_res == {"detached": True, "active_sensors": []}, detach_res
+
     print(json.dumps({"ok": True, "parity_count": results["parity_count"]}))
 
 

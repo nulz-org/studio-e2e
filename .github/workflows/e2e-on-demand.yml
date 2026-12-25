@@ -1,0 +1,61 @@
+name: E2E On-Demand
+
+on:
+  workflow_dispatch:
+    inputs:
+      studio_ref:
+        description: "Git ref in nulz-org/studio when running from source"
+        required: false
+        type: string
+        default: "master"
+      studio_release_tag:
+        description: "Optional nulz-org/studio release tag (e.g. v1.2.3) to test packaged .exe/.app binaries via --studio-bin"
+        required: false
+        type: string
+        default: ""
+      run_linux:
+        description: "Run headless Linux Xvfb/XCB E2E suite"
+        required: false
+        type: boolean
+        default: true
+      run_visual_docker:
+        description: "Run pinned Linux Docker visual suite"
+        required: false
+        type: boolean
+        default: true
+      run_macos:
+        description: "Run macOS E2E suite"
+        required: false
+        type: boolean
+        default: true
+      run_windows:
+        description: "Run Windows E2E suite"
+        required: false
+        type: boolean
+        default: true
+      pytest_args:
+        description: "Extra pytest arguments (e.g. -k test_flashing)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-on-demand-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  e2e:
+    name: On-demand E2E
+    uses: ./.github/workflows/_e2e-matrix.yml
+    with:
+      studio_ref: ${{ inputs.studio_ref || 'master' }}
+      studio_release_tag: ${{ inputs.studio_release_tag }}
+      run_linux: ${{ inputs.run_linux }}
+      run_visual_docker: ${{ inputs.run_visual_docker }}
+      run_macos: ${{ inputs.run_macos }}
+      run_windows: ${{ inputs.run_windows }}
+      pytest_args: ${{ inputs.pytest_args }}
+      summary_title: "E2E On-Demand Summary"

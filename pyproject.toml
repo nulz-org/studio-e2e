@@ -22,6 +22,9 @@ dev = [
     "ty>=1.5.0",
     "vulture>=2.16",
 ]
+windows-ui = [
+    "pywinauto>=0.6.8,<0.7; sys_platform == 'win32'",
+]
 
 [tool.uv]
 package = false
@@ -34,6 +37,7 @@ markers = [
     "e2e: out-of-process end-to-end UI and protocol tests against nulz studio",
     "visual: QPainter visual regression and structural render sanity checks",
     "visual_hidpi: HiDPI 2x visual checks requiring a 3200x2000 virtual display under XCB",
+    "windows_ui: Windows pywinauto UI Automation sanity checks",
     "xvfb_xdotool: Linux Xvfb native pointer drag-and-drop sanity checks",
 ]
 

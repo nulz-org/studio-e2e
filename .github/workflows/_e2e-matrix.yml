@@ -1,0 +1,541 @@
+name: E2E Matrix
+
+on:
+  workflow_call:
+    inputs:
+      studio_ref:
+        description: "Git ref in nulz-org/studio when running from source"
+        required: false
+        type: string
+        default: "master"
+      studio_release_tag:
+        description: "Optional nulz-org/studio release tag (e.g. v1.2.3) to test packaged .exe/.app binaries via --studio-bin"
+        required: false
+        type: string
+        default: ""
+      run_linux:
+        description: "Run headless Linux Xvfb/XCB E2E suite"
+        required: false
+        type: boolean
+        default: true
+      run_visual_docker:
+        description: "Run pinned Linux Docker visual suite"
+        required: false
+        type: boolean
+        default: true
+      run_macos:
+        description: "Run macOS E2E suite"
+        required: false
+        type: boolean
+        default: true
+      run_windows:
+        description: "Run Windows E2E suite"
+        required: false
+        type: boolean
+        default: true
+      pytest_args:
+        description: "Extra pytest arguments (e.g. -k test_flashing)"
+        required: false
+        type: string
+        default: ""
+      summary_title:
+        description: "Markdown heading for the summary table"
+        required: false
+        type: string
+        default: "E2E Summary"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux-e2e:
+    name: Linux Xvfb/XCB E2E
+    if: ${{ inputs.run_linux }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout studio-e2e
+        uses: actions/checkout@v7
+        with:
+          path: studio-e2e
+          persist-credentials: false
+      - name: Checkout nulz-org/studio
+        uses: actions/checkout@v7
+        with:
+          repository: nulz-org/studio
+          ref: ${{ inputs.studio_release_tag || inputs.studio_ref || 'master' }}
+          path: studio
+          persist-credentials: false
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: true
+          cache-dependency-glob: studio-e2e/uv.lock
+      - name: Install Xvfb, Openbox, and Qt XCB runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb \
+            openbox \
+            xdotool \
+            x11-utils \
+            libdbus-1-3 \
+            libegl1 \
+            libfontconfig1 \
+            libgl1 \
+            libglib2.0-0t64 \
+            libx11-xcb1 \
+            libxkbcommon0 \
+            libxcb-cursor0 \
+            libxcb-icccm4 \
+            libxcb-image0 \
+            libxcb-keysyms1 \
+            libxcb-randr0 \
+            libxcb-render-util0 \
+            libxcb-shape0 \
+            libxcb-xfixes0 \
+            libxcb-xinerama0 \
+            libxcb-xkb1 \
+            libxkbcommon-x11-0 \
+            fonts-liberation \
+            fonts-dejavu-core
+      - name: Create locked studio Qt environment
+        run: |
+          uv venv --no-config --python 3.11 studio/tmp/qt-test-env
+          uv pip install --no-config --python studio/tmp/qt-test-env/bin/python \
+            --require-hashes --no-deps --only-binary :all: \
+            -r studio/nulz/requirements-qt-test-linux.lock
+          cat <<'EOF' > "${RUNNER_TEMP}/pyserial.lock"
+          pyserial==3.5 \
+              --hash=sha256:3c77e014170dfffbd816e6ffc205e9842efb10be9f58ec16d3e8675b4925cddb \
+              --hash=sha256:c4451db6ba391ca6ca299fb3ec7bae67a5c55dde170964c7a14ceefec02f2cf0
+          EOF
+          uv pip install --no-config --python studio/tmp/qt-test-env/bin/python \
+            --require-hashes --no-deps --only-binary :all: \
+            -r "${RUNNER_TEMP}/pyserial.lock"
+      - name: Sync locked studio environment for USB driver stubs
+        working-directory: studio
+        run: uv sync --frozen
+      - name: Sync locked studio-e2e environment
+        working-directory: studio-e2e
+        run: uv sync --frozen
+      - name: Run E2E suites under Xvfb and Openbox
+        working-directory: studio-e2e
+        env:
+          PYTEST_ARGS: ${{ inputs.pytest_args }}
+        run: |
+          mkdir -p artifacts
+          extra_args=()
+          if [[ -n "${PYTEST_ARGS}" ]]; then
+            while IFS= read -r -d '' arg; do
+              extra_args+=("${arg}")
+            done < <(uv run --no-project python -c 'import os, shlex, sys; [sys.stdout.buffer.write(a.encode() + b"\0") for a in shlex.split(os.environ["PYTEST_ARGS"])]')
+          fi
+          cat <<'EOF' > "${RUNNER_TEMP}/run-xvfb.sh"
+          set -euo pipefail
+          openbox >/dev/null 2>&1 &
+          wm_pid=$!
+          cleanup() {
+            kill "${wm_pid}" 2>/dev/null || true
+            wait "${wm_pid}" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 25); do
+            if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q "window id #"; then
+              break
+            fi
+            sleep 0.2
+          done
+          "$@"
+          EOF
+          xvfb-run -a -s "-screen 0 1600x1000x24" bash "${RUNNER_TEMP}/run-xvfb.sh" \
+            uv run --frozen pytest -ra tests suites \
+            --studio-dir ../studio \
+            --studio-python ../studio/tmp/qt-test-env/bin/python \
+            --qpa-platform xcb \
+            --artifacts-dir artifacts \
+            --visual-mode sanity \
+            -m "not visual_hidpi and not windows_ui" \
+            --junitxml=artifacts/junit-linux.xml \
+            ${extra_args[@]+"${extra_args[@]}"}
+      - name: Upload Linux E2E artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-linux-artifacts
+          path: studio-e2e/artifacts
+          if-no-files-found: ignore
+
+  linux-visual-docker:
+    name: Linux Docker visual suite
+    if: ${{ inputs.run_visual_docker }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout studio-e2e
+        uses: actions/checkout@v7
+        with:
+          path: studio-e2e
+          persist-credentials: false
+      - name: Checkout nulz-org/studio
+        uses: actions/checkout@v7
+        with:
+          repository: nulz-org/studio
+          ref: ${{ inputs.studio_release_tag || inputs.studio_ref || 'master' }}
+          path: studio
+          persist-credentials: false
+      - name: Build pinned Docker visual image
+        run: make -C studio-e2e STUDIO_DIR=../studio docker-visual-build
+      - name: Run Docker visual suite
+        env:
+          WORKSPACE_DIR: ${{ github.workspace }}
+        run: |
+          if compgen -G "studio-e2e/visual/goldens/*/manifest.json" >/dev/null; then
+            make -C studio-e2e STUDIO_DIR=../studio docker-visual-test
+          else
+            echo "No golden manifests found; running Docker visual suite in sanity mode."
+            docker run --rm \
+              --platform linux/amd64 \
+              --user "$(id -u):$(id -g)" \
+              -e HOME=/tmp \
+              -v "${WORKSPACE_DIR}/studio:/workspace/studio:ro" \
+              -v "${WORKSPACE_DIR}/studio-e2e:/workspace/studio-e2e" \
+              nulz-studio-e2e-visual:local --mode sanity --always-report
+          fi
+      - name: Upload Docker visual report and artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-visual-docker-report
+          path: |
+            studio-e2e/artifacts/visual-docker
+            studio-e2e/artifacts/visual-report
+          if-no-files-found: ignore
+
+  macos-e2e:
+    name: macOS E2E
+    if: ${{ inputs.run_macos }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout studio-e2e
+        uses: actions/checkout@v7
+        with:
+          path: studio-e2e
+          persist-credentials: false
+      - name: Checkout nulz-org/studio
+        if: ${{ inputs.studio_release_tag == '' }}
+        uses: actions/checkout@v7
+        with:
+          repository: nulz-org/studio
+          ref: ${{ inputs.studio_ref || 'master' }}
+          path: studio
+          persist-credentials: false
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: true
+          cache-dependency-glob: studio-e2e/uv.lock
+      - name: Create locked studio Qt environment
+        if: ${{ inputs.studio_release_tag == '' }}
+        working-directory: studio
+        run: uv run --no-project python nulz/package_macos.py --prepare-environment tmp/qt-test-env
+      - name: Download packaged macOS release binary
+        if: ${{ inputs.studio_release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.studio_release_tag }}
+          RUNNER_TEMP_DIR: ${{ runner.temp }}
+        run: |
+          release_dir="${RUNNER_TEMP_DIR}/studio-release"
+          extract_dir="${RUNNER_TEMP_DIR}/studio-app"
+          rm -rf "${release_dir}" "${extract_dir}"
+          mkdir -p "${release_dir}" "${extract_dir}"
+          gh release download "${RELEASE_TAG}" \
+            --repo nulz-org/studio \
+            --pattern '*-macos-arm64.zip' \
+            --dir "${release_dir}"
+          archive=""
+          for candidate in "${release_dir}"/*-macos-arm64.zip; do
+            if [[ -f "${candidate}" ]]; then
+              archive="${candidate}"
+              break
+            fi
+          done
+          if [[ -z "${archive}" ]]; then
+            echo "error: no macOS release archive found for tag ${RELEASE_TAG}" >&2
+            exit 1
+          fi
+          ditto -x -k "${archive}" "${extract_dir}"
+          studio_bin=""
+          if [[ -x "${extract_dir}/nulz studio.app/Contents/MacOS/nulz studio" ]]; then
+            studio_bin="${extract_dir}/nulz studio.app/Contents/MacOS/nulz studio"
+          else
+            while IFS= read -r candidate; do
+              studio_bin="${candidate}"
+              break
+            done < <(find "${extract_dir}" -path '*.app/Contents/MacOS/*' -type f -perm -111)
+          fi
+          if [[ -z "${studio_bin}" || ! -x "${studio_bin}" ]]; then
+            echo "error: packaged macOS executable not found in ${archive}" >&2
+            exit 1
+          fi
+          echo "Resolved macOS studio binary: ${studio_bin}"
+          echo "STUDIO_BIN=${studio_bin}" >> "${GITHUB_ENV}"
+      - name: Sync locked studio-e2e environment
+        working-directory: studio-e2e
+        run: uv sync --frozen
+      - name: Run macOS E2E suites
+        working-directory: studio-e2e
+        env:
+          PYTEST_ARGS: ${{ inputs.pytest_args }}
+          RELEASE_TAG: ${{ inputs.studio_release_tag }}
+        run: |
+          mkdir -p artifacts
+          extra_args=()
+          if [[ -n "${PYTEST_ARGS}" ]]; then
+            while IFS= read -r -d '' arg; do
+              extra_args+=("${arg}")
+            done < <(uv run --no-project python -c 'import os, shlex, sys; [sys.stdout.buffer.write(a.encode() + b"\0") for a in shlex.split(os.environ["PYTEST_ARGS"])]')
+          fi
+          if [[ -n "${RELEASE_TAG}" ]]; then
+            uv run --frozen pytest -ra suites \
+              --studio-bin "${STUDIO_BIN}" \
+              --qpa-platform offscreen \
+              --visual-mode sanity \
+              --artifacts-dir artifacts \
+              -m "not xvfb_xdotool and not visual_hidpi and not windows_ui" \
+              --junitxml=artifacts/junit-macos.xml \
+              ${extra_args[@]+"${extra_args[@]}"}
+          else
+            uv run --frozen pytest -ra tests suites \
+              --studio-dir ../studio \
+              --studio-python ../studio/tmp/qt-test-env/bin/python \
+              --qpa-platform offscreen \
+              --visual-mode sanity \
+              --artifacts-dir artifacts \
+              -m "not xvfb_xdotool and not visual_hidpi and not windows_ui" \
+              --junitxml=artifacts/junit-macos.xml \
+              ${extra_args[@]+"${extra_args[@]}"}
+          fi
+      - name: Upload macOS E2E artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-macos-artifacts
+          path: studio-e2e/artifacts
+          if-no-files-found: ignore
+
+  windows-e2e:
+    name: Windows E2E
+    if: ${{ inputs.run_windows }}
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - name: Checkout studio-e2e
+        uses: actions/checkout@v7
+        with:
+          path: studio-e2e
+          persist-credentials: false
+      - name: Checkout nulz-org/studio
+        if: ${{ inputs.studio_release_tag == '' }}
+        uses: actions/checkout@v7
+        with:
+          repository: nulz-org/studio
+          ref: ${{ inputs.studio_ref || 'master' }}
+          path: studio
+          persist-credentials: false
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: false
+      - name: Create locked studio Qt environment
+        if: ${{ inputs.studio_release_tag == '' }}
+        working-directory: studio
+        run: uv run --no-project python nulz/package_windows.py --prepare-environment tmp/qt-test-env
+      - name: Build 32-bit J2534 bridge executable
+        if: ${{ inputs.studio_release_tag == '' }}
+        working-directory: studio
+        env:
+          PYTHONPATH: .
+          WORKSPACE_DIR: ${{ github.workspace }}
+        run: |
+          uv run --no-project python nulz/transport/j2534_bridge/build.py \
+            --output tmp/nulz-j2534-x86.exe
+          tmp/nulz-j2534-x86.exe --ping
+          printf 'NULZ_J2534_BRIDGE_X86=%s\n' "$(cygpath -w "${WORKSPACE_DIR}/studio/tmp/nulz-j2534-x86.exe")" >> "${GITHUB_ENV}"
+      - name: Download and install packaged Windows release binary
+        if: ${{ inputs.studio_release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.studio_release_tag }}
+          RUNNER_TEMP_DIR: ${{ runner.temp }}
+        run: |
+          release_dir="${RUNNER_TEMP_DIR}/studio-release"
+          install_dir="${RUNNER_TEMP_DIR}/nulz-install"
+          rm -rf "${release_dir}" "${install_dir}"
+          mkdir -p "${release_dir}"
+          gh release download "${RELEASE_TAG}" \
+            --repo nulz-org/studio \
+            --pattern '*-windows-x64-setup.exe' \
+            --dir "${release_dir}"
+          installer=""
+          for candidate in "${release_dir}"/*-windows-x64-setup.exe; do
+            if [[ -f "${candidate}" ]]; then
+              installer="${candidate}"
+              break
+            fi
+          done
+          if [[ -z "${installer}" ]]; then
+            echo "error: no Windows installer asset found for tag ${RELEASE_TAG}" >&2
+            exit 1
+          fi
+          install_win="$(cygpath -w "${install_dir}")"
+          MSYS_NO_PATHCONV=1 "${installer}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER "/DIR=${install_win}"
+          studio_bin=""
+          if [[ -f "${install_dir}/nulz studio.exe" ]]; then
+            studio_bin="${install_dir}/nulz studio.exe"
+          else
+            while IFS= read -r candidate; do
+              studio_bin="${candidate}"
+              break
+            done < <(find "${install_dir}" -maxdepth 1 -type f -name '*.exe' ! -name 'unins*.exe')
+          fi
+          if [[ -z "${studio_bin}" || ! -f "${studio_bin}" ]]; then
+            echo "error: packaged Windows executable not found in ${install_dir}" >&2
+            exit 1
+          fi
+          bundled_bridge="${install_dir}/_internal/nulz/transport/nulz-j2534-x86.exe"
+          test -f "${bundled_bridge}"
+          "${bundled_bridge}" --ping
+          echo "Resolved Windows studio binary: ${studio_bin}"
+          echo "STUDIO_BIN=${studio_bin}" >> "${GITHUB_ENV}"
+          echo "STUDIO_INSTALL_DIR=${install_dir}" >> "${GITHUB_ENV}"
+      - name: Sync locked studio-e2e environment with pywinauto
+        working-directory: studio-e2e
+        run: uv sync --frozen --group windows-ui
+      - name: Build and register 32-bit mock PassThru DLL
+        if: ${{ inputs.studio_release_tag == '' }}
+        env:
+          WORKSPACE_DIR: ${{ github.workspace }}
+        run: |
+          uv run --no-project python studio-e2e/lab/j2534_mock/build.py \
+            --target win32-x86 \
+            --output studio-e2e/tmp/mock_passthru_x86.dll \
+            --register-hklm
+          printf 'NULZ_E2E_MOCK_PASSTHRU_DLL=%s\n' "$(cygpath -w "${WORKSPACE_DIR}/studio-e2e/tmp/mock_passthru_x86.dll")" >> "${GITHUB_ENV}"
+      - name: Run Windows E2E suites and native UI sanity checks
+        working-directory: studio-e2e
+        env:
+          PYTEST_ARGS: ${{ inputs.pytest_args }}
+          RELEASE_TAG: ${{ inputs.studio_release_tag }}
+        run: |
+          mkdir -p artifacts
+          extra_args=()
+          if [[ -n "${PYTEST_ARGS}" ]]; then
+            while IFS= read -r -d '' arg; do
+              extra_args+=("${arg}")
+            done < <(uv run --no-project python -c 'import os, shlex, sys; [sys.stdout.buffer.write(a.encode() + b"\0") for a in shlex.split(os.environ["PYTEST_ARGS"])]')
+          fi
+          target_args=(
+            tests suites
+            --studio-dir ../studio
+            --studio-python ../studio/tmp/qt-test-env/Scripts/python.exe
+          )
+          ui_target_args=(
+            suites/test_windows_ui_sanity.py
+            --studio-dir ../studio
+            --studio-python ../studio/tmp/qt-test-env/Scripts/python.exe
+          )
+          if [[ -n "${RELEASE_TAG}" ]]; then
+            target_args=(suites --studio-bin "${STUDIO_BIN}")
+            ui_target_args=(suites/test_windows_ui_sanity.py --studio-bin "${STUDIO_BIN}")
+          fi
+          status_main=0
+          .venv/Scripts/python.exe -m pytest -ra \
+            "${target_args[@]}" \
+            --qpa-platform offscreen \
+            --visual-mode sanity \
+            --artifacts-dir artifacts \
+            -m "not xvfb_xdotool and not visual_hidpi and not windows_ui" \
+            --junitxml=artifacts/junit-windows.xml \
+            ${extra_args[@]+"${extra_args[@]}"} || status_main=$?
+          status_ui=0
+          .venv/Scripts/python.exe -m pytest -ra \
+            "${ui_target_args[@]}" \
+            --qpa-platform windows \
+            --artifacts-dir artifacts \
+            -m windows_ui \
+            --junitxml=artifacts/junit-windows-ui.xml \
+            ${extra_args[@]+"${extra_args[@]}"} || status_ui=$?
+          if [[ -n "${PYTEST_ARGS}" ]]; then
+            if [[ "${status_main}" -eq 5 && "${status_ui}" -eq 5 ]]; then
+              exit 5
+            fi
+            if [[ "${status_main}" -eq 5 ]]; then
+              status_main=0
+            fi
+            if [[ "${status_ui}" -eq 5 ]]; then
+              status_ui=0
+            fi
+          fi
+          if [[ "${status_main}" -ne 0 ]]; then
+            exit "${status_main}"
+          fi
+          exit "${status_ui}"
+      - name: Unregister 32-bit mock PassThru DLL
+        if: always() && inputs.studio_release_tag == ''
+        run: |
+          if [[ -f studio-e2e/lab/j2534_mock/build.py ]]; then
+            uv run --no-project python studio-e2e/lab/j2534_mock/build.py \
+              --target win32-x86 --unregister-hklm
+          fi
+      - name: Uninstall Windows release app
+        if: always() && inputs.studio_release_tag != ''
+        run: |
+          if [[ -n "${STUDIO_INSTALL_DIR:-}" && -f "${STUDIO_INSTALL_DIR}/unins000.exe" ]]; then
+            MSYS_NO_PATHCONV=1 "${STUDIO_INSTALL_DIR}/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+          fi
+      - name: Upload Windows E2E artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-windows-artifacts
+          path: studio-e2e/artifacts
+          if-no-files-found: ignore
+
+  summary:
+    name: E2E summary
+    needs: [linux-e2e, linux-visual-docker, macos-e2e, windows-e2e]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      SUMMARY_TITLE: ${{ inputs.summary_title }}
+      RESULT_LINUX: ${{ needs.linux-e2e.result }}
+      RESULT_VISUAL: ${{ needs.linux-visual-docker.result }}
+      RESULT_MACOS: ${{ needs.macos-e2e.result }}
+      RESULT_WINDOWS: ${{ needs.windows-e2e.result }}
+    steps:
+      - name: Write job summary table
+        run: |
+          {
+            echo "## ${SUMMARY_TITLE}"
+            echo ""
+            echo "| Job | Result |"
+            echo "| --- | --- |"
+            echo "| Linux Xvfb/XCB E2E | \`${RESULT_LINUX}\` |"
+            echo "| Linux Docker visual suite | \`${RESULT_VISUAL}\` |"
+            echo "| macOS E2E | \`${RESULT_MACOS}\` |"
+            echo "| Windows E2E | \`${RESULT_WINDOWS}\` |"
+          } >> "${GITHUB_STEP_SUMMARY}"

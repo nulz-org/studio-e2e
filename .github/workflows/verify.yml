@@ -53,3 +53,4 @@ jobs:
           tests/test_launcher_and_protocol.py
           tests/test_visual_engine.py
           tests/test_virtual_lab_unit.py
+          tests/test_platform_stubs_unit.py
