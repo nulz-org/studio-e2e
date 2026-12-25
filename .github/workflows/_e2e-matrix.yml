@@ -385,7 +385,7 @@ jobs:
           PYTHONPATH: .
           WORKSPACE_DIR: ${{ github.workspace }}
         run: |
-          uv run --no-project python nulz/transport/j2534_bridge/build.py \
+          tmp/qt-test-env/Scripts/python.exe nulz/transport/j2534_bridge/build.py \
             --output tmp/nulz-j2534-x86.exe
           tmp/nulz-j2534-x86.exe --ping
           printf 'NULZ_J2534_BRIDGE_X86=%s\n' "$(cygpath -w "${WORKSPACE_DIR}/studio/tmp/nulz-j2534-x86.exe")" >> "${GITHUB_ENV}"

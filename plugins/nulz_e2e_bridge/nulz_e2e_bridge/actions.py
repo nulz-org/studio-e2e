@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QComboBox, QLineEdit, QPlainTextEdit, QTextEdit, QWidget
+from PySide6.QtWidgets import QComboBox, QLineEdit, QPlainTextEdit, QTextEdit, QWidget
 
 from . import input_synth
 from ._actions_common import ActionHandler, ActionResult, DeferredAction, extract_locator
@@ -141,7 +141,7 @@ def _handle_key_press(
     widget = (
         resolve_widget(win, params["locator"])
         if params.get("locator") is not None
-        else (QApplication.focusWidget() or win)
+        else input_synth.resolve_focus_target(win)
     )
     target, dispatch = input_synth.prepare_key_press(
         str(params["key"]),
@@ -159,11 +159,7 @@ def _handle_key_press(
 def _handle_type_text(win: QWidget, params: dict[str, Any]) -> dict[str, Any]:
     if "text" not in params:
         raise BridgeError("BAD_REQUEST", "type_text requires 'text'")
-    widget = (
-        resolve_widget(win, params["locator"])
-        if params.get("locator") is not None
-        else QApplication.focusWidget()
-    )
+    widget = resolve_widget(win, params["locator"]) if params.get("locator") is not None else None
     target = input_synth.type_text(
         str(params["text"]),
         widget=widget,
