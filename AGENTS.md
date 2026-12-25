@@ -27,12 +27,13 @@ Run locally before opening a pull request:
 
 | Gate | Command | Scope |
 | --- | --- | --- |
-| Static Analysis | `make check` (alias `make static-check`) | `ruff check`, `ruff format --check`, strict `ty` (host and `win32`, excluding `plugins/nulz_e2e_bridge`), `deptry`, `vulture`, `scripts/check_file_limits.py`, `shellcheck`, `actionlint`, and `tombi` |
+| Static Analysis | `make check` (alias `make static-check`) | `ruff check`, `ruff format --check`, strict `ty` (host and `win32`, excluding `plugins/nulz_e2e_bridge` and `lab/plugins`), `deptry`, `vulture`, `scripts/check_file_limits.py`, `shellcheck`, `actionlint`, and `tombi` |
 | Bridge Type Check | `make typecheck-bridge` | Strict `ty` check on `plugins/nulz_e2e_bridge` against `STUDIO_QT_ENV`/`STUDIO_PYTHON` and `STUDIO_DIR` |
+| Lab Plugins Type Check | `make typecheck-lab-plugins` | Strict `ty` check on `lab/plugins` against `STUDIO_DIR` (host and `win32`) |
 | Pre-commit Hooks | `make hooks-install` | Installs local Git hooks from `.pre-commit-config.yaml` |
-| Unit & Contract Tests | `make test-unit` | `tests/` (harness, bridge plugin contract, bridge runtime contract, visual engine) |
+| Unit & Contract Tests | `make test-unit` | `tests/` (harness, bridge plugin contract, bridge runtime contract, visual engine, virtual lab) |
 | Live E2E Suites | `make test-e2e` | `suites/` against an isolated `nulz studio` subprocess |
-| Full Suite | `make test-all` | Runs `check`, `typecheck-bridge`, `test-unit`, and `test-e2e` |
+| Full Suite | `make test-all` | Runs `check`, `typecheck-bridge`, `typecheck-lab-plugins`, `test-unit`, and `test-e2e` |
 
 ---
 

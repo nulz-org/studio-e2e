@@ -161,10 +161,14 @@ ignore = [
 
 [tool.ty.environment]
 python-version = "3.11"
-extra-paths = ["plugins/nulz_e2e_bridge"]
+extra-paths = [
+    "plugins/nulz_e2e_bridge",
+    "lab/plugins/nulz_e2e_ecu_pack",
+    "lab/plugins/nulz_e2e_services_mock",
+]
 
 [tool.ty.src]
-include = ["harness", "visual", "plugins", "tests", "suites", "scripts", "conftest.py"]
+include = ["harness", "visual", "lab", "plugins", "tests", "suites", "scripts", "conftest.py"]
 exclude = ["scripts/vulture_whitelist.py"]
 
 [tool.ty.rules]
@@ -176,7 +180,18 @@ missing-override-decorator = "ignore"
 error-on-warning = true
 
 [tool.deptry]
-known_first_party = ["harness", "visual", "nulz_e2e_bridge", "tests", "suites", "scripts", "conftest"]
+known_first_party = [
+    "harness",
+    "visual",
+    "lab",
+    "nulz_e2e_bridge",
+    "nulz_e2e_ecu_pack",
+    "nulz_e2e_services_mock",
+    "tests",
+    "suites",
+    "scripts",
+    "conftest",
+]
 extend_exclude = [
     "artifacts",
     "tmp",
@@ -190,5 +205,5 @@ extend_exclude = [
 DEP001 = ["PySide6", "shiboken6", "nulz"]
 
 [tool.vulture]
-paths = ["harness", "visual", "plugins", "scripts"]
+paths = ["harness", "visual", "lab", "plugins", "scripts"]
 min_confidence = 80

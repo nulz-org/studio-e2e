@@ -10,6 +10,7 @@ Tests launch `nulz studio` out of process against a source checkout or packaged 
 | --- | --- |
 | `plugins/nulz_e2e_bridge/` | External automation bridge plugin exposing a local JSON-RPC interface |
 | `harness/` | Process launcher, bridge/MCP clients, and pytest fixtures |
+| `lab/` | Out-of-process VirtualECU, mock CLI agent, catalog/updater builders, and test plugins |
 | `visual/` | Visual diff engine, HTML report generator, scenes, and Linux baselines (`goldens/`) |
 | `docker/` & `Dockerfile.e2e-visual` | Pinned Linux Docker environment for pixel-exact visual regression |
 | `suites/` | End-to-end UI, MCP, and visual regression suites |

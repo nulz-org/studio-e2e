@@ -13,7 +13,7 @@ VISUAL_REPORT_DIR ?= $(ARTIFACTS_DIR)/visual-report
 DOCKER_VISUAL_IMAGE ?= nulz-studio-e2e-visual:local
 DOCKER_PLATFORM ?= linux/amd64
 
-.PHONY: help sync check static-check lint format-check typecheck typecheck-bridge check-deps check-deadcode check-file-limits check-shell check-workflows check-toml hooks-install test-unit test-e2e test-visual docker-visual-build docker-visual-test docker-visual-update-goldens test-all clean
+.PHONY: help sync check static-check lint format-check typecheck typecheck-bridge typecheck-lab-plugins check-deps check-deadcode check-file-limits check-shell check-workflows check-toml hooks-install test-unit test-e2e test-visual docker-visual-build docker-visual-test docker-visual-update-goldens test-all clean
 
 help:
 	@echo "nulz studio E2E targets:"
@@ -21,8 +21,9 @@ help:
 	@echo "  make static-check       Alias for make check"
 	@echo "  make lint               Run ruff check across the repository"
 	@echo "  make format-check       Run ruff format --check across the repository"
-	@echo "  make typecheck          Run strict ty type checking on toolkit-free harness, visual, tests, suites, and scripts"
+	@echo "  make typecheck          Run strict ty type checking on toolkit-free harness, visual, lab, tests, suites, and scripts"
 	@echo "  make typecheck-bridge   Run strict ty type checking on plugins/nulz_e2e_bridge against STUDIO_QT_ENV/STUDIO_PYTHON"
+	@echo "  make typecheck-lab-plugins Run strict ty type checking on lab/plugins against STUDIO_DIR"
 	@echo "  make check-deps         Run deptry dependency checks"
 	@echo "  make check-deadcode     Run vulture dead-code detection"
 	@echo "  make check-file-limits  Enforce [tool.file_limits] physical line-count limits"
@@ -33,7 +34,7 @@ help:
 	@echo "  make test-unit          Run unit and contract tests under tests/"
 	@echo "  make test-e2e           Run live out-of-process E2E suites under suites/"
 	@echo "  make test-visual        Run visual regression suite"
-	@echo "  make test-all           Run check, typecheck-bridge, test-unit, and test-e2e"
+	@echo "  make test-all           Run check, typecheck-bridge, typecheck-lab-plugins, test-unit, and test-e2e"
 
 sync:
 	$(UV) sync
@@ -45,11 +46,15 @@ format-check:
 	$(UV_RUN) ruff format --check .
 
 typecheck:
-	$(UV_RUN) ty check --exclude plugins/nulz_e2e_bridge
-	$(UV_RUN) ty check --python-platform win32 --exclude plugins/nulz_e2e_bridge
+	$(UV_RUN) ty check --exclude plugins/nulz_e2e_bridge --exclude lab/plugins
+	$(UV_RUN) ty check --python-platform win32 --exclude plugins/nulz_e2e_bridge --exclude lab/plugins
 
 typecheck-bridge:
 	$(UV_RUN) ty check --python "$(if $(strip $(STUDIO_PYTHON)),$(STUDIO_PYTHON),$(STUDIO_QT_ENV))" --extra-search-path "$(STUDIO_DIR)" plugins/nulz_e2e_bridge
+
+typecheck-lab-plugins:
+	$(UV_RUN) ty check --extra-search-path "$(STUDIO_DIR)" lab/plugins
+	$(UV_RUN) ty check --python-platform win32 --extra-search-path "$(STUDIO_DIR)" lab/plugins
 
 check-deps:
 	$(UV_RUN) deptry .
@@ -130,7 +135,7 @@ docker-visual-update-goldens:
 		-v "$(CURDIR):/workspace/studio-e2e" \
 		"$(DOCKER_VISUAL_IMAGE)" --mode update
 
-test-all: check typecheck-bridge test-unit test-e2e
+test-all: check typecheck-bridge typecheck-lab-plugins test-unit test-e2e
 
 clean:
 	rm -rf "$(ARTIFACTS_DIR)" .pytest_cache .ruff_cache
