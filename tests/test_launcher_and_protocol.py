@@ -21,7 +21,6 @@ from harness.app_launcher import (
     BRIDGE_PLUGIN_DIR,
     BRIDGE_PLUGIN_ID,
     HANDSHAKE_ENV,
-    NON_NATIVE_DIALOGS_ENV,
     LaunchConfig,
     build_isolated_env,
     build_isolated_settings,
@@ -119,13 +118,12 @@ def test_build_isolated_env_isolates_paths_and_flags(tmp_path: Path) -> None:
         "NULZ_ROM_DEFS_PATH": "/host/rom/defs",
         "NULZ_VERSION": "9.9.9",
         "NULZ_E2E_WAIT_PLUGINS": "1",
-        NON_NATIVE_DIALOGS_ENV: "1",
+        "NULZ_E2E_NON_NATIVE_DIALOGS": "1",
     }
 
     env = build_isolated_env(
         case_dir,
         handshake,
-        non_native_dialogs=True,
         qpa_platform="offscreen",
         studio_dir=studio_dir,
         extra_env={"CUSTOM_FLAG": "yes", "NULZ_E2E_WAIT_PLUGINS": "0"},
@@ -139,7 +137,7 @@ def test_build_isolated_env_isolates_paths_and_flags(tmp_path: Path) -> None:
     assert env["APPDATA"] == str(case_dir / "appdata")
     assert env["LOCALAPPDATA"] == str(case_dir / "localappdata")
     assert env[HANDSHAKE_ENV] == str(handshake)
-    assert env[NON_NATIVE_DIALOGS_ENV] == "1"
+    assert "NULZ_E2E_NON_NATIVE_DIALOGS" not in env
     assert env["QT_QPA_PLATFORM"] == "offscreen"
     assert env["PYTHONUNBUFFERED"] == "1"
     assert env["CUSTOM_FLAG"] == "yes"
@@ -150,19 +148,18 @@ def test_build_isolated_env_isolates_paths_and_flags(tmp_path: Path) -> None:
     assert "NULZ_ROM_DEFS_PATH" not in env
     assert "NULZ_VERSION" not in env
 
-    native_env = build_isolated_env(
+    minimal_env = build_isolated_env(
         case_dir,
         handshake,
-        non_native_dialogs=False,
         qpa_platform=None,
         studio_dir=None,
         base_env=base_env,
     )
-    assert NON_NATIVE_DIALOGS_ENV not in native_env
-    assert "NULZ_E2E_WAIT_PLUGINS" not in native_env
-    assert "NULZ_ROM_DEFS_PATH" not in native_env
-    assert "NULZ_VERSION" not in native_env
-    assert "QT_QPA_PLATFORM" not in native_env
+    assert not any(key.upper().startswith("NULZ_") and key != HANDSHAKE_ENV for key in minimal_env)
+    assert "NULZ_E2E_WAIT_PLUGINS" not in minimal_env
+    assert "NULZ_ROM_DEFS_PATH" not in minimal_env
+    assert "NULZ_VERSION" not in minimal_env
+    assert "QT_QPA_PLATFORM" not in minimal_env
 
 
 def test_build_launch_command_source_binary_and_omit_log_file(tmp_path: Path) -> None:
@@ -245,7 +242,7 @@ def test_bridge_client_rpc_success_error_and_async_dispatch(tmp_path: Path) -> N
                 "error": {
                     "code": "not_found",
                     "message": "widget missing",
-                    "details": {"locator": {"e2e_id": "missing"}},
+                    "details": {"locator": {"ui_id": "missing"}},
                 },
             }
         if method == "screenshot":
@@ -263,7 +260,7 @@ def test_bridge_client_rpc_success_error_and_async_dispatch(tmp_path: Path) -> N
         assert client.ping() == {"pong": True}
 
         res = client.click(
-            {"e2e_id": "shell.btn.channels"},
+            {"ui_id": "shell.btn.channels"},
             pos=(12, 34),
             modifiers=("ctrl",),
             splitter_handle_index=1,
@@ -284,7 +281,7 @@ def test_bridge_client_rpc_success_error_and_async_dispatch(tmp_path: Path) -> N
             file_path=dbc_path,
             color="#ff2288",
             accept=True,
-            locator={"e2e_id": "dialog.file"},
+            locator={"ui_id": "dialog.file"},
             async_dispatch=True,
         )
         assert dlg_res["echo"] == {
@@ -293,11 +290,11 @@ def test_bridge_client_rpc_success_error_and_async_dispatch(tmp_path: Path) -> N
             "file_path": str(dbc_path),
             "color": "#ff2288",
             "accept": True,
-            "locator": {"e2e_id": "dialog.file"},
+            "locator": {"ui_id": "dialog.file"},
         }
 
         list_res = client.select_list_item(
-            {"e2e_id": "dialog.channels.tree"},
+            {"ui_id": "dialog.channels.tree"},
             text_contains="RPM",
             user_data="eng.rpm",
             column=2,
@@ -306,7 +303,7 @@ def test_bridge_client_rpc_success_error_and_async_dispatch(tmp_path: Path) -> N
             async_dispatch=True,
         )
         assert list_res["echo"] == {
-            "locator": {"e2e_id": "dialog.channels.tree"},
+            "locator": {"ui_id": "dialog.channels.tree"},
             "column": 2,
             "click": True,
             "double_click": True,
@@ -316,18 +313,18 @@ def test_bridge_client_rpc_success_error_and_async_dispatch(tmp_path: Path) -> N
         }
 
         combo_res = client.select_combo(
-            {"e2e_id": "combo"},
+            {"ui_id": "combo"},
             data=None,
             emit_activated=False,
         )
         assert combo_res["echo"] == {
-            "locator": {"e2e_id": "combo"},
+            "locator": {"ui_id": "combo"},
             "emit_activated": False,
             "data": None,
         }
 
         drag_res = client.mouse_drag(
-            {"e2e_id": "split.main"},
+            {"ui_id": "split.main"},
             dx=24,
             dy=-4,
             splitter_handle_index=1,
@@ -336,9 +333,9 @@ def test_bridge_client_rpc_success_error_and_async_dispatch(tmp_path: Path) -> N
         assert drag_res["echo"]["dx"] == 24
         assert drag_res["echo"]["dy"] == -4
 
-        act_res = client.trigger_action(e2e_id="menu.file.save", strict=True, force=True)
+        act_res = client.trigger_action(ui_id="menu.file.save", strict=True, force=True)
         assert act_res["echo"] == {
-            "e2e_id": "menu.file.save",
+            "ui_id": "menu.file.save",
             "strict": True,
             "force": True,
         }
@@ -363,7 +360,7 @@ def test_bridge_client_rpc_success_error_and_async_dispatch(tmp_path: Path) -> N
             client.call("boom")
         assert exc_info.value.code == "not_found"
         assert exc_info.value.message == "widget missing"
-        assert exc_info.value.details == {"locator": {"e2e_id": "missing"}}
+        assert exc_info.value.details == {"locator": {"ui_id": "missing"}}
 
         with server.lock:
             click_req = next(r for r in server.requests if r["method"] == "click")
@@ -391,10 +388,10 @@ def test_bridge_client_rpc_success_error_and_async_dispatch(tmp_path: Path) -> N
             assert all(r["timeout_s"] == 5.0 for r in server.requests)
 
         with pytest.raises(ValueError, match="text, index, or data"):
-            client.select_combo({"e2e_id": "combo"})
+            client.select_combo({"ui_id": "combo"})
         with pytest.raises(ValueError, match="text, text_contains, row, or user_data"):
-            client.select_list_item({"e2e_id": "list"})
-        with pytest.raises(ValueError, match="e2e_id, action_key, or text"):
+            client.select_list_item({"ui_id": "list"})
+        with pytest.raises(ValueError, match="ui_id, action_key, or text"):
             client.trigger_action()
 
         bad_client = BridgeClient(str(host), int(port), "wrong-token", timeout=5.0)
@@ -452,22 +449,22 @@ def test_bridge_client_wait_helpers() -> None:
         method = req["method"]
         params = req["params"]
         if method == "query":
-            e2e_id = params["locator"].get("e2e_id")
-            if e2e_id == "will.appear":
+            ui_id = params["locator"].get("ui_id")
+            if ui_id == "will.appear":
                 counters["appear"] += 1
-                matches = [{"e2e_id": "will.appear"}] if counters["appear"] >= 3 else []
+                matches = [{"ui_id": "will.appear"}] if counters["appear"] >= 3 else []
                 return {"id": req["id"], "ok": True, "result": {"matches": matches}}
-            if e2e_id == "will.disappear":
+            if ui_id == "will.disappear":
                 counters["gone"] += 1
-                matches = [{"e2e_id": "will.disappear"}] if counters["gone"] < 3 else []
+                matches = [{"ui_id": "will.disappear"}] if counters["gone"] < 3 else []
                 return {"id": req["id"], "ok": True, "result": {"matches": matches}}
-            if e2e_id == "stuck":
-                return {"id": req["id"], "ok": True, "result": {"matches": [{"e2e_id": "stuck"}]}}
+            if ui_id == "stuck":
+                return {"id": req["id"], "ok": True, "result": {"matches": [{"ui_id": "stuck"}]}}
             return {"id": req["id"], "ok": True, "result": {"matches": []}}
         if method == "get_state":
             counters["modal"] += 1
             modal = (
-                {"e2e_id": "dialog.settings", "class_name": "SettingsDialog"}
+                {"ui_id": "dialog.settings", "class_name": "SettingsDialog"}
                 if counters["modal"] == 2
                 else None
             )
@@ -479,20 +476,20 @@ def test_bridge_client_wait_helpers() -> None:
         host, port = server.server_address
         client = BridgeClient(str(host), int(port), "tok", timeout=5.0)
 
-        match = client.wait_for({"e2e_id": "will.appear"}, timeout=2.0, poll_interval=0.01)
-        assert match == {"e2e_id": "will.appear"}
+        match = client.wait_for({"ui_id": "will.appear"}, timeout=2.0, poll_interval=0.01)
+        assert match == {"ui_id": "will.appear"}
 
-        client.wait_gone({"e2e_id": "will.disappear"}, timeout=2.0, poll_interval=0.01)
+        client.wait_gone({"ui_id": "will.disappear"}, timeout=2.0, poll_interval=0.01)
 
-        modal = client.wait_for_modal(e2e_id="dialog.settings", timeout=2.0)
+        modal = client.wait_for_modal(ui_id="dialog.settings", timeout=2.0)
         assert modal["class_name"] == "SettingsDialog"
         client.wait_for_no_modal(timeout=2.0)
 
         with pytest.raises(TimeoutError, match=r"never\.there"):
-            client.wait_for({"e2e_id": "never.there"}, timeout=0.08, poll_interval=0.02)
+            client.wait_for({"ui_id": "never.there"}, timeout=0.08, poll_interval=0.02)
 
         with pytest.raises(TimeoutError, match="stuck"):
-            client.wait_gone({"e2e_id": "stuck"}, timeout=0.08, poll_interval=0.02)
+            client.wait_gone({"ui_id": "stuck"}, timeout=0.08, poll_interval=0.02)
     finally:
         _stop_server(server, thread)
 

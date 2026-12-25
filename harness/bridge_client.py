@@ -12,7 +12,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-DEFAULT_TAB_BAR_LOCATOR: dict[str, str] = {"e2e_id": "tabs.qtabbar"}
+DEFAULT_TAB_BAR_LOCATOR: dict[str, str] = {"ui_id": "tabs.qtabbar"}
 _UNSET: Any = object()
 
 
@@ -262,7 +262,7 @@ class BridgeClient:
     def wait_for_modal(
         self,
         *,
-        e2e_id: str | None = None,
+        ui_id: str | None = None,
         class_name: str | None = None,
         timeout: float = 10.0,
     ) -> dict[str, Any]:
@@ -270,14 +270,14 @@ class BridgeClient:
             modal = state.get("active_modal")
             if not isinstance(modal, dict):
                 return False
-            if e2e_id is not None and modal.get("e2e_id") != e2e_id:
+            if ui_id is not None and modal.get("ui_id") != ui_id:
                 return False
             modal_cls = modal.get("class") or modal.get("class_name")
             return class_name is None or modal_cls == class_name
 
         desc_parts = ["active modal"]
-        if e2e_id is not None:
-            desc_parts.append(f"e2e_id={e2e_id!r}")
+        if ui_id is not None:
+            desc_parts.append(f"ui_id={ui_id!r}")
         if class_name is not None:
             desc_parts.append(f"class_name={class_name!r}")
         state = self.wait_for_state(_matches, timeout=timeout, description=" ".join(desc_parts))
@@ -485,21 +485,21 @@ class BridgeClient:
     def trigger_action(
         self,
         *,
-        e2e_id: str | None = None,
+        ui_id: str | None = None,
         action_key: str | None = None,
         text: str | None = None,
         strict: bool = False,
         force: bool = False,
         async_dispatch: bool = False,
     ) -> dict[str, Any]:
-        if e2e_id is None and action_key is None and text is None:
-            raise ValueError("trigger_action requires at least one of e2e_id, action_key, or text")
+        if ui_id is None and action_key is None and text is None:
+            raise ValueError("trigger_action requires at least one of ui_id, action_key, or text")
         params: dict[str, Any] = {
             "strict": bool(strict),
             "force": bool(force),
         }
-        if e2e_id is not None:
-            params["e2e_id"] = e2e_id
+        if ui_id is not None:
+            params["ui_id"] = ui_id
         if action_key is not None:
             params["action_key"] = action_key
         if text is not None:

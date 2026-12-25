@@ -21,7 +21,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 BRIDGE_PLUGIN_DIR = REPO_ROOT / "plugins"
 BRIDGE_PLUGIN_ID = "nulz.e2e.bridge"
 HANDSHAKE_ENV = "NULZ_E2E_HANDSHAKE_FILE"
-NON_NATIVE_DIALOGS_ENV = "NULZ_E2E_NON_NATIVE_DIALOGS"
 
 
 @dataclass(frozen=True)
@@ -35,7 +34,6 @@ class LaunchConfig:
     demo: bool = True
     no_auto_connect: bool = True
     pass_log_file: bool = True
-    non_native_dialogs: bool = True
     qpa_platform: str | None = None
     settings_overrides: dict[str, Any] = field(default_factory=dict)
     extra_plugin_dirs: tuple[Path, ...] = ()
@@ -83,7 +81,6 @@ def build_isolated_env(
     case_dir: Path,
     handshake_file: Path,
     *,
-    non_native_dialogs: bool = True,
     qpa_platform: str | None = None,
     studio_dir: Path | None = None,
     extra_env: Mapping[str, str] | None = None,
@@ -109,9 +106,6 @@ def build_isolated_env(
             "PYTHONUNBUFFERED": "1",
         }
     )
-
-    if non_native_dialogs:
-        env[NON_NATIVE_DIALOGS_ENV] = "1"
 
     if qpa_platform is not None:
         env["QT_QPA_PLATFORM"] = qpa_platform
@@ -425,7 +419,6 @@ def launch_studio(config: LaunchConfig) -> StudioSession:
     env = build_isolated_env(
         case_dir,
         handshake_file,
-        non_native_dialogs=config.non_native_dialogs,
         qpa_platform=config.qpa_platform,
         studio_dir=config.studio_dir,
         extra_env=config.extra_env,

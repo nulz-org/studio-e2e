@@ -29,7 +29,7 @@ from pathlib import Path
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-from PySide6.QtCore import QEvent, QPoint, QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, Qt, QTimer
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QApplication,
@@ -50,9 +50,11 @@ from PySide6.QtWidgets import (
 )
 
 from harness.bridge_client import BridgeClient, BridgeError as ClientBridgeError
+from nulz.qt_ui.services import QtDialogService, WorkbenchServices
 from nulz_e2e_bridge import input_synth
 from nulz_e2e_bridge.actions import ACTIONS, dispatch_action
 from nulz_e2e_bridge.locators import BridgeError as ServerBridgeError, resolve_widget
+from nulz_e2e_bridge.plugin import E2EBridgePlugin
 from nulz_e2e_bridge.rpc_server import BridgeServerController, _process_request
 
 
@@ -174,54 +176,54 @@ def main() -> None:
     layout = QVBoxLayout(central)
     win.setCentralWidget(central)
 
-    # Cards with duplicate button e2e_id for `within` locator testing.
+    # Cards with duplicate button ui_id for `within` locator testing.
     card_a = QFrame(central)
-    card_a.setProperty("e2e_id", "card.a")
+    card_a.setProperty("ui_id", "card.a")
     card_a_layout = QVBoxLayout(card_a)
     btn_a = QPushButton("Surface", card_a)
     btn_a.setObjectName("btn_a")
-    btn_a.setProperty("e2e_id", "rom3d.surface_btn")
+    btn_a.setProperty("ui_id", "rom3d.surface_btn")
     card_a_layout.addWidget(btn_a)
     layout.addWidget(card_a)
 
     card_b = QFrame(central)
-    card_b.setProperty("e2e_id", "card.b")
+    card_b.setProperty("ui_id", "card.b")
     card_b_layout = QVBoxLayout(card_b)
     btn_b = QPushButton("Surface", card_b)
     btn_b.setObjectName("btn_b")
-    btn_b.setProperty("e2e_id", "rom3d.surface_btn")
+    btn_b.setProperty("ui_id", "rom3d.surface_btn")
     card_b_layout.addWidget(btn_b)
     layout.addWidget(card_b)
 
     # Toasts with dynamic `toast_key` property for `within` + `properties` testing.
     toast_1 = QFrame(central)
-    toast_1.setProperty("e2e_id", "toast.item")
+    toast_1.setProperty("ui_id", "toast.item")
     toast_1.setProperty("toast_key", "k1")
     toast_1_layout = QVBoxLayout(toast_1)
     toast_act_1 = QPushButton("Retry", toast_1)
     toast_act_1.setObjectName("toast_act_1")
-    toast_act_1.setProperty("e2e_id", "toast.action")
+    toast_act_1.setProperty("ui_id", "toast.action")
     toast_1_layout.addWidget(toast_act_1)
     layout.addWidget(toast_1)
 
     toast_2 = QFrame(central)
-    toast_2.setProperty("e2e_id", "toast.item")
+    toast_2.setProperty("ui_id", "toast.item")
     toast_2.setProperty("toast_key", "k2")
     toast_2_layout = QVBoxLayout(toast_2)
     toast_act_2 = QPushButton("Retry", toast_2)
     toast_act_2.setObjectName("toast_act_2")
-    toast_act_2.setProperty("e2e_id", "toast.action")
+    toast_act_2.setProperty("ui_id", "toast.action")
     toast_2_layout.addWidget(toast_act_2)
     layout.addWidget(toast_2)
 
     tabs = QTabWidget(central)
-    tabs.setProperty("e2e_id", "test.tabs")
+    tabs.setProperty("ui_id", "test.tabs")
     tabs.addTab(QWidget(), "Installed")
     tabs.addTab(QWidget(), "Catalog")
     layout.addWidget(tabs)
 
     table = QTableWidget(2, 2, central)
-    table.setProperty("e2e_id", "test.table")
+    table.setProperty("ui_id", "test.table")
     for row in range(2):
         for col in range(2):
             table.setItem(row, col, QTableWidgetItem(f"r{row}c{col}"))
@@ -229,17 +231,17 @@ def main() -> None:
     layout.addWidget(table)
 
     tree = QTreeWidget(central)
-    tree.setProperty("e2e_id", "test.tree")
+    tree.setProperty("ui_id", "test.tree")
     tree.setColumnCount(1)
     tree.addTopLevelItem(QTreeWidgetItem(["Item A"]))
     layout.addWidget(tree)
 
     line_edit = QLineEdit("focus target", central)
-    line_edit.setProperty("e2e_id", "test.line_edit")
+    line_edit.setProperty("ui_id", "test.line_edit")
     layout.addWidget(line_edit)
 
     disabled_act = QAction("Disabled Action", win)
-    disabled_act.setProperty("e2e_id", "act.disabled")
+    disabled_act.setProperty("ui_id", "act.disabled")
     disabled_act.setEnabled(False)
     win.addAction(disabled_act)
 
@@ -297,7 +299,7 @@ def main() -> None:
         card_b_btn = run_with_qt_loop(
             app,
             lambda: client.get_widget_info(
-                {"e2e_id": "rom3d.surface_btn", "within": {"e2e_id": "card.b"}}
+                {"ui_id": "rom3d.surface_btn", "within": {"ui_id": "card.b"}}
             ),
         )
         assert card_b_btn["object_name"] == "btn_b", card_b_btn
@@ -306,8 +308,8 @@ def main() -> None:
             app,
             lambda: client.get_widget_info(
                 {
-                    "e2e_id": "toast.action",
-                    "within": {"e2e_id": "toast.item", "properties": {"toast_key": "k2"}},
+                    "ui_id": "toast.action",
+                    "within": {"ui_id": "toast.item", "properties": {"toast_key": "k2"}},
                 }
             ),
         )
@@ -330,7 +332,7 @@ def main() -> None:
         try:
             run_with_qt_loop(
                 app,
-                lambda: client.click({"e2e_id": "does.not.exist"}, async_dispatch=True),
+                lambda: client.click({"ui_id": "does.not.exist"}, async_dispatch=True),
             )
         except ClientBridgeError as exc:
             not_found_code = exc.code
@@ -340,7 +342,7 @@ def main() -> None:
         try:
             run_with_qt_loop(
                 app,
-                lambda: client.trigger_action(e2e_id="act.disabled", async_dispatch=True),
+                lambda: client.trigger_action(ui_id="act.disabled", async_dispatch=True),
             )
         except ClientBridgeError as exc:
             not_ready_code = exc.code
@@ -432,7 +434,7 @@ def main() -> None:
         # 11. QTabWidget and QTableWidget info and click_tab.
         tabs_info = run_with_qt_loop(
             app,
-            lambda: client.get_widget_info({"e2e_id": "test.tabs"}),
+            lambda: client.get_widget_info({"ui_id": "test.tabs"}),
         )
         assert tabs_info["current_index"] == 0, tabs_info
         assert tabs_info["current_text"] == "Installed", tabs_info
@@ -440,18 +442,18 @@ def main() -> None:
 
         run_with_qt_loop(
             app,
-            lambda: client.click_tab({"e2e_id": "test.tabs"}, text="Catalog"),
+            lambda: client.click_tab({"ui_id": "test.tabs"}, text="Catalog"),
         )
         tabs_after = run_with_qt_loop(
             app,
-            lambda: client.get_widget_info({"e2e_id": "test.tabs"}),
+            lambda: client.get_widget_info({"ui_id": "test.tabs"}),
         )
         assert tabs_after["current_index"] == 1, tabs_after
         assert tabs_after["current_text"] == "Catalog", tabs_after
 
         table_info = run_with_qt_loop(
             app,
-            lambda: client.get_widget_info({"e2e_id": "test.table"}),
+            lambda: client.get_widget_info({"ui_id": "test.table"}),
         )
         assert table_info["current_index"] == 1, table_info
         assert table_info["count"] == 2, table_info
@@ -477,7 +479,7 @@ def main() -> None:
                             "set_file",
                             file_path=file_path,
                             accept=True,
-                            locator={"e2e_id": dlg_id},
+                            locator={"ui_id": dlg_id},
                         ),
                     )
                 except ClientBridgeError as exc:
@@ -489,7 +491,7 @@ def main() -> None:
             existing_dlg = QFileDialog(win)
             existing_dlg.setOption(QFileDialog.Option.DontUseNativeDialog, True)
             existing_dlg.setFileMode(QFileDialog.FileMode.ExistingFile)
-            existing_dlg.setProperty("e2e_id", "test.file_dlg.existing")
+            existing_dlg.setProperty("ui_id", "test.file_dlg.existing")
             existing_dlg.open()
             app.processEvents()
             try:
@@ -504,7 +506,7 @@ def main() -> None:
                         "set_file",
                         file_path=existing_file,
                         accept=True,
-                        locator={"e2e_id": "test.file_dlg.existing"},
+                        locator={"ui_id": "test.file_dlg.existing"},
                     ),
                 )
                 assert existing_res["accepted"] is True, existing_res
@@ -519,7 +521,7 @@ def main() -> None:
             save_dlg.setOption(QFileDialog.Option.DontUseNativeDialog, True)
             save_dlg.setFileMode(QFileDialog.FileMode.AnyFile)
             save_dlg.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
-            save_dlg.setProperty("e2e_id", "test.file_dlg.save")
+            save_dlg.setProperty("ui_id", "test.file_dlg.save")
             save_dlg.open()
             app.processEvents()
             try:
@@ -535,7 +537,7 @@ def main() -> None:
                         "set_file",
                         file_path=save_target,
                         accept=True,
-                        locator={"e2e_id": "test.file_dlg.save"},
+                        locator={"ui_id": "test.file_dlg.save"},
                     ),
                 )
                 assert save_res["accepted"] is True, save_res
@@ -549,7 +551,7 @@ def main() -> None:
             dir_dlg.setOption(QFileDialog.Option.DontUseNativeDialog, True)
             dir_dlg.setFileMode(QFileDialog.FileMode.Directory)
             dir_dlg.setOption(QFileDialog.Option.ShowDirsOnly, True)
-            dir_dlg.setProperty("e2e_id", "test.file_dlg.dir")
+            dir_dlg.setProperty("ui_id", "test.file_dlg.dir")
             dir_dlg.open()
             app.processEvents()
             try:
@@ -569,7 +571,7 @@ def main() -> None:
                         "set_file",
                         file_path=sub_dir,
                         accept=True,
-                        locator={"e2e_id": "test.file_dlg.dir"},
+                        locator={"ui_id": "test.file_dlg.dir"},
                     ),
                 )
                 assert dir_res["accepted"] is True, dir_res
@@ -583,7 +585,7 @@ def main() -> None:
         deferred = dispatch_action(
             "select_list_item",
             win,
-            {"locator": {"e2e_id": "test.tree"}, "text": "Item A", "click": True},
+            {"locator": {"ui_id": "test.tree"}, "text": "Item A", "click": True},
             async_dispatch=True,
         )
         assert hasattr(deferred, "trigger"), f"expected DeferredAction, got {deferred!r}"
@@ -718,6 +720,69 @@ def main() -> None:
         assert close_ctrl_2.stopped is True
     finally:
         close_ctrl_2.stop()
+
+    # 15. E2EBridgePlugin.register_ui switches services.dialogs and AA_DontUseNativeDialogs,
+    # and cleanup restores both idempotently (and skips configure_services when window.closed).
+    class _ServiceWindow(QMainWindow):
+        def __init__(self) -> None:
+            super().__init__()
+            self.services = WorkbenchServices(dialogs=QtDialogService(native=True))
+            self.configure_calls = 0
+            self.closed = False
+
+        def configure_services(self, services: WorkbenchServices) -> None:
+            self.configure_calls += 1
+            self.services = services
+
+    class _PluginCtx:
+        def __init__(self, window: QMainWindow) -> None:
+            self.window = window
+            self.cleanups: list[object] = []
+
+        def add_cleanup(self, cb) -> None:
+            self.cleanups.append(cb)
+
+    saved_attr = bool(
+        QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs)
+    )
+    QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs, False)
+    try:
+        svc_win = _ServiceWindow()
+        initial_services = svc_win.services
+        ctx = _PluginCtx(svc_win)
+        plugin = E2EBridgePlugin()
+        plugin.register_ui(ctx)
+        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
+        assert isinstance(svc_win.services.dialogs, QtDialogService)
+        assert svc_win.services.dialogs.native is False
+        assert len(ctx.cleanups) == 1
+
+        # Re-registering restores prior state before re-applying.
+        plugin.register_ui(ctx)
+        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
+        assert isinstance(svc_win.services.dialogs, QtDialogService)
+        assert svc_win.services.dialogs.native is False
+        assert len(ctx.cleanups) == 2
+
+        latest_cleanup = ctx.cleanups[-1]
+        latest_cleanup()
+        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
+        assert svc_win.services is initial_services
+        assert svc_win.services.dialogs.native is True
+        calls_after_cleanup = svc_win.configure_calls
+        latest_cleanup()
+        assert svc_win.configure_calls == calls_after_cleanup
+
+        # Closed window skips configure_services while still restoring the Qt attribute.
+        plugin.register_ui(ctx)
+        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
+        calls_before_closed = svc_win.configure_calls
+        svc_win.closed = True
+        ctx.cleanups[-1]()
+        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
+        assert svc_win.configure_calls == calls_before_closed
+    finally:
+        QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs, saved_attr)
 
     print(json.dumps({"ok": True, "parity_count": results["parity_count"]}))
 
