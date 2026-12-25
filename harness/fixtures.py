@@ -127,6 +127,30 @@ def register_pytest_options(parser: pytest.Parser) -> None:
             "once at session start."
         ),
     )
+    group.addoption(
+        "--plugin-id",
+        action="store",
+        default=None,
+        help="Optional plugin ID filter for plugin conformance suites.",
+    )
+    group.addoption(
+        "--plugin-path",
+        action="store",
+        default=os.environ.get("NULZ_E2E_PLUGIN_PATH"),
+        help="Unpacked plugin directory override.",
+    )
+    group.addoption(
+        "--plugin-zip",
+        action="store",
+        default=os.environ.get("NULZ_E2E_PLUGIN_ZIP"),
+        help="Packaged plugin .zip archive override.",
+    )
+    group.addoption(
+        "--vq-dir",
+        action="store",
+        default=os.environ.get("NULZ_E2E_VQ_DIR"),
+        help="Path to local nulz-org/vq checkout.",
+    )
 
 
 def _resolve_visual_report_dir(config: pytest.Config) -> Path:
@@ -225,6 +249,39 @@ def visual_report_dir(
 @pytest.fixture
 def visual_always_report(request: pytest.FixtureRequest) -> bool:
     return bool(request.config.getoption("--visual-always-report"))
+
+
+@pytest.fixture
+def plugin_id_filter(request: pytest.FixtureRequest) -> str | None:
+    raw = request.config.getoption("--plugin-id")
+    if raw is None or not str(raw).strip():
+        return None
+    return str(raw).strip()
+
+
+@pytest.fixture
+def plugin_path_override(request: pytest.FixtureRequest) -> Path | None:
+    raw = request.config.getoption("--plugin-path")
+    if raw is None or not str(raw).strip():
+        return None
+    return Path(raw).expanduser().resolve()
+
+
+@pytest.fixture
+def plugin_zip_override(request: pytest.FixtureRequest) -> Path | None:
+    raw = request.config.getoption("--plugin-zip")
+    if raw is None or not str(raw).strip():
+        return None
+    return Path(raw).expanduser().resolve()
+
+
+@pytest.fixture
+def vq_repo_dir(request: pytest.FixtureRequest) -> Path | None:
+    raw = request.config.getoption("--vq-dir")
+    if raw is not None and str(raw).strip():
+        return Path(raw).expanduser().resolve()
+    candidate = REPO_ROOT.parent / "vq"
+    return candidate.resolve() if candidate.is_dir() else None
 
 
 @pytest.fixture

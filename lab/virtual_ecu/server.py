@@ -48,62 +48,6 @@ class _ClientConn:
             self.sock.close()
 
 
-_TELEMETRY_FIELDS: tuple[str, ...] = (
-    "rpm",
-    "coolant_c",
-    "throttle_pct",
-    "vbat_v",
-    "vss_kmh",
-    "timing_deg",
-    "iat_c",
-)
-
-
-def _apply_telemetry_cmd(core: VirtualEcuCore, msg: dict[str, Any]) -> dict[str, Any]:
-    st = core.state
-    for field_name in _TELEMETRY_FIELDS:
-        if field_name in msg and msg[field_name] is not None:
-            setattr(st, field_name, float(msg[field_name]))
-    return {"ok": True, "cmd": "set_telemetry"}
-
-
-def _apply_fault_cmd(core: VirtualEcuCore, msg: dict[str, Any]) -> dict[str, Any]:
-    st = core.state
-    if msg.get("clear_nrc78"):
-        st.nrc78_remaining.clear()
-    if "nrc78_sid" in msg and msg["nrc78_sid"] is not None:
-        sid = int(msg["nrc78_sid"]) & 0xFF
-        count = max(0, int(msg.get("nrc78_count", 1)))
-        if count == 0:
-            st.nrc78_remaining.pop(sid, None)
-        else:
-            st.nrc78_remaining[sid] = count
-    if "fail_transfer_block" in msg:
-        raw_blk = msg["fail_transfer_block"]
-        st.fail_transfer_block = None if raw_blk is None else int(raw_blk) & 0xFF
-    if "ecu_corrupted" in msg and msg["ecu_corrupted"] is not None:
-        st.ecu_corrupted = bool(msg["ecu_corrupted"])
-    return {"ok": True, "cmd": "set_fault"}
-
-
-def _apply_dtcs_cmd(core: VirtualEcuCore, msg: dict[str, Any]) -> dict[str, Any]:
-    st = core.state
-    if "confirmed" in msg and msg["confirmed"] is not None:
-        st.obd_confirmed_dtcs = [int(x) & 0xFFFF for x in msg["confirmed"]]
-    if "pending" in msg and msg["pending"] is not None:
-        st.obd_pending_dtcs = [int(x) & 0xFFFF for x in msg["pending"]]
-    if "permanent" in msg and msg["permanent"] is not None:
-        st.obd_permanent_dtcs = [int(x) & 0xFFFF for x in msg["permanent"]]
-    if "uds" in msg and msg["uds"] is not None:
-        st.uds_dtcs = [(int(pair[0]) & 0xFFFFFF, int(pair[1]) & 0xFF) for pair in msg["uds"]]
-    if "ssm_active" in msg and msg["ssm_active"] is not None:
-        st.ssm_dtc_active = bool(msg["ssm_active"])
-    if "freeze_frame_dtc" in msg:
-        ff = msg["freeze_frame_dtc"]
-        st.obd_freeze_frame_dtc = None if ff is None else int(ff) & 0xFFFF
-    return {"ok": True, "cmd": "set_dtcs"}
-
-
 def _frame_message(
     can_id: int,
     data: bytes,
@@ -120,8 +64,34 @@ def _frame_message(
     }
 
 
+def _normalize_can_frames(
+    frames: Any,  # noqa: ANN401
+    *,
+    source: str,
+) -> list[tuple[int, bytes, bool]]:
+    normalized: list[tuple[int, bytes, bool]] = []
+    for frame in frames:
+        if len(frame) == 2:
+            can_id, data = frame
+            normalized.append((int(can_id), bytes(data), False))
+        elif len(frame) == 3:
+            can_id, data, is_ext = frame
+            normalized.append((int(can_id), bytes(data), bool(is_ext)))
+        else:
+            raise ValueError(f"{source} entries must have 2 or 3 elements, got {len(frame)}")
+    return normalized
+
+
+def _collect_broadcast_frames(core: Any) -> list[tuple[int, bytes, bool]]:  # noqa: ANN401
+    broadcast_frames_fn = getattr(core, "broadcast_frames", None)
+    if callable(broadcast_frames_fn):
+        return _normalize_can_frames(broadcast_frames_fn(), source="broadcast_frames()")
+    can_id, data = core.broadcast_frame()
+    return [(int(can_id), bytes(data), False)]
+
+
 class VirtualEcuServer:
-    """Multi-client TCP JSON-lines server wrapping ``VirtualEcuCore``."""
+    """Multi-client TCP JSON-lines server wrapping a VirtualECU core."""
 
     def __init__(
         self,
@@ -129,11 +99,12 @@ class VirtualEcuServer:
         host: str = "127.0.0.1",
         port: int = 0,
         broadcast_hz: float = 20.0,
+        core: Any = None,  # noqa: ANN401
     ) -> None:
         self.host = host
         self.requested_port = int(port)
         self.broadcast_hz = max(0.0, float(broadcast_hz))
-        self.core = VirtualEcuCore()
+        self.core: Any = VirtualEcuCore() if core is None else core
         self._lock = threading.RLock()
         self._clients: list[_ClientConn] = []
         self._clients_lock = threading.Lock()
@@ -228,38 +199,33 @@ class VirtualEcuServer:
                 continue
             next_at = now + interval
             with self._lock:
-                can_id, data = self.core.broadcast_frame()
-            self._broadcast_can_frame(_frame_message(can_id, data, timestamp=now))
+                frames = _collect_broadcast_frames(self.core)
+            for can_id, data, is_ext in frames:
+                self._broadcast_can_frame(
+                    _frame_message(can_id, data, is_extended_id=is_ext, timestamp=now)
+                )
 
     def _handle_control(self, msg: dict[str, Any]) -> dict[str, Any]:
         cmd = str(msg.get("cmd") or "").strip().lower()
         handlers = {
             "ping": lambda: {"ok": True, "cmd": "ping"},
             "get_stats": lambda: {"ok": True, **self.core.snapshot()},
-            "set_vbat": lambda: self._cmd_set_vbat(msg),
-            "set_telemetry": lambda: _apply_telemetry_cmd(self.core, msg),
-            "set_fault": lambda: _apply_fault_cmd(self.core, msg),
-            "set_dtcs": lambda: _apply_dtcs_cmd(self.core, msg),
-            "clear_tx_log": self._cmd_clear_tx_log,
             "inject_frame": lambda: self._cmd_inject_frame(msg),
             "reset": self._cmd_reset,
         }
-        handler = handlers.get(cmd)
-        if handler is None:
-            return {"ok": False, "error": f"unknown control cmd: {cmd!r}"}
         with self._lock:
             try:
+                custom_handler = getattr(self.core, "handle_control", None)
+                if callable(custom_handler):
+                    custom = custom_handler(cmd, msg)
+                    if custom is not None:
+                        return custom
+                handler = handlers.get(cmd)
+                if handler is None:
+                    return {"ok": False, "error": f"unknown control cmd: {cmd!r}"}
                 return handler()
-            except (KeyError, ValueError, TypeError) as exc:
+            except Exception as exc:  # noqa: BLE001
                 return {"ok": False, "error": str(exc)}
-
-    def _cmd_set_vbat(self, msg: dict[str, Any]) -> dict[str, Any]:
-        self.core.state.vbat_v = float(msg["voltage"])
-        return {"ok": True, "vbat_v": self.core.state.vbat_v}
-
-    def _cmd_clear_tx_log(self) -> dict[str, Any]:
-        self.core.state.tx_log.clear()
-        return {"ok": True, "cmd": "clear_tx_log"}
 
     def _cmd_inject_frame(self, msg: dict[str, Any]) -> dict[str, Any]:
         data = bytes.fromhex(str(msg["data_hex"]))
@@ -278,7 +244,9 @@ class VirtualEcuServer:
     def _handle_can_tx(self, client: _ClientConn, msg: dict[str, Any]) -> None:
         if client.listen_only:
             with self._lock:
-                self.core.state.stats["listen_only_rejected"] += 1
+                stats = getattr(getattr(self.core, "state", None), "stats", None)
+                if isinstance(stats, dict) and "listen_only_rejected" in stats:
+                    stats["listen_only_rejected"] += 1
             client.send({"type": "error", "error": "cannot transmit in listen-only mode"})
             return
         try:
@@ -290,11 +258,14 @@ class VirtualEcuServer:
             client.send({"type": "error", "error": str(exc)})
             return
         with self._lock:
-            responses = self.core.handle_can_frame(
-                can_id,
-                data,
-                is_extended_id=is_extended_id,
-                is_remote_frame=is_remote_frame,
+            responses = _normalize_can_frames(
+                self.core.handle_can_frame(
+                    can_id,
+                    data,
+                    is_extended_id=is_extended_id,
+                    is_remote_frame=is_remote_frame,
+                ),
+                source="handle_can_frame()",
             )
         for rx_id, rx_data, is_ext in responses:
             self._broadcast_can_frame(_frame_message(rx_id, rx_data, is_extended_id=is_ext))
@@ -332,7 +303,13 @@ class VirtualEcuServer:
 
     def _handle_vbat_read(self, client: _ClientConn) -> None:
         with self._lock:
-            voltage = float(self.core.state.vbat_v)
+            voltage = float(
+                getattr(
+                    self.core,
+                    "vbat_v",
+                    getattr(getattr(self.core, "state", None), "vbat_v", 12.6),
+                )
+            )
         client.send({"type": "vbat", "voltage": voltage})
 
     def _process_client_buffer(self, client: _ClientConn, buf: bytearray) -> None:

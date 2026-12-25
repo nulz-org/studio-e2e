@@ -7,3 +7,4 @@ artifacts/
 tmp/
 .DS_Store
 *.egg-info/
+/AGENTS.local.md

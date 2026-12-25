@@ -1,0 +1,50 @@
+schema_version = 1
+
+[plugins."nulz.vq"]
+plugin_id = "nulz.vq"
+name = "Nissan VQ HR / Hitachi Platform"
+github_repo = "nulz-org/vq"
+asset_prefix = "nulz-plugin-vq-"
+asset_suffix = ".zip"
+api_version = "1.0"
+default_enabled = true
+requires_restart_on_toggle = false
+suite_path = "plugin_suites/vq"
+local_checkout_dirname = "vq"
+build_module = "tools.nulz_vq_plugin.build_plugin_zip"
+build_pythonpath = "tools/romcore/src"
+expected_capabilities = [
+    "protocol",
+    "checksum",
+    "flash",
+    "live_tuning",
+    "preset",
+    "event_rule",
+    "axis_binding",
+    "diagnostics",
+    "mcp_extension",
+    "can_decoder",
+    "demo_source",
+    "dynamic_watch",
+    "rom_definition_source",
+]
+expected_protocols = ["vq-telemetry-v3", "nissan_ncs", "nissan-tcm-kline"]
+expected_can_decoders = ["nulz.vq.can_v3"]
+expected_demo_sources = ["nulz.vq.can_v3_demo"]
+expected_checksums = ["hitachi-sh705x", "nissan-std"]
+expected_flashers = ["hitachi.can_native", "nissan.tcm.re5r05a_mpc555"]
+expected_live_tuning = ["vq.ramtune_v1"]
+expected_presets = ["vq-hr-standard"]
+expected_dyno_presets = ["vq25hr_v36_5at", "vq37vhr_370z_6mt"]
+expected_event_rules = ["nulz.vq.events"]
+expected_diagnostic_targets = [
+    "nissan.vq.ecm",
+    "nissan.vq.tcm_can",
+    "nissan.vq.abs",
+    "nissan.vq.meter",
+    "nissan.vq.bcm",
+    "nissan.vq.ipdm",
+    "nissan.vq.tcm_kline",
+]
+expected_mcp_extensions = ["nulz.vq.mcp"]
+expected_mcp_extra_servers = ["vq_kb", "vq_consult"]

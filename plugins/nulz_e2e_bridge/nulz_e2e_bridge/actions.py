@@ -26,6 +26,7 @@ from ._actions_inspect import (
     handle_screenshot,
 )
 from ._actions_items import handle_click_tab, handle_select_combo, handle_select_list_item
+from ._actions_plugins import handle_get_plugin_host_info, handle_invoke_plugin_mcp_tool
 from ._actions_sensors import handle_attach_external_sensor, handle_detach_external_sensor
 from .locators import BridgeError, _is_alive, find_action_with_origin, resolve_widget, widget_info
 
@@ -333,4 +334,6 @@ ACTIONS: dict[str, ActionHandler] = {
     "dialog_action": handle_dialog_action,
     "attach_external_sensor": handle_attach_external_sensor,
     "detach_external_sensor": handle_detach_external_sensor,
+    "get_plugin_host_info": handle_get_plugin_host_info,
+    "invoke_plugin_mcp_tool": handle_invoke_plugin_mcp_tool,
 }

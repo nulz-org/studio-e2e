@@ -1217,6 +1217,255 @@ def main() -> None:
     )
     assert detach_res == {"detached": True, "active_sensors": []}, detach_res
 
+    # 17. get_plugin_host_info / invoke_plugin_mcp_tool use public PluginHost and MCP APIs only.
+    from types import SimpleNamespace
+
+    empty_win = QMainWindow()
+    for method_name, method_params in (
+        ("get_plugin_host_info", {}),
+        ("invoke_plugin_mcp_tool", {"server_name": "srv", "tool_name": "t"}),
+    ):
+        err_code = None
+        try:
+            dispatch_action(method_name, empty_win, method_params)
+        except ServerBridgeError as exc:
+            err_code = exc.code
+        assert err_code == "NOT_READY", f"expected NOT_READY for {method_name}, got {err_code!r}"
+
+    class _Reg:
+        def __init__(self, items):
+            self._items = list(items)
+
+        def providers(self):
+            return tuple(self._items)
+
+        def all(self):
+            return tuple(self._items)
+
+        def diagnostic_targets(self):
+            return (SimpleNamespace(target_id="tgt.b"), SimpleNamespace(target_id="tgt.a"))
+
+    class _DynoReg:
+        def preset_ids(self):
+            return ("dyno.b", "dyno.a")
+
+    class _FakeHost:
+        protocols = _Reg(
+            [SimpleNamespace(protocol_id="proto.b"), SimpleNamespace(protocol_id="proto.a")]
+        )
+        can_decoders = _Reg([SimpleNamespace(decoder_id="dec.1")])
+        demo_sources = _Reg([SimpleNamespace(source_id="demo.1")])
+        dynamic_watch = _Reg([SimpleNamespace(provider_id="dw.1")])
+        rom_formats = _Reg([SimpleNamespace(format_id="fmt.1")])
+        checksums = _Reg([SimpleNamespace(provider_id="chk.1")])
+        diagnostics = _Reg([SimpleNamespace(provider_id="diag.1")])
+        dyno_presets = _DynoReg()
+        event_rules = _Reg([SimpleNamespace(provider_id="ev.1")])
+        axis_bindings = _Reg([SimpleNamespace(rule_id="ax.2"), SimpleNamespace(rule_id="ax.1")])
+        flash_providers = _Reg([SimpleNamespace(provider_id="fl.1")])
+        live_tuning_providers = _Reg([SimpleNamespace(provider_id="lt.1")])
+        mcp_extensions = _Reg([SimpleNamespace(extension_id="mcp.ext.1")])
+
+        def loaded_plugin_ids(self):
+            return ("sample.plugin",)
+
+        def statuses(self):
+            manifest = SimpleNamespace(
+                name="Sample",
+                version="1.2.3",
+                api_version="1.0",
+                capabilities=("protocol", "mcp"),
+                default_enabled=True,
+            )
+            return (
+                SimpleNamespace(
+                    plugin_id="sample.plugin",
+                    manifest=manifest,
+                    state="loaded",
+                    source="dir",
+                    ui_loaded=True,
+                    error="",
+                    ui_error="",
+                    owned_capabilities={"protocol": ("proto.a",), "can_decoder": ("dec.1",)},
+                    source_path="",
+                ),
+            )
+
+        def rom_definition_source_count(self):
+            return 2
+
+        def bundled_rom_definition_paths(self):
+            return (Path("/tmp/a.json"), Path("/tmp/b.xml"))
+
+    class _FakeMcpHandler:
+        def __init__(self):
+            self.calls = []
+
+        def handle_payload(self, payload, *, read_only=False):
+            self.calls.append((payload, read_only))
+            if payload["method"] == "tools/list":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {"tools": [{"name": "z_tool"}, {"name": "a_tool"}]},
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {"content": [{"type": "text", "text": "ok"}]},
+            }
+
+    class _FakeRegistryMcpHandler:
+        def __init__(self):
+            self.calls = []
+            self.registry = SimpleNamespace(
+                list_specs=lambda: (SimpleNamespace(name="reg_z"), SimpleNamespace(name="reg_a"))
+            )
+
+        def handle_payload(self, payload, *, read_only=False):
+            self.calls.append((payload, read_only))
+            raise AssertionError("tools/list must not run when registry.list_specs is available")
+
+    entered_ev = threading.Event()
+    release_ev = threading.Event()
+    block_info: dict[str, object] = {}
+
+    class _BlockingMcpHandler:
+        def handle_payload(self, payload, *, read_only=False):
+            block_info["thread"] = threading.current_thread()
+            block_info["payload"] = payload
+            block_info["read_only"] = read_only
+            entered_ev.set()
+            assert release_ev.wait(timeout=5.0), "blocking MCP handler timed out"
+            return {
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {"content": [{"text": "done"}]},
+            }
+
+    mcp_handler = _FakeMcpHandler()
+    reg_handler = _FakeRegistryMcpHandler()
+    blocking_handler = _BlockingMcpHandler()
+
+    class _FakeMcpServer:
+        def available_extra_servers(self):
+            return ("extra_ro", "extra_reg")
+
+        def resolve_agent_server(self, name):
+            return {
+                "extra_ro": mcp_handler,
+                "extra_reg": reg_handler,
+                "extra_block": blocking_handler,
+            }.get(name)
+
+        def system_prompt_fragments(self):
+            return ("frag-1",)
+
+    plugin_win = QMainWindow()
+    plugin_win.controller = SimpleNamespace(
+        plugin_host=_FakeHost(),
+        all_presets=lambda: (SimpleNamespace(id="preset.b"), SimpleNamespace(id="preset.a")),
+    )
+    plugin_win.agent_plugin = SimpleNamespace(server=_FakeMcpServer())
+
+    host_info = dispatch_action("get_plugin_host_info", plugin_win, {})
+    assert host_info["loaded_plugin_ids"] == ["sample.plugin"], host_info
+    assert host_info["plugins"][0]["owned_capabilities"] == ["can_decoder", "protocol"], host_info
+    assert host_info["plugins"][0]["source_path"] is None, host_info
+    assert host_info["registries"]["protocols"] == ["proto.a", "proto.b"], host_info
+    assert host_info["registries"]["diagnostic_targets"] == ["tgt.a", "tgt.b"], host_info
+    assert host_info["registries"]["presets"] == ["preset.a", "preset.b"], host_info
+    assert host_info["registries"]["dyno_presets"] == ["dyno.a", "dyno.b"], host_info
+    assert host_info["registries"]["axis_bindings"] == ["ax.1", "ax.2"], host_info
+    assert host_info["registries"]["mcp_extensions"] == ["mcp.ext.1"], host_info
+    assert host_info["registries"]["rom_definition_sources"] == 2, host_info
+    assert host_info["registries"]["rom_definition_paths"] == ["/tmp/a.json", "/tmp/b.xml"]
+    assert host_info["mcp_extra_servers"] == {
+        "extra_ro": ["a_tool", "z_tool"],
+        "extra_reg": ["reg_a", "reg_z"],
+    }, host_info
+    assert host_info["mcp_prompt_fragments"] == ["frag-1"], host_info
+    assert mcp_handler.calls[0][1] is True
+    assert reg_handler.calls == []
+
+    for bad_params in (
+        {"server_name": "  ", "tool_name": "a_tool"},
+        {"server_name": "extra_ro", "tool_name": ""},
+        {"server_name": "extra_ro", "tool_name": "a_tool", "arguments": ["bad"]},
+    ):
+        err_code = None
+        try:
+            dispatch_action("invoke_plugin_mcp_tool", plugin_win, bad_params)
+        except ServerBridgeError as exc:
+            err_code = exc.code
+        assert err_code == "BAD_REQUEST", f"expected BAD_REQUEST for {bad_params}, got {err_code!r}"
+
+    nf_code = None
+    try:
+        dispatch_action(
+            "invoke_plugin_mcp_tool",
+            plugin_win,
+            {"server_name": "missing", "tool_name": "a_tool"},
+        )
+    except ServerBridgeError as exc:
+        nf_code = exc.code
+    assert nf_code == "NOT_FOUND", f"expected NOT_FOUND, got {nf_code!r}"
+
+    tool_res = dispatch_action(
+        "invoke_plugin_mcp_tool",
+        plugin_win,
+        {"server_name": " extra_ro ", "tool_name": " a_tool ", "arguments": {"x": 1}},
+    )
+    assert tool_res["server_name"] == "extra_ro", tool_res
+    assert tool_res["tool_name"] == "a_tool", tool_res
+    assert tool_res["response"]["result"]["content"][0]["text"] == "ok", tool_res
+    last_payload, last_ro = mcp_handler.calls[-1]
+    assert last_ro is True
+    assert last_payload["method"] == "tools/call"
+    assert last_payload["params"] == {"name": "a_tool", "arguments": {"x": 1}}
+
+    # Blocking plugin MCP tool runs off the Qt main thread while ping stays responsive.
+    main_thread = threading.current_thread()
+    mcp_ctrl = BridgeServerController(plugin_win)
+    mcp_ctrl.start()
+    try:
+        mcp_client = BridgeClient("127.0.0.1", mcp_ctrl.port, mcp_ctrl.token, timeout=5.0)
+        ping_client = BridgeClient("127.0.0.1", mcp_ctrl.port, mcp_ctrl.token, timeout=5.0)
+        call_box: dict[str, object] = {}
+        call_done = threading.Event()
+
+        def _invoke_blocking() -> None:
+            try:
+                call_box["result"] = mcp_client.call(
+                    "invoke_plugin_mcp_tool",
+                    {"server_name": "extra_block", "tool_name": "slow_tool", "arguments": {"k": 2}},
+                )
+            except BaseException as exc:
+                call_box["error"] = exc
+            finally:
+                call_done.set()
+
+        invoker = threading.Thread(target=_invoke_blocking, daemon=True)
+        invoker.start()
+        deadline = time.monotonic() + 3.0
+        while not entered_ev.is_set() and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.005)
+        assert entered_ev.is_set(), "blocking MCP handler was never entered"
+        assert not call_done.is_set()
+        assert block_info["thread"] is not main_thread
+        ping_res = run_with_qt_loop(app, ping_client.ping, timeout_s=3.0)
+        assert ping_res["pong"] is True, ping_res
+        assert not call_done.is_set()
+        release_ev.set()
+        invoker.join(timeout=3.0)
+        assert call_done.is_set() and "error" not in call_box, call_box
+        assert block_info["read_only"] is True
+        assert call_box["result"]["response"]["result"]["content"][0]["text"] == "done"
+    finally:
+        release_ev.set()
+        mcp_ctrl.stop()
+
     print(json.dumps({"ok": True, "parity_count": results["parity_count"]}))
 
 

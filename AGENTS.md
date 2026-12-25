@@ -3,6 +3,8 @@
 Repository: `nulz-org/studio-e2e`
 Product: Dedicated non-blocking out-of-process E2E regression suite for `nulz studio` and its plugin ecosystem.
 
+- If `AGENTS.local.md` exists in the repository root, read and apply it as machine-local rules alongside this file (re-read it after context compaction).
+
 ---
 
 ## Core Architectural Boundaries

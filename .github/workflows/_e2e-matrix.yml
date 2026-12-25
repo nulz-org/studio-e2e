@@ -33,6 +33,16 @@ on:
         required: false
         type: boolean
         default: true
+      run_plugin_suites:
+        description: "Run plugin conformance and nulz.vq ecosystem E2E suites"
+        required: false
+        type: boolean
+        default: true
+      vq_ref:
+        description: "Git ref in nulz-org/vq for the nulz.vq plugin suite"
+        required: false
+        type: string
+        default: "master"
       pytest_args:
         description: "Extra pytest arguments (e.g. -k test_flashing)"
         required: false
@@ -514,9 +524,137 @@ jobs:
           path: studio-e2e/artifacts
           if-no-files-found: ignore
 
+  plugin-suites-linux:
+    name: Plugin conformance & VQ E2E
+    if: ${{ inputs.run_plugin_suites }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout studio-e2e
+        uses: actions/checkout@v7
+        with:
+          path: studio-e2e
+          persist-credentials: false
+      - name: Checkout nulz-org/studio
+        uses: actions/checkout@v7
+        with:
+          repository: nulz-org/studio
+          ref: ${{ inputs.studio_release_tag || inputs.studio_ref || 'master' }}
+          path: studio
+          persist-credentials: false
+      - name: Checkout nulz-org/vq
+        uses: actions/checkout@v7
+        with:
+          repository: nulz-org/vq
+          ref: ${{ inputs.vq_ref || 'master' }}
+          path: vq
+          persist-credentials: false
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: true
+          cache-dependency-glob: studio-e2e/uv.lock
+      - name: Install Xvfb, Openbox, and Qt XCB runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb \
+            openbox \
+            xdotool \
+            x11-utils \
+            libdbus-1-3 \
+            libegl1 \
+            libfontconfig1 \
+            libgl1 \
+            libglib2.0-0t64 \
+            libx11-xcb1 \
+            libxkbcommon0 \
+            libxcb-cursor0 \
+            libxcb-icccm4 \
+            libxcb-image0 \
+            libxcb-keysyms1 \
+            libxcb-randr0 \
+            libxcb-render-util0 \
+            libxcb-shape0 \
+            libxcb-xfixes0 \
+            libxcb-xinerama0 \
+            libxcb-xkb1 \
+            libxkbcommon-x11-0 \
+            fonts-liberation \
+            fonts-dejavu-core
+      - name: Create locked studio Qt environment
+        run: |
+          uv venv --no-config --python 3.11 studio/tmp/qt-test-env
+          uv pip install --no-config --python studio/tmp/qt-test-env/bin/python \
+            --require-hashes --no-deps --only-binary :all: \
+            -r studio/nulz/requirements-qt-test-linux.lock
+          cat <<'EOF' > "${RUNNER_TEMP}/pyserial.lock"
+          pyserial==3.5 \
+              --hash=sha256:3c77e014170dfffbd816e6ffc205e9842efb10be9f58ec16d3e8675b4925cddb \
+              --hash=sha256:c4451db6ba391ca6ca299fb3ec7bae67a5c55dde170964c7a14ceefec02f2cf0
+          EOF
+          uv pip install --no-config --python studio/tmp/qt-test-env/bin/python \
+            --require-hashes --no-deps --only-binary :all: \
+            -r "${RUNNER_TEMP}/pyserial.lock"
+      - name: Sync locked studio-e2e environment
+        working-directory: studio-e2e
+        run: uv sync --frozen
+      - name: Run plugin conformance and VQ E2E suites under Xvfb and Openbox
+        working-directory: studio-e2e
+        env:
+          PYTEST_ARGS: ${{ inputs.pytest_args }}
+        run: |
+          mkdir -p artifacts
+          extra_args=()
+          if [[ -n "${PYTEST_ARGS}" ]]; then
+            while IFS= read -r -d '' arg; do
+              extra_args+=("${arg}")
+            done < <(uv run --no-project python -c 'import os, shlex, sys; [sys.stdout.buffer.write(a.encode() + b"\0") for a in shlex.split(os.environ["PYTEST_ARGS"])]')
+          fi
+          cat <<'EOF' > "${RUNNER_TEMP}/run-xvfb.sh"
+          set -euo pipefail
+          openbox >/dev/null 2>&1 &
+          wm_pid=$!
+          cleanup() {
+            kill "${wm_pid}" 2>/dev/null || true
+            wait "${wm_pid}" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 25); do
+            if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q "window id #"; then
+              break
+            fi
+            sleep 0.2
+          done
+          "$@"
+          EOF
+          status=0
+          xvfb-run -a -s "-screen 0 1600x1000x24" bash "${RUNNER_TEMP}/run-xvfb.sh" \
+            uv run --frozen pytest -ra plugin_suites \
+            --studio-dir ../studio \
+            --studio-python ../studio/tmp/qt-test-env/bin/python \
+            --vq-dir ../vq \
+            --qpa-platform xcb \
+            --artifacts-dir artifacts \
+            --junitxml=artifacts/junit-plugin-suites.xml \
+            ${extra_args[@]+"${extra_args[@]}"} || status=$?
+          if [[ -n "${PYTEST_ARGS}" && "${status}" -eq 5 ]]; then
+            status=0
+          fi
+          exit "${status}"
+      - name: Upload plugin suites E2E artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-plugin-suites-artifacts
+          path: studio-e2e/artifacts
+          if-no-files-found: ignore
+
   summary:
     name: E2E summary
-    needs: [linux-e2e, linux-visual-docker, macos-e2e, windows-e2e]
+    needs: [linux-e2e, linux-visual-docker, macos-e2e, windows-e2e, plugin-suites-linux]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -526,6 +664,7 @@ jobs:
       RESULT_VISUAL: ${{ needs.linux-visual-docker.result }}
       RESULT_MACOS: ${{ needs.macos-e2e.result }}
       RESULT_WINDOWS: ${{ needs.windows-e2e.result }}
+      RESULT_PLUGINS: ${{ needs.plugin-suites-linux.result }}
     steps:
       - name: Write job summary table
         run: |
@@ -538,4 +677,5 @@ jobs:
             echo "| Linux Docker visual suite | \`${RESULT_VISUAL}\` |"
             echo "| macOS E2E | \`${RESULT_MACOS}\` |"
             echo "| Windows E2E | \`${RESULT_WINDOWS}\` |"
+            echo "| Plugin conformance & VQ E2E | \`${RESULT_PLUGINS}\` |"
           } >> "${GITHUB_STEP_SUMMARY}"

@@ -11,6 +11,9 @@ if TYPE_CHECKING:
 
 from harness.fixtures import (
     artifacts_dir,
+    plugin_id_filter,
+    plugin_path_override,
+    plugin_zip_override,
     qpa_platform,
     register_pytest_options,
     studio_bin,
@@ -24,10 +27,14 @@ from harness.fixtures import (
     visual_mode,
     visual_report_dir,
     visual_report_session_init,
+    vq_repo_dir,
 )
 
 __all__ = [
     "artifacts_dir",
+    "plugin_id_filter",
+    "plugin_path_override",
+    "plugin_zip_override",
     "qpa_platform",
     "studio_bin",
     "studio_dir",
@@ -40,6 +47,7 @@ __all__ = [
     "visual_mode",
     "visual_report_dir",
     "visual_report_session_init",
+    "vq_repo_dir",
 ]
 
 

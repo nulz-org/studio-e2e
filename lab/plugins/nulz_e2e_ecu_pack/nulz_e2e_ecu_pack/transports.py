@@ -400,6 +400,16 @@ class VirtualKlineConnection(TransportConnection):
         with self._io_lock:
             self._rx_buf.clear()
 
+    def fast_init(self, request: bytes | None = None) -> bytes | None:
+        if not self._open or self._link is None:
+            raise TransportError("VirtualKline connection is closed")
+        if self.config.listen_only:
+            raise TransportError("cannot run K-Line fast_init in listen-only mode")
+        if request is None or len(request) == 0:
+            return None
+        self.write_bytes(bytes(request), strip_echo=True)
+        return self.read_bytes(4096)
+
     def set_baudrate(self, baudrate: int) -> None:
         self._baudrate = int(baudrate)
 
