@@ -72,6 +72,10 @@ class E2EBridgePlugin:
                     self._controller = None
             if self._cleanup is _cleanup:
                 self._cleanup = None
+            unreg_shutdown = getattr(window, "unregister_shutdown_listener", None)
+            if callable(unreg_shutdown):
+                with contextlib.suppress(RuntimeError):
+                    unreg_shutdown(_cleanup)
             with contextlib.suppress(RuntimeError):
                 QCoreApplication.setAttribute(
                     Qt.ApplicationAttribute.AA_DontUseNativeDialogs,
@@ -96,9 +100,12 @@ class E2EBridgePlugin:
         self._cleanup = _cleanup
 
         try:
-            override_fn = getattr(window, "override_services", None)
-            if callable(override_fn):
-                undo_services = override_fn(dialogs=QtDialogService(native=False))
+            ctx_override_fn = getattr(ctx, "override_services", None)
+            win_override_fn = getattr(window, "override_services", None)
+            if callable(ctx_override_fn) and callable(win_override_fn):
+                undo_services = ctx_override_fn(dialogs=QtDialogService(native=False))
+            elif callable(win_override_fn):
+                undo_services = win_override_fn(dialogs=QtDialogService(native=False))
             else:
                 configure_services = getattr(window, "configure_services", None)
                 current_services = getattr(window, "services", None)
@@ -118,9 +125,13 @@ class E2EBridgePlugin:
             _cleanup()
             raise
 
-        reg_shutdown = getattr(window, "register_shutdown_listener", None)
-        if callable(reg_shutdown):
-            reg_shutdown(_cleanup)
+        ctx_reg_shutdown = getattr(ctx, "register_shutdown_listener", None)
+        if callable(ctx_reg_shutdown):
+            ctx_reg_shutdown(_cleanup)
+        else:
+            win_reg_shutdown = getattr(window, "register_shutdown_listener", None)
+            if callable(win_reg_shutdown):
+                win_reg_shutdown(_cleanup)
 
         add_cleanup = getattr(ctx, "add_cleanup", None)
         if callable(add_cleanup):
