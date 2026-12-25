@@ -7,6 +7,7 @@ import json
 import os
 import shlex
 import socket
+import socketserver
 import struct
 import subprocess
 import sys
@@ -698,6 +699,14 @@ class _MockMcpServer(ThreadingHTTPServer):
         self.calls: list[dict[str, Any]] = []
         self.lock = threading.Lock()
         super().__init__(("127.0.0.1", 0), _MockMcpHandler)
+
+    def server_bind(self) -> None:
+        # Skip HTTPServer.server_bind()'s socket.getfqdn() reverse-DNS lookup,
+        # which can stall on macOS loopback/mDNS hosts.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[0], self.server_address[1]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
 
 class _MockMcpHandler(BaseHTTPRequestHandler):
