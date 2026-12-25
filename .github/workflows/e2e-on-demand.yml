@@ -33,6 +33,16 @@ on:
         required: false
         type: boolean
         default: true
+      run_plugin_suites:
+        description: "Run plugin conformance and nulz.vq ecosystem E2E suites"
+        required: false
+        type: boolean
+        default: true
+      vq_ref:
+        description: "Git ref in nulz-org/vq for the nulz.vq plugin suite"
+        required: false
+        type: string
+        default: "master"
       pytest_args:
         description: "Extra pytest arguments (e.g. -k test_flashing)"
         required: false
@@ -57,5 +67,7 @@ jobs:
       run_visual_docker: ${{ inputs.run_visual_docker }}
       run_macos: ${{ inputs.run_macos }}
       run_windows: ${{ inputs.run_windows }}
+      run_plugin_suites: ${{ inputs.run_plugin_suites }}
+      vq_ref: ${{ inputs.vq_ref || 'master' }}
       pytest_args: ${{ inputs.pytest_args }}
       summary_title: "E2E On-Demand Summary"

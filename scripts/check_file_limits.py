@@ -60,7 +60,7 @@ def load_config(pyproject_path: Path) -> FileLimitsConfig:
 
 
 _ANY_DEPTH_EXCLUDES = frozenset({".git", ".venv", "__pycache__"})
-_TEST_TOP_DIRS = frozenset({"tests", "suites"})
+_TEST_TOP_DIRS = frozenset({"tests", "suites", "plugin_suites"})
 
 
 def is_excluded(rel_path: Path, exclude: tuple[str, ...]) -> bool:

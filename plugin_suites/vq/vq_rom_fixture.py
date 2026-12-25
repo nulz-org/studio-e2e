@@ -1,0 +1,667 @@
+"""Synthetic VQ SH7058/SH7059 and MPC555 TCM ROM builders, crypto, and checksum helpers.
+
+Pure Python stdlib implementation with zero imports from ``nulz``, ``nulz.vq``, or Qt.
+Algorithms and layout constants match the Hitachi SH7058/SH7059 low-ROM bootloader
+and the Bosch MPC555 RE5R05A TCM descriptor layout.
+"""
+
+from __future__ import annotations
+
+import struct
+import sys
+from array import array
+from dataclasses import dataclass
+from functools import reduce
+from operator import xor
+
+LOW_ROM_END = 0x00008200
+CAL_START = 0x00008200
+CAL_END = 0x00020000
+CODE_START = 0x00020000
+EMBEDDED_ROM_ID_START = 0x00008204
+
+FEISTEL_KEY_OFFSET = 0x00005FE0
+SEC27_A_OFFSET = 0x00006F2E
+SEC27_FA_SLOT_OFFSET = 0x00006080
+SEC27_NERS_SLOT_OFFSETS: tuple[int, ...] = (0x00006280, 0x00006300, 0x00006380)
+SEC27_DEFAULT_C = 0x6543
+F1_RECORD_OFFSET = 0x00006F18
+DEFAULT_F1_RECORD = bytes.fromhex("010203040544414243444e4f4445780000010110115cffff")
+
+TAIL_MAGIC = b"\x4e\x48\x55\xf9"  # "NHU\xF9"
+TAIL_MAGIC_FROM_END = 0x7C
+CRC16_RESIDUAL = 0xF0B8
+TRANSFER_BLOCK_SIZE = 0x80
+
+SH7058_ROM_SIZE = 0x100000  # 1 MiB
+SH7059_ROM_SIZE = 0x180000  # 1.5 MiB
+
+MPC555_ROM_SIZE = 0x70000  # 448 KiB
+MPC555_BLOCK_DESCRIPTOR_OFFSETS: tuple[tuple[str, int], ...] = (
+    ("code_start", 0x0107DC),
+    ("code_end", 0x05FF6C),
+    ("cal_start", 0x060080),
+    ("cal_end", 0x06FFEC),
+)
+
+
+@dataclass(frozen=True)
+class Sum16Domain:
+    """Single 16-bit big-endian modular sum domain."""
+
+    key: str
+    field: int
+    start: int
+    end: int
+    exclusions: frozenset[int] = frozenset()
+
+
+@dataclass(frozen=True)
+class Runtime32Domain:
+    """Dual 32-bit big-endian XOR and modular sum domain."""
+
+    key: str
+    xor_field: int
+    sum_field: int
+    start: int
+    end: int
+    exclusions: frozenset[int] = frozenset()
+
+
+@dataclass(frozen=True)
+class VqChecksumLayout:
+    """Complete Hitachi SH705x checksum layout for one calibration family."""
+
+    key: str
+    rom_size: int
+    ecu_id: bytes
+    case_id: bytes
+    sum16_domains: tuple[Sum16Domain, ...]
+    runtime32_domains: tuple[Runtime32Domain, ...]
+    recalculation_order: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class DualSum16Status:
+    """Result of the low-ROM ``31 82`` dual-``SUM16`` verification."""
+
+    cal_stored: int
+    cal_calculated: int
+    code_stored: int
+    code_calculated: int
+
+    @property
+    def cal_ok(self) -> bool:
+        return self.cal_stored == self.cal_calculated
+
+    @property
+    def code_ok(self) -> bool:
+        return self.code_stored == self.code_calculated
+
+    @property
+    def ok(self) -> bool:
+        return self.cal_ok and self.code_ok
+
+    @property
+    def status_byte(self) -> int:
+        if not self.code_ok:
+            return 0x08
+        if not self.cal_ok:
+            return 0x04
+        return 0x02
+
+
+@dataclass(frozen=True)
+class ChecksumDomainResult:
+    """Comparison of stored and calculated values for one checksum field."""
+
+    key: str
+    field: int
+    stored: int
+    calculated: int
+
+    @property
+    def ok(self) -> bool:
+        return self.stored == self.calculated
+
+
+@dataclass(frozen=True)
+class ChecksumVerificationResult:
+    """Aggregated verification result across all checksum domains."""
+
+    layout_key: str
+    domains: tuple[ChecksumDomainResult, ...]
+
+    @property
+    def valid(self) -> bool:
+        return all(domain.ok for domain in self.domains)
+
+    @property
+    def mismatches(self) -> tuple[ChecksumDomainResult, ...]:
+        return tuple(domain for domain in self.domains if not domain.ok)
+
+
+VQ_CHECKSUM_LAYOUTS: dict[str, VqChecksumLayout] = {
+    "JK08A": VqChecksumLayout(
+        key="sh7058_7mfkavn86",
+        rom_size=SH7058_ROM_SIZE,
+        ecu_id=b"1JK08A",
+        case_id=b"7MFKAVN86",
+        sum16_domains=(
+            Sum16Domain("sum16_a", field=0x008200, start=0x008202, end=0x020000),
+            Sum16Domain("sum16_b", field=0x020000, start=0x020002, end=0x100000),
+        ),
+        runtime32_domains=(
+            Runtime32Domain(
+                "runtime_a",
+                xor_field=0x0096D4,
+                sum_field=0x0096DC,
+                start=0x008204,
+                end=0x100000,
+                exclusions=frozenset({0x0096D4, 0x0096DC, 0x020000}),
+            ),
+            Runtime32Domain(
+                "runtime_b",
+                xor_field=0x020408,
+                sum_field=0x020404,
+                start=0x02040C,
+                end=0x02259C,
+            ),
+        ),
+        recalculation_order=("runtime_b", "runtime_a", "sum16_a", "sum16_b"),
+    ),
+    "1ME3B": VqChecksumLayout(
+        key="sh7059_1me3b",
+        rom_size=SH7059_ROM_SIZE,
+        ecu_id=b"11ME3B",
+        case_id=b"9FZ3V5DD1",
+        sum16_domains=(
+            Sum16Domain("sum16_a", field=0x008200, start=0x008202, end=0x020000),
+            Sum16Domain("sum16_b", field=0x020000, start=0x020002, end=0x180000),
+            Sum16Domain("boot_sum16", field=0x005FFE, start=0x000000, end=0x005FFE),
+            Sum16Domain(
+                "vector_sum16",
+                field=0x006EFE,
+                start=0x006000,
+                end=0x008200,
+                exclusions=frozenset({0x006EFE}),
+            ),
+        ),
+        runtime32_domains=(
+            Runtime32Domain(
+                "runtime_a",
+                xor_field=0x0096F4,
+                sum_field=0x0096FC,
+                start=0x008200,
+                end=0x180000,
+                exclusions=frozenset({0x008200, 0x0096F4, 0x0096FC, 0x020000}),
+            ),
+            Runtime32Domain(
+                "runtime_b",
+                xor_field=0x020408,
+                sum_field=0x020404,
+                start=0x02040C,
+                end=0x0229CC,
+            ),
+        ),
+        recalculation_order=(
+            "runtime_b",
+            "runtime_a",
+            "sum16_a",
+            "sum16_b",
+            "boot_sum16",
+            "vector_sum16",
+        ),
+    ),
+}
+
+
+def _build_crc16_table() -> tuple[int, ...]:
+    table: list[int] = []
+    for byte in range(256):
+        crc = byte
+        for _ in range(8):
+            crc = ((crc >> 1) ^ 0x8408) if (crc & 1) else (crc >> 1)
+        table.append(crc & 0xFFFF)
+    return tuple(table)
+
+
+_CRC16_TABLE = _build_crc16_table()
+
+
+def crc16_ccitt_reflected(data: bytes | bytearray | memoryview, *, init: int = 0xFFFF) -> int:
+    """Compute raw reflected CRC-16-CCITT (poly ``0x8408``, init ``0xFFFF``)."""
+    crc = init & 0xFFFF
+    table = _CRC16_TABLE
+    for byte in bytes(data):
+        crc = (crc >> 8) ^ table[(crc ^ byte) & 0xFF]
+    return int(crc) & 0xFFFF
+
+
+def append_crc16_f0b8(pdu: bytes | bytearray) -> bytes:
+    """Append little-endian inverted CRC-16 so ``verify_crc16_f0b8`` returns ``True``."""
+    raw = bytes(pdu)
+    fcs = (~crc16_ccitt_reflected(raw)) & 0xFFFF
+    return raw + struct.pack("<H", fcs)
+
+
+def verify_crc16_f0b8(pdu: bytes | bytearray) -> bool:
+    """Return ``True`` when the PDU passes the reflected CRC-16 ``0xF0B8`` check."""
+    return len(pdu) >= 3 and crc16_ccitt_reflected(pdu) == CRC16_RESIDUAL
+
+
+def crc16_xmodem(data: bytes | bytearray, *, init: int = 0x0000) -> int:
+    """Compute big-endian CRC-16-XMODEM (poly ``0x1021``, init ``0x0000``)."""
+    crc = init & 0xFFFF
+    for byte in data:
+        crc ^= (byte & 0xFF) << 8
+        for _ in range(8):
+            crc = (((crc << 1) ^ 0x1021) if (crc & 0x8000) else (crc << 1)) & 0xFFFF
+    return crc
+
+
+def _sec27_f1(value: int) -> int:
+    return (170 * (value & 0xFFFF)) % 30323
+
+
+def _sec27_f2(value: int) -> int:
+    return (171 * (value & 0xFFFF)) % 30269
+
+
+def derive_key_27(
+    seed: bytes | bytearray,
+    *,
+    a: int = 0xFFFF,
+    c: int = SEC27_DEFAULT_C,
+) -> bytes:
+    """Derive the 4-byte Hitachi CAN SecurityAccess ``0x27`` key."""
+    if len(seed) != 4:
+        raise ValueError(f"0x27 seed must be exactly 4 bytes, got {len(seed)}")
+    s_hi, s_lo = struct.unpack(">HH", seed)
+    a16 = a & 0xFFFF
+    c16 = c & 0xFFFF
+    k_hi = crc16_ccitt_reflected(struct.pack(">HHH", _sec27_f1(s_hi), _sec27_f2(s_lo), c16))
+    k_lo = crc16_ccitt_reflected(struct.pack(">HHH", a16, _sec27_f1(s_lo), _sec27_f2(c16)))
+    return struct.pack(">HH", k_hi, k_lo)
+
+
+def extract_ners_slot_c(rom: bytes | bytearray) -> int:
+    """Walk NERS ``c`` slots at ``0x6280/0x6300/0x6380`` and stop at first ``0xFFFF``."""
+    active = 0xFFFF
+    for off in SEC27_NERS_SLOT_OFFSETS:
+        if off + 2 <= len(rom):
+            val = struct.unpack_from(">H", rom, off)[0]
+            if val == 0xFFFF:
+                break
+            active = val
+    return active
+
+
+def extract_rom_security_params(rom: bytes | bytearray) -> tuple[int, int, int, int]:
+    """Return ``(key32, a_6f2e, c_fa, c_ners)`` from a SH705x ROM image."""
+    if len(rom) < 0x7000:
+        raise ValueError(f"ROM too short for low-ROM security parameters ({len(rom)} bytes)")
+    key32 = struct.unpack_from(">I", rom, FEISTEL_KEY_OFFSET)[0]
+    a_val = struct.unpack_from(">H", rom, SEC27_A_OFFSET)[0]
+    c_fa = struct.unpack_from(">H", rom, SEC27_FA_SLOT_OFFSET)[0]
+    c_ners = extract_ners_slot_c(rom)
+    return key32, a_val, c_fa, c_ners
+
+
+def _feistel_f1(right: int, k_hi: int) -> int:
+    x = (right + k_hi) & 0xFFFF
+    shifted = x << 2
+    return (shifted + (shifted >> 16) + x - 1) & 0xFFFF
+
+
+def _feistel_f2(right: int, k_lo: int) -> int:
+    x = (right + k_lo) & 0xFFFF
+    shifted = x << 1
+    y = (shifted + (shifted >> 16) + x - 1) & 0xFFFF
+    rot = y << 4
+    rol4 = (rot + (rot >> 16)) & 0xFFFF
+    return (y ^ rol4) & 0xFFFF
+
+
+def feistel_encrypt(data: bytes | bytearray, key32: int) -> bytes:
+    """Encrypt 4-byte-aligned ROM payload with the 2-round Nissan Feistel cipher."""
+    if len(data) % 4 != 0:
+        raise ValueError(f"Feistel input must be 4-byte aligned, got {len(data)} bytes")
+    k_hi = (key32 >> 16) & 0xFFFF
+    k_lo = key32 & 0xFFFF
+    out = bytearray(len(data))
+    for off in range(0, len(data), 4):
+        left, right = struct.unpack_from(">HH", data, off)
+        left ^= _feistel_f1(right, k_hi)
+        left, right = right, left
+        left ^= _feistel_f2(right, k_lo)
+        struct.pack_into(">HH", out, off, left, right)
+    return bytes(out)
+
+
+def feistel_decrypt(data: bytes | bytearray, key32: int) -> bytes:
+    """Decrypt 4-byte-aligned ``34 81``/``34 82`` payload with the 2-round Feistel cipher."""
+    if len(data) % 4 != 0:
+        raise ValueError(f"Feistel input must be 4-byte aligned, got {len(data)} bytes")
+    k_hi = (key32 >> 16) & 0xFFFF
+    k_lo = key32 & 0xFFFF
+    out = bytearray(len(data))
+    for off in range(0, len(data), 4):
+        left, right = struct.unpack_from(">HH", data, off)
+        left ^= _feistel_f2(right, k_lo)
+        left, right = right, left
+        left ^= _feistel_f1(right, k_hi)
+        struct.pack_into(">HH", out, off, left, right)
+    return bytes(out)
+
+
+def _sum_words_be(
+    data: bytes | bytearray,
+    start: int,
+    end: int,
+    width: int,
+    exclusions: frozenset[int] = frozenset(),
+) -> array[int]:
+    if not (0 <= start <= end <= len(data)) or (end - start) % width != 0:
+        raise ValueError(
+            f"invalid checksum range [0x{start:X}, 0x{end:X}) for width {width} "
+            f"and length 0x{len(data):X}"
+        )
+    buf = array("H" if width == 2 else "I")
+    buf.frombytes(memoryview(data)[start:end])
+    if sys.byteorder != "big":
+        buf.byteswap()
+    for offset in exclusions:
+        if start <= offset < end and (offset - start) % width == 0:
+            buf[(offset - start) // width] = 0
+    return buf
+
+
+def _calc_sum16(
+    data: bytes | bytearray,
+    start: int,
+    end: int,
+    exclusions: frozenset[int] = frozenset(),
+) -> int:
+    return int(sum(_sum_words_be(data, start, end, 2, exclusions))) & 0xFFFF
+
+
+def _calc_runtime32(
+    data: bytes | bytearray,
+    start: int,
+    end: int,
+    exclusions: frozenset[int] = frozenset(),
+) -> tuple[int, int]:
+    buf = _sum_words_be(data, start, end, 4, exclusions)
+    return int(reduce(xor, buf, 0)) & 0xFFFFFFFF, int(sum(buf)) & 0xFFFFFFFF
+
+
+def verify_dual_sum16(rom: bytes | bytearray) -> DualSum16Status:
+    """Verify the low-ROM ``31 82`` dual-``SUM16`` fields at ``0x8200`` and ``0x20000``."""
+    if len(rom) <= CODE_START + 2 or len(rom) % 2 != 0:
+        raise ValueError(f"ROM length 0x{len(rom):X} is invalid for dual-SUM16 verification")
+    cal_stored = struct.unpack_from(">H", rom, CAL_START)[0]
+    cal_calc = _calc_sum16(rom, CAL_START + 2, CAL_END)
+    code_stored = struct.unpack_from(">H", rom, CODE_START)[0]
+    code_calc = _calc_sum16(rom, CODE_START + 2, len(rom))
+    return DualSum16Status(
+        cal_stored=cal_stored,
+        cal_calculated=cal_calc,
+        code_stored=code_stored,
+        code_calculated=code_calc,
+    )
+
+
+def has_valid_tail_magic(rom: bytes | bytearray) -> bool:
+    """Return ``True`` if ``NHU\\xF9`` is present at ``len(rom) - 0x7C``."""
+    if len(rom) < TAIL_MAGIC_FROM_END + 4:
+        return False
+    off = len(rom) - TAIL_MAGIC_FROM_END
+    return bytes(rom[off : off + 4]) == TAIL_MAGIC
+
+
+def has_valid_boot_header_flags(rom: bytes | bytearray) -> bool:
+    """Return ``True`` if low-ROM boot flags at ``0x8000``/``0x8080`` pass."""
+    if len(rom) <= 0x8080:
+        return False
+    merged = rom[0x8000] & (rom[0x8080] | 0xF0)
+    return merged != 0xFF and merged >= 0xF0
+
+
+def _resolve_layout(cal_id: str) -> VqChecksumLayout:
+    key = cal_id.strip().upper()
+    layout = VQ_CHECKSUM_LAYOUTS.get(key)
+    if layout is None:
+        supported = ", ".join(sorted(VQ_CHECKSUM_LAYOUTS))
+        raise ValueError(f"unsupported VQ calibration ID {cal_id!r}; expected one of: {supported}")
+    return layout
+
+
+def verify_vq_rom_checksums(
+    rom: bytes | bytearray,
+    cal_id: str = "JK08A",
+) -> ChecksumVerificationResult:
+    """Verify every checksum domain for ``JK08A`` (SH7058) or ``1ME3B`` (SH7059)."""
+    layout = _resolve_layout(cal_id)
+    if len(rom) != layout.rom_size:
+        raise ValueError(
+            f"{layout.key}: expected ROM size 0x{layout.rom_size:X}, got 0x{len(rom):X}"
+        )
+    results: list[ChecksumDomainResult] = []
+    for dom in layout.sum16_domains:
+        stored = struct.unpack_from(">H", rom, dom.field)[0]
+        calculated = _calc_sum16(rom, dom.start, dom.end, dom.exclusions)
+        results.append(ChecksumDomainResult(dom.key, dom.field, stored, calculated))
+    for rdom in layout.runtime32_domains:
+        stored_sum = struct.unpack_from(">I", rom, rdom.sum_field)[0]
+        stored_xor = struct.unpack_from(">I", rom, rdom.xor_field)[0]
+        calc_xor, calc_sum = _calc_runtime32(rom, rdom.start, rdom.end, rdom.exclusions)
+        results.append(
+            ChecksumDomainResult(f"{rdom.key}_sum", rdom.sum_field, stored_sum, calc_sum)
+        )
+        results.append(
+            ChecksumDomainResult(f"{rdom.key}_xor", rdom.xor_field, stored_xor, calc_xor)
+        )
+    return ChecksumVerificationResult(layout_key=layout.key, domains=tuple(results))
+
+
+def recalculate_vq_rom_checksums(rom: bytes | bytearray, cal_id: str = "JK08A") -> bytes:
+    """Recalculate all checksum domains in the canonical layout order and verify."""
+    layout = _resolve_layout(cal_id)
+    if len(rom) != layout.rom_size:
+        raise ValueError(
+            f"{layout.key}: expected ROM size 0x{layout.rom_size:X}, got 0x{len(rom):X}"
+        )
+    data = bytearray(rom)
+    sum16_by_key = {dom.key: dom for dom in layout.sum16_domains}
+    runtime32_by_key = {dom.key: dom for dom in layout.runtime32_domains}
+    for key in layout.recalculation_order:
+        if key in sum16_by_key:
+            dom = sum16_by_key[key]
+            struct.pack_into(
+                ">H",
+                data,
+                dom.field,
+                _calc_sum16(data, dom.start, dom.end, dom.exclusions),
+            )
+        else:
+            rdom = runtime32_by_key[key]
+            calc_xor, calc_sum = _calc_runtime32(data, rdom.start, rdom.end, rdom.exclusions)
+            struct.pack_into(">I", data, rdom.sum_field, calc_sum)
+            struct.pack_into(">I", data, rdom.xor_field, calc_xor)
+    out = bytes(data)
+    report = verify_vq_rom_checksums(out, cal_id)
+    if not report.valid:
+        bad = ", ".join(f"{d.key}={d.stored:#x}/{d.calculated:#x}" for d in report.mismatches)
+        raise ValueError(f"{layout.key}: recalculated ROM failed verification: {bad}")
+    return out
+
+
+def _populate_jk08a_tables(rom: bytearray) -> None:
+    # 0x08FDC: 2D uint16 Accelerator Pedal High-State Hysteresis (activate > release)
+    struct.pack_into(">HH", rom, 0x08FDC, 0x0320, 0x0280)
+
+    # 0x0A29A: 16x16 uint8 Map 1 - Fuel Compensation - Main (centered around 128 = 100%)
+    for row in range(16):
+        for col in range(16):
+            rom[0x0A29A + row * 16 + col] = 128 + ((row + col) % 9) - 4
+
+    # 0x0B43A: 16x16 uint8 Intake CVTC Target - Main ((raw - 128) * 0.5 degCA)
+    for row in range(16):
+        for col in range(16):
+            rom[0x0B43A + row * 16 + col] = 128 + min(60, row * 2 + col * 2)
+
+    # 0x0E98E: 16x16 uint16 Requested Torque Conversion by QH0 (+ mirror at 0x175C8)
+    torque_buf = bytearray(512)
+    for row in range(16):
+        for col in range(16):
+            raw = 32768 + row * 120 + col * 180
+            struct.pack_into(">H", torque_buf, (row * 16 + col) * 2, raw)
+    rom[0x0E98E : 0x0E98E + 512] = torque_buf
+    rom[0x175C8 : 0x175C8 + 512] = torque_buf
+
+    # Monotonic ROM axes for the populated JK08A tables (and mirrors).
+    load_u8 = bytes(16 + i * 12 for i in range(16))
+    rpm_u8 = bytes(12 + i * 8 for i in range(16))
+    rom[0x11CF0 : 0x11CF0 + 16] = rpm_u8
+    rom[0x11D0C : 0x11D0C + 16] = rpm_u8
+    rom[0x18716 : 0x18716 + 16] = rpm_u8
+    rom[0x11D4C : 0x11D4C + 16] = load_u8
+    rom[0x12F1E : 0x12F1E + 16] = load_u8
+    rom[0x12F3E : 0x12F3E + 16] = rpm_u8
+
+    qh0_u16 = bytearray(32)
+    for i in range(16):
+        struct.pack_into(">H", qh0_u16, i * 2, 1000 + i * 2500)
+    rom[0x14114 : 0x14114 + 32] = qh0_u16
+    rom[0x18AC6 : 0x18AC6 + 32] = qh0_u16
+
+
+def build_vq_synthetic_rom(
+    cal_id: str = "JK08A",
+    *,
+    key32: int = 0xCA908466,
+    a_6f2e: int = 0xFFFF,
+    c_fa: int = 0xFFFF,
+    c_ners: int = 0xFFFF,
+) -> bytes:
+    """Build a valid synthetic ``JK08A`` (1 MiB) or ``1ME3B`` (1.5 MiB) ROM image."""
+    layout = _resolve_layout(cal_id)
+    rom = bytearray(b"\xff" * layout.rom_size)
+
+    # Boot flags passing low-ROM 0x261C gate.
+    rom[0x8000] = 0xF0
+    rom[0x8080] = 0xF0
+
+    # Security key and 0x27 parameter slots.
+    struct.pack_into(">I", rom, FEISTEL_KEY_OFFSET, key32 & 0xFFFFFFFF)
+    struct.pack_into(">H", rom, SEC27_FA_SLOT_OFFSET, c_fa & 0xFFFF)
+    struct.pack_into(">H", rom, SEC27_NERS_SLOT_OFFSETS[0], c_ners & 0xFFFF)
+    for off in SEC27_NERS_SLOT_OFFSETS[1:]:
+        struct.pack_into(">H", rom, off, 0xFFFF)
+
+    # 24-byte 21 F1 record at 0x6F18..0x6F2F (`a` stored at 0x6F2E).
+    f1_rec = bytearray(DEFAULT_F1_RECORD)
+    struct.pack_into(">H", f1_rec, 22, a_6f2e & 0xFFFF)
+    rom[F1_RECORD_OFFSET : F1_RECORD_OFFSET + len(f1_rec)] = f1_rec
+
+    # Embedded ECU/internal calibration ID at 0x8204 (`JK08A` / `1ME3B` starts at 0x8205).
+    rom[EMBEDDED_ROM_ID_START : EMBEDDED_ROM_ID_START + len(layout.ecu_id)] = layout.ecu_id
+
+    if cal_id.strip().upper() == "JK08A":
+        _populate_jk08a_tables(rom)
+    else:
+        for off in range(0x08300, 0x09000, 4):
+            struct.pack_into(">I", rom, off, (off * 2654435761) & 0xFFFFFFFF)
+        for off in range(0x20010, 0x22000, 4):
+            struct.pack_into(">I", rom, off, (off * 2246822519) & 0xFFFFFFFF)
+
+    # Tail magic NHU\xF9 at ROM_END - 0x7C.
+    tail_off = layout.rom_size - TAIL_MAGIC_FROM_END
+    rom[tail_off : tail_off + 4] = TAIL_MAGIC
+
+    return recalculate_vq_rom_checksums(rom, cal_id)
+
+
+def verify_tcm_mpc555_checksums(image: bytes | bytearray) -> ChecksumVerificationResult:
+    """Verify the four CRC-16-XMODEM descriptors in a 448 KiB MPC555 TCM image."""
+    raw = bytes(image)
+    if len(raw) != MPC555_ROM_SIZE:
+        return ChecksumVerificationResult(
+            layout_key="bosch_mpc555_re5r05a",
+            domains=(ChecksumDomainResult("image_size", 0, len(raw), MPC555_ROM_SIZE),),
+        )
+    domains = tuple(
+        ChecksumDomainResult(
+            key=key,
+            field=offset + 14,
+            stored=struct.unpack_from(">H", raw, offset + 14)[0],
+            calculated=crc16_xmodem(raw[offset : offset + 14]),
+        )
+        for key, offset in MPC555_BLOCK_DESCRIPTOR_OFFSETS
+    )
+    return ChecksumVerificationResult(layout_key="bosch_mpc555_re5r05a", domains=domains)
+
+
+def build_tcm_mpc555_synthetic_rom(part_id: bytes = b"31036JK00A") -> bytes:
+    """Build a valid 448 KiB MPC555 TCM flash image with valid CRC-16-XMODEM descriptors."""
+    rom = bytearray(b"\xff" * MPC555_ROM_SIZE)
+    clean_part = bytes(part_id)[:14].ljust(14, b"\x00")
+    labels: dict[str, bytes] = {
+        "code_start": b"MPC555CODES001",
+        "code_end": b"MPC555CODEE001",
+        "cal_start": clean_part,
+        "cal_end": b"MPC555CALED001",
+    }
+    for key, offset in MPC555_BLOCK_DESCRIPTOR_OFFSETS:
+        payload = labels[key][:14].ljust(14, b"\x00")
+        rom[offset : offset + 14] = payload
+        struct.pack_into(">H", rom, offset + 14, crc16_xmodem(payload))
+    return bytes(rom)
+
+
+__all__ = [
+    "CAL_END",
+    "CAL_START",
+    "CODE_START",
+    "CRC16_RESIDUAL",
+    "EMBEDDED_ROM_ID_START",
+    "F1_RECORD_OFFSET",
+    "FEISTEL_KEY_OFFSET",
+    "LOW_ROM_END",
+    "MPC555_BLOCK_DESCRIPTOR_OFFSETS",
+    "MPC555_ROM_SIZE",
+    "SEC27_A_OFFSET",
+    "SEC27_DEFAULT_C",
+    "SEC27_FA_SLOT_OFFSET",
+    "SEC27_NERS_SLOT_OFFSETS",
+    "SH7058_ROM_SIZE",
+    "SH7059_ROM_SIZE",
+    "TAIL_MAGIC",
+    "TAIL_MAGIC_FROM_END",
+    "TRANSFER_BLOCK_SIZE",
+    "VQ_CHECKSUM_LAYOUTS",
+    "ChecksumDomainResult",
+    "ChecksumVerificationResult",
+    "DualSum16Status",
+    "Runtime32Domain",
+    "Sum16Domain",
+    "VqChecksumLayout",
+    "append_crc16_f0b8",
+    "build_tcm_mpc555_synthetic_rom",
+    "build_vq_synthetic_rom",
+    "crc16_ccitt_reflected",
+    "crc16_xmodem",
+    "derive_key_27",
+    "extract_ners_slot_c",
+    "extract_rom_security_params",
+    "feistel_decrypt",
+    "feistel_encrypt",
+    "has_valid_boot_header_flags",
+    "has_valid_tail_magic",
+    "recalculate_vq_rom_checksums",
+    "verify_crc16_f0b8",
+    "verify_dual_sum16",
+    "verify_tcm_mpc555_checksums",
+    "verify_vq_rom_checksums",
+]

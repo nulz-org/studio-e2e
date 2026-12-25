@@ -20,6 +20,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication, QWidget
 
 from . import PLUGIN_ID
+from ._actions_plugins import execute_plugin_mcp_call, resolve_plugin_mcp_call
 from .actions import ACTIONS, ActionResult, DeferredAction, dispatch_action
 from .locators import BridgeError
 
@@ -271,17 +272,33 @@ def _process_request(
         return parsed
 
     try:
-        result = controller.invoke_on_main_thread(
-            lambda: dispatch_action(
-                parsed.method,
-                controller.window,
-                parsed.params,
+        if parsed.method == "invoke_plugin_mcp_tool":
+            resolved: list[tuple[str, str, dict[str, Any], Any]] = []
+
+            def _resolve_mcp_call() -> dict[str, Any]:
+                resolved.append(resolve_plugin_mcp_call(controller.window, parsed.params))
+                return {}
+
+            controller.invoke_on_main_thread(
+                _resolve_mcp_call,
                 async_dispatch=parsed.async_dispatch,
-            ),
-            async_dispatch=parsed.async_dispatch,
-            timeout_s=parsed.timeout_s,
-            _deferred_sink=_deferred_sink,
-        )
+                timeout_s=parsed.timeout_s,
+                _deferred_sink=_deferred_sink,
+            )
+            server_name, tool_name, arguments, handler = resolved[0]
+            result = execute_plugin_mcp_call(server_name, tool_name, arguments, handler)
+        else:
+            result = controller.invoke_on_main_thread(
+                lambda: dispatch_action(
+                    parsed.method,
+                    controller.window,
+                    parsed.params,
+                    async_dispatch=parsed.async_dispatch,
+                ),
+                async_dispatch=parsed.async_dispatch,
+                timeout_s=parsed.timeout_s,
+                _deferred_sink=_deferred_sink,
+            )
     except BridgeError as exc:
         return _error_response(parsed.req_id, exc.code, exc.message, exc.details)
     except Exception as exc:  # noqa: BLE001 - report dispatch failures as RPC errors

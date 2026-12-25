@@ -666,3 +666,25 @@ class BridgeClient:
 
     def detach_external_sensor(self, sensor_id: str) -> dict[str, Any]:
         return self.call("detach_external_sensor", {"sensor_id": sensor_id})
+
+    # ------------------------------------------------------------------
+    # Plugin host & MCP inspection
+    # ------------------------------------------------------------------
+
+    def get_plugin_host_info(self) -> dict[str, Any]:
+        return self.call("get_plugin_host_info", {})
+
+    def invoke_plugin_mcp_tool(
+        self,
+        server_name: str,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "server_name": server_name,
+            "tool_name": tool_name,
+            "arguments": {} if arguments is None else dict(arguments),
+        }
+        return self.call("invoke_plugin_mcp_tool", params, timeout=timeout)

@@ -103,6 +103,58 @@ _OBD2_SIDS = frozenset({0x01, 0x02, 0x03, 0x04, 0x07, 0x09, 0x0A})
 _UDS_SIDS = frozenset({0x10, 0x11, 0x14, 0x19, 0x22, 0x23, 0x27, 0x31, 0x34, 0x36, 0x37, 0x3E})
 _SSM_SIDS = frozenset({0xA0, 0xA8, 0xB8, 0xBF})
 
+_TELEMETRY_FIELDS: tuple[str, ...] = (
+    "rpm",
+    "coolant_c",
+    "throttle_pct",
+    "vbat_v",
+    "vss_kmh",
+    "timing_deg",
+    "iat_c",
+)
+
+
+def _apply_telemetry_cmd(state: VirtualEcuState, msg: dict[str, Any]) -> dict[str, Any]:
+    for field_name in _TELEMETRY_FIELDS:
+        if field_name in msg and msg[field_name] is not None:
+            setattr(state, field_name, float(msg[field_name]))
+    return {"ok": True, "cmd": "set_telemetry"}
+
+
+def _apply_fault_cmd(state: VirtualEcuState, msg: dict[str, Any]) -> dict[str, Any]:
+    if msg.get("clear_nrc78"):
+        state.nrc78_remaining.clear()
+    if "nrc78_sid" in msg and msg["nrc78_sid"] is not None:
+        sid = int(msg["nrc78_sid"]) & 0xFF
+        count = max(0, int(msg.get("nrc78_count", 1)))
+        if count == 0:
+            state.nrc78_remaining.pop(sid, None)
+        else:
+            state.nrc78_remaining[sid] = count
+    if "fail_transfer_block" in msg:
+        raw_blk = msg["fail_transfer_block"]
+        state.fail_transfer_block = None if raw_blk is None else int(raw_blk) & 0xFF
+    if "ecu_corrupted" in msg and msg["ecu_corrupted"] is not None:
+        state.ecu_corrupted = bool(msg["ecu_corrupted"])
+    return {"ok": True, "cmd": "set_fault"}
+
+
+def _apply_dtcs_cmd(state: VirtualEcuState, msg: dict[str, Any]) -> dict[str, Any]:
+    if "confirmed" in msg and msg["confirmed"] is not None:
+        state.obd_confirmed_dtcs = [int(x) & 0xFFFF for x in msg["confirmed"]]
+    if "pending" in msg and msg["pending"] is not None:
+        state.obd_pending_dtcs = [int(x) & 0xFFFF for x in msg["pending"]]
+    if "permanent" in msg and msg["permanent"] is not None:
+        state.obd_permanent_dtcs = [int(x) & 0xFFFF for x in msg["permanent"]]
+    if "uds" in msg and msg["uds"] is not None:
+        state.uds_dtcs = [(int(pair[0]) & 0xFFFFFF, int(pair[1]) & 0xFF) for pair in msg["uds"]]
+    if "ssm_active" in msg and msg["ssm_active"] is not None:
+        state.ssm_dtc_active = bool(msg["ssm_active"])
+    if "freeze_frame_dtc" in msg:
+        ff = msg["freeze_frame_dtc"]
+        state.obd_freeze_frame_dtc = None if ff is None else int(ff) & 0xFFFF
+    return {"ok": True, "cmd": "set_dtcs"}
+
 
 class VirtualEcuCore:
     """Toolkit-free, stdlib-only VirtualECU simulator state machine."""
@@ -218,6 +270,22 @@ class VirtualEcuCore:
             return b""
         resp_payload = handle_ssm_payload(self.state, payload)
         return encode_ssm_kline_packet(resp_payload, dst=SSM_TESTER_SRC, src=SSM_ECU_DST)
+
+    def handle_control(self, cmd: str, msg: dict[str, Any]) -> dict[str, Any] | None:
+        """Handle VirtualEcuCore-specific control commands, returning None if unhandled."""
+        if cmd == "set_vbat":
+            self.state.vbat_v = float(msg["voltage"])
+            return {"ok": True, "vbat_v": self.state.vbat_v}
+        if cmd == "set_telemetry":
+            return _apply_telemetry_cmd(self.state, msg)
+        if cmd == "set_fault":
+            return _apply_fault_cmd(self.state, msg)
+        if cmd == "set_dtcs":
+            return _apply_dtcs_cmd(self.state, msg)
+        if cmd == "clear_tx_log":
+            self.state.tx_log.clear()
+            return {"ok": True, "cmd": "clear_tx_log"}
+        return None
 
     def snapshot(self) -> dict[str, Any]:
         """Return a JSON-serializable summary of current VirtualECU state."""

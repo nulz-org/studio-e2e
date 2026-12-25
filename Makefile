@@ -5,6 +5,11 @@ STUDIO_DIR ?= ../studio
 STUDIO_QT_ENV ?= $(STUDIO_DIR)/tmp/qt-test-env
 STUDIO_PYTHON ?=
 STUDIO_PYTHON_ARGS := $(if $(strip $(STUDIO_PYTHON)),--studio-python "$(STUDIO_PYTHON)",)
+VQ_DIR ?= ../vq
+PLUGIN_ZIP ?=
+PLUGIN_PATH ?=
+PLUGIN_ZIP_ARGS := $(if $(strip $(PLUGIN_ZIP)),--plugin-zip "$(PLUGIN_ZIP)",)
+PLUGIN_PATH_ARGS := $(if $(strip $(PLUGIN_PATH)),--plugin-path "$(PLUGIN_PATH)",)
 QPA_PLATFORM ?= offscreen
 ARTIFACTS_DIR ?= artifacts
 VISUAL_MODE ?= auto
@@ -13,7 +18,7 @@ VISUAL_REPORT_DIR ?= $(ARTIFACTS_DIR)/visual-report
 DOCKER_VISUAL_IMAGE ?= nulz-studio-e2e-visual:local
 DOCKER_PLATFORM ?= linux/amd64
 
-.PHONY: help sync check static-check lint format-check typecheck typecheck-bridge typecheck-lab-plugins check-deps check-deadcode check-file-limits check-shell check-workflows check-toml hooks-install test-unit test-e2e test-visual docker-visual-build docker-visual-test docker-visual-update-goldens test-all clean
+.PHONY: help sync check static-check lint format-check typecheck typecheck-bridge typecheck-lab-plugins check-deps check-deadcode check-file-limits check-shell check-workflows check-toml hooks-install test-unit test-e2e test-plugin-conformance test-plugin-vq test-plugins test-visual docker-visual-build docker-visual-test docker-visual-update-goldens test-all clean
 
 help:
 	@echo "nulz studio E2E targets:"
@@ -33,6 +38,9 @@ help:
 	@echo "  make hooks-install      Install local pre-commit hooks from .pre-commit-config.yaml"
 	@echo "  make test-unit          Run unit and contract tests under tests/"
 	@echo "  make test-e2e           Run live out-of-process E2E suites under suites/"
+	@echo "  make test-plugin-conformance Run universal plugin conformance suite under plugin_suites/_conformance/"
+	@echo "  make test-plugin-vq     Run deep nulz.vq plugin regression suite under plugin_suites/vq/"
+	@echo "  make test-plugins       Run all plugin conformance and ecosystem suites under plugin_suites/"
 	@echo "  make test-visual        Run visual regression suite"
 	@echo "  make test-all           Run check, typecheck-bridge, typecheck-lab-plugins, test-unit, and test-e2e"
 
@@ -101,6 +109,36 @@ test-e2e:
 	$(UV_RUN) pytest -q suites \
 		--studio-dir "$(STUDIO_DIR)" \
 		$(STUDIO_PYTHON_ARGS) \
+		--qpa-platform "$(QPA_PLATFORM)" \
+		--artifacts-dir "$(ARTIFACTS_DIR)"
+
+test-plugin-conformance:
+	$(UV_RUN) pytest -q plugin_suites/_conformance \
+		--studio-dir "$(STUDIO_DIR)" \
+		$(STUDIO_PYTHON_ARGS) \
+		--vq-dir "$(VQ_DIR)" \
+		$(PLUGIN_ZIP_ARGS) \
+		$(PLUGIN_PATH_ARGS) \
+		--qpa-platform "$(QPA_PLATFORM)" \
+		--artifacts-dir "$(ARTIFACTS_DIR)"
+
+test-plugin-vq:
+	$(UV_RUN) pytest -q plugin_suites/vq \
+		--studio-dir "$(STUDIO_DIR)" \
+		$(STUDIO_PYTHON_ARGS) \
+		--vq-dir "$(VQ_DIR)" \
+		$(PLUGIN_ZIP_ARGS) \
+		$(PLUGIN_PATH_ARGS) \
+		--qpa-platform "$(QPA_PLATFORM)" \
+		--artifacts-dir "$(ARTIFACTS_DIR)"
+
+test-plugins:
+	$(UV_RUN) pytest -q plugin_suites \
+		--studio-dir "$(STUDIO_DIR)" \
+		$(STUDIO_PYTHON_ARGS) \
+		--vq-dir "$(VQ_DIR)" \
+		$(PLUGIN_ZIP_ARGS) \
+		$(PLUGIN_PATH_ARGS) \
 		--qpa-platform "$(QPA_PLATFORM)" \
 		--artifacts-dir "$(ARTIFACTS_DIR)"
 

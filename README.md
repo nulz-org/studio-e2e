@@ -14,6 +14,7 @@ Tests launch `nulz studio` out of process against a source checkout or packaged 
 | `visual/` | Visual diff engine, HTML report generator, scenes, and Linux baselines (`goldens/`) |
 | `docker/` & `Dockerfile.e2e-visual` | Pinned Linux Docker environment for pixel-exact visual regression |
 | `suites/` | End-to-end UI, MCP, and visual regression suites |
+| `plugin_suites/` | Universal plugin conformance and `nulz.vq` ecosystem regression suites |
 | `tests/` | Unit and contract tests for the harness, bridge, and visual engine |
 
 ## Quick Start
@@ -31,10 +32,11 @@ Run individual targets as needed:
 make check
 make test-unit
 make test-e2e QPA_PLATFORM=offscreen
+make test-plugins VQ_DIR=../vq
 make test-visual VISUAL_MODE=sanity
 ```
 
-Override defaults with `STUDIO_DIR`, `STUDIO_PYTHON`, or `QPA_PLATFORM` (see [Makefile](Makefile)).
+Override defaults with `STUDIO_DIR`, `STUDIO_PYTHON`, `VQ_DIR`, `PLUGIN_ZIP`, `PLUGIN_PATH`, or `QPA_PLATFORM` (see [Makefile](Makefile)).
 
 ## Visual Regression
 

@@ -13,7 +13,10 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 def _parse_addr(addr: str) -> tuple[str, int]:
@@ -310,7 +313,7 @@ class VirtualEcuKlineLink:
 class VirtualEcuProcess:
     """Context manager launching ``python -m lab.virtual_ecu.server`` out of process."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         *,
         host: str = "127.0.0.1",
@@ -318,6 +321,8 @@ class VirtualEcuProcess:
         broadcast_hz: float = 20.0,
         startup_timeout_s: float = 10.0,
         repo_root: Path | None = None,
+        server_module: str = "lab.virtual_ecu.server",
+        extra_args: Sequence[str] = (),
     ) -> None:
         self.host = host
         self.requested_port = int(port)
@@ -326,6 +331,8 @@ class VirtualEcuProcess:
         self.repo_root = (
             Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
         )
+        self._server_module = str(server_module)
+        self._extra_args = tuple(str(arg) for arg in extra_args)
         self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
         self._proc: subprocess.Popen[str] | None = None
         self._bound_host: str = host
@@ -369,7 +376,7 @@ class VirtualEcuProcess:
         cmd = [
             sys.executable,
             "-m",
-            "lab.virtual_ecu.server",
+            self._server_module,
             "--host",
             self.host,
             "--port",
@@ -378,6 +385,7 @@ class VirtualEcuProcess:
             str(ready_file),
             "--broadcast-hz",
             str(self.broadcast_hz),
+            *self._extra_args,
         ]
         try:
             proc = subprocess.Popen(  # noqa: S603

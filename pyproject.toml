@@ -35,6 +35,9 @@ testpaths = ["tests", "suites"]
 addopts = "-ra"
 markers = [
     "e2e: out-of-process end-to-end UI and protocol tests against nulz studio",
+    "plugin: external plugin conformance and ecosystem regression tests",
+    "plugin_conformance: universal plugin install, capability, update, and uninstall conformance tests",
+    "plugin_vq: deep end-to-end regression suite for the nulz.vq plugin",
     "visual: QPainter visual regression and structural render sanity checks",
     "visual_hidpi: HiDPI 2x visual checks requiring a 3200x2000 virtual display under XCB",
     "windows_ui: Windows pywinauto UI Automation sanity checks",
@@ -149,6 +152,33 @@ ignore = [
     "SLF001",
     "T201",
 ]
+"plugin_suites/**/*.py" = [
+    "ANN",
+    "ARG",
+    "C901",
+    "E402",
+    "FBT001",
+    "FBT002",
+    "FBT003",
+    "N802",
+    "PLC0415",
+    "PLR0912",
+    "PLR0913",
+    "PLR0915",
+    "PLR0917",
+    "PT006",
+    "PT007",
+    "PT009",
+    "PT011",
+    "PT018",
+    "PT027",
+    "RUF043",
+    "S101",
+    "S603",
+    "S607",
+    "SLF001",
+    "T201",
+]
 "conftest.py" = [
     "ANN",
     "ARG",
@@ -172,7 +202,7 @@ extra-paths = [
 ]
 
 [tool.ty.src]
-include = ["harness", "visual", "lab", "plugins", "tests", "suites", "scripts", "conftest.py"]
+include = ["harness", "visual", "lab", "plugins", "tests", "suites", "plugin_suites", "scripts", "conftest.py"]
 exclude = ["scripts/vulture_whitelist.py"]
 
 [tool.ty.rules]
@@ -193,6 +223,7 @@ known_first_party = [
     "nulz_e2e_services_mock",
     "tests",
     "suites",
+    "plugin_suites",
     "scripts",
     "conftest",
 ]

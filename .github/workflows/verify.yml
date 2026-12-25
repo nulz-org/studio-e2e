@@ -54,3 +54,4 @@ jobs:
           tests/test_visual_engine.py
           tests/test_virtual_lab_unit.py
           tests/test_platform_stubs_unit.py
+          tests/test_plugin_suites_unit.py
