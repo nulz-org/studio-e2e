@@ -22,7 +22,7 @@ make test-unit STUDIO_DIR=../studio STUDIO_PYTHON=../studio/tmp/qt-test-env/bin/
 make test-e2e  STUDIO_DIR=../studio STUDIO_PYTHON=../studio/tmp/qt-test-env/bin/python QPA_PLATFORM=offscreen
 ```
 
-On Linux under Xvfb, run with `xvfb-run -a -s "-screen 0 1600x1000x24" make test-e2e QPA_PLATFORM=xcb`.
+On Linux under Xvfb, run with `xvfb-run -a -s "-screen 0 1600x1000x24" make test-e2e QPA_PLATFORM=xcb`. Under a `1600x1000x24` XCB screen, `test_visual_dark_2x_hidpi` (which requires a `3200x2000x24` virtual display) is auto-skipped in `sanity` mode, or can be excluded explicitly with `-m "not visual_hidpi"`.
 
 ## Visual Regression (Phase 3)
 
@@ -30,7 +30,7 @@ Visual regression renders stopped replay scenes across four display and theme pr
 
 - `dark_1x`: dark theme at 1x scale (`1600x1000x24` virtual display).
 - `day_1x`: light/day theme at 1x scale (`1600x1000x24` virtual display).
-- `dark_2x`: dark theme at `QT_SCALE_FACTOR=2` (`2880x1800x24` virtual display so a `1440x900` logical window fits without window-manager clipping).
+- `dark_2x`: dark theme at `QT_SCALE_FACTOR=2` (`3200x2000x24` virtual display so a `1440x900` logical / `2880x1800` physical window fits with window-manager frame headroom and no clipping).
 - `dark_ui_scale_125`: dark theme at 125% UI scale (`1600x1000x24` virtual display).
 
 ### Modes and Reports
@@ -50,12 +50,14 @@ make test-visual VISUAL_MODE=sanity
 
 ### Linux Docker Visual Runner
 
-`Dockerfile.e2e-visual` builds a pinned `ubuntu:24.04` image with `Xvfb`, `openbox`, `xdotool`, PySide6 6.11 XCB runtime libraries, `Liberation` and `DejaVu` fonts, and `docker/local.conf` (grayscale antialiasing with `rgba=none`, `lcdfilter=lcdnone`, and explicit family aliases) installed at `/etc/fonts/local.conf`.
+`Dockerfile.e2e-visual` builds a pinned `ubuntu:24.04` image (`DOCKER_PLATFORM=linux/amd64`, matching the `x86_64-manylinux_2_34` wheels in `studio/nulz/requirements-qt-test-linux.lock`) with `Xvfb`, `openbox`, `xdotool`, PySide6 6.11 XCB runtime libraries, `Liberation` and `DejaVu` fonts, a pre-baked `studio-e2e` virtual environment at `/opt/nulz-e2e-venv`, and `docker/local.conf` (grayscale antialiasing with `rgba=none`, `lcdfilter=lcdnone`, and explicit family aliases) installed at `/etc/fonts/local.conf`.
+
+The Makefile runs container targets as the invoking host user (`--user "$(id -u):$(id -g)" -e HOME=/tmp`) so generated artifacts under `artifacts/visual-docker` and refreshed baselines under `visual/goldens` are owned by the host user instead of `root`. The runner also prepares writable `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, and `XDG_RUNTIME_DIR` directories under `/tmp` so arbitrary UIDs absent from `/etc/passwd` work cleanly.
 
 Inside the container, `docker/run-visual.sh` executes two display phases:
 
-1. `:99` (`1600x1000x24`, 96 DPI): runs `suites/test_visual_regression.py -k "not dark_2x"` and `suites/test_docks_and_dnd.py -k "xvfb_xdotool"`.
-2. `:100` (`2880x1800x24`, 96 DPI): runs `suites/test_visual_regression.py -k "dark_2x"`.
+1. `:99` (`1600x1000x24`, 96 DPI): clears any stale `visual-report` output and runs `suites/test_visual_regression.py -m "not visual_hidpi"` followed by `suites/test_docks_and_dnd.py -m "xvfb_xdotool"`.
+2. `:100` (`3200x2000x24`, 96 DPI): runs `suites/test_visual_regression.py -m "visual_hidpi" --visual-append-report`.
 
 Build the image, refresh goldens, and verify comparisons with:
 
@@ -65,4 +67,4 @@ make docker-visual-update-goldens
 make docker-visual-test
 ```
 
-Pass `STUDIO_DIR=/path/to/studio` or `DOCKER_VISUAL_IMAGE=tag` to override defaults.
+Pass `STUDIO_DIR=/path/to/studio`, `DOCKER_VISUAL_IMAGE=tag`, or `DOCKER_PLATFORM=linux/amd64` to override defaults.

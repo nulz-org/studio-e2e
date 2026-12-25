@@ -9,6 +9,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import numpy as np
 from PIL import Image, ImageDraw
 
 from visual import (
@@ -292,6 +293,7 @@ def test_deterministic_replay_csv(tmp_path: Path) -> None:
 def test_workspace_settings_and_golden_manifest(tmp_path: Path) -> None:
     assert VISUAL_STUDIO_VERSION == "0.0.0-e2e"
     assert set(VISUAL_PROFILES) == {"dark_1x", "day_1x", "dark_2x", "dark_ui_scale_125"}
+    assert VISUAL_PROFILES["dark_2x"].xvfb_geometry == "3200x2000x24"
     assert "shell.clock.group" in DYNAMIC_MASK_E2E_IDS
 
     ws = build_visual_workspace()
@@ -313,17 +315,21 @@ def test_workspace_settings_and_golden_manifest(tmp_path: Path) -> None:
         "vis-table",
     }
 
-    # Verify widgets are disjoint and fit inside 28 x 15 grid.
+    # Verify widgets are disjoint and fill the 28 x 26 grid.
     occupied: set[tuple[int, int]] = set()
     for widget in widgets:
         x, y, w, h = widget["x"], widget["y"], widget["w"], widget["h"]
         assert x >= 0 and y >= 0 and w > 0 and h > 0
         assert x + w <= 28
-        assert y + h <= 15
+        assert y + h <= 26
         for gx in range(x, x + w):
             for gy in range(y, y + h):
                 assert (gx, gy) not in occupied
                 occupied.add((gx, gy))
+    assert max(w["y"] + w["h"] for w in widgets) == 26
+    rpm_widget = next(w for w in widgets if w["id"] == "vis-rpm")
+    assert rpm_widget["options"]["min"] == 0
+    assert rpm_widget["options"]["max"] == 8000
 
     # Mutating returned workspace must not affect subsequent calls.
     ws["tabs"][0]["name"] = "Mutated"
@@ -388,6 +394,89 @@ def test_write_index_report_merges_across_phases(tmp_path: Path) -> None:
     assert "Total scenes: 2" in index_html
 
 
+def test_compare_fully_masked_fails() -> None:
+    expected = Image.new("RGB", (64, 48), (10, 10, 10))
+    actual = Image.new("RGB", (64, 48), (250, 250, 250))
+    full_mask = MaskRect(x=0, y=0, w=64, h=48, label="full")
+
+    result, _, _ = compare_images(expected, actual, masks=(full_mask,))
+
+    assert result.passed is False
+    assert result.ssim == 0.0
+    assert result.changed_pixel_ratio == 0.0
+    assert result.unmasked_pixels == 0
+    assert "masked" in result.reason.lower()
+
+
+def test_compare_partial_mask_does_not_inflate_ssim() -> None:
+    expected = Image.new("RGB", (64, 64), (100, 100, 100))
+    draw_exp = ImageDraw.Draw(expected)
+    for x in range(0, 20, 4):
+        draw_exp.rectangle([x, 0, x + 1, 19], fill=(20, 20, 20))
+        draw_exp.rectangle([x + 2, 0, x + 3, 19], fill=(200, 200, 200))
+
+    actual = expected.copy()
+    ImageDraw.Draw(actual).rectangle([0, 0, 19, 19], fill=(120, 120, 120))
+
+    # Mask ~90% of the 64x64 frame, leaving only the 20x20 top-left corner unmasked.
+    masks = (
+        MaskRect(x=20, y=0, w=44, h=64, label="right"),
+        MaskRect(x=0, y=20, w=20, h=44, label="bottom"),
+    )
+    result, _, _ = compare_images(expected, actual, masks=masks)
+
+    assert result.passed is False
+    assert result.unmasked_pixels == 20 * 20
+    assert result.ssim < 0.85
+
+
+def test_default_thresholds_catch_60x60_defect_on_1440x900() -> None:
+    yy, xx = np.indices((900, 1440))
+    base = np.empty((900, 1440, 3), dtype=np.uint8)
+    base[..., 0] = (xx * 3 + yy * 5) % 256
+    base[..., 1] = (xx * 7 + yy * 2) % 256
+    base[..., 2] = (xx * 11 + yy * 3) % 256
+    mutated = base.copy()
+    patch = mutated[420:480, 690:750]
+    mutated[420:480, 690:750] = np.where(patch < 128, 255, 0).astype(np.uint8)
+
+    thresholds = CompareThresholds()
+    result, _, _ = compare_images(
+        Image.fromarray(base, mode="RGB"),
+        Image.fromarray(mutated, mode="RGB"),
+        thresholds=thresholds,
+    )
+
+    assert result.passed is False
+    assert result.changed_pixel_ratio > thresholds.max_changed_ratio
+
+
+def test_write_index_report_without_scene_html_renders_plain_label(tmp_path: Path) -> None:
+    report_dir = tmp_path / "index-only"
+    img = _draw_textured_frame((20, 24, 34), (90, 180, 240))
+    stats = analyze_render_sanity(img)
+    entry = VisualReportEntry(
+        profile="dark_1x",
+        scene="main_replay_stopped",
+        status="passed",
+        dpr=1.0,
+        logical_size=(1440, 900),
+        render_stats=stats,
+        actual_image=img,
+    )
+
+    index_path = write_index_report(report_dir, [entry])
+
+    index_html = index_path.read_text(encoding="utf-8")
+    index_rows = json.loads((report_dir / "index.json").read_text(encoding="utf-8"))
+    assert len(index_rows) == 1
+    assert index_rows[0]["status"] == "passed"
+    assert index_rows[0]["rel_href"] == ""
+    assert '<div class="label">Passed</div><div class="value">1</div>' in index_html
+    assert "<span>dark_1x / main_replay_stopped</span>" in index_html
+    assert "report.html" not in index_html
+
+
 def test_docker_visual_files_are_valid_and_complete() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     dockerfile = (repo_root / "Dockerfile.e2e-visual").read_text(encoding="utf-8")
@@ -399,6 +488,10 @@ def test_docker_visual_files_are_valid_and_complete() -> None:
         "fonts-dejavu-core",
         "libxcb-cursor0",
         "libxkbcommon-x11-0",
+        "ENV PYTHON_VERSION=",
+        "UV_PROJECT_ENVIRONMENT=/opt/nulz-e2e-venv",
+        "uv sync --frozen --no-install-project",
+        "/tmp/.X11-unix",
         "NULZ_E2E_VISUAL_DOCKER=1",
         "/etc/fonts/local.conf",
     ):
@@ -414,7 +507,17 @@ def test_docker_visual_files_are_valid_and_complete() -> None:
     run_script = repo_root / "docker" / "run-visual.sh"
     script_text = run_script.read_text(encoding="utf-8")
     assert "1600x1000x24" in script_text
-    assert "2880x1800x24" in script_text
+    assert "3200x2000x24" in script_text
+    assert "2880x1800x24" not in script_text
+    for token in (
+        "window id #",
+        "wm_ready",
+        "visual_hidpi",
+        "--visual-append-report",
+        "--frozen",
+        "--no-sync",
+    ):
+        assert token in script_text, f"Missing {token!r} in docker/run-visual.sh"
     proc = subprocess.run(
         ["bash", "-n", str(run_script)],
         capture_output=True,
@@ -422,3 +525,7 @@ def test_docker_visual_files_are_valid_and_complete() -> None:
         check=False,
     )
     assert proc.returncode == 0, f"bash -n failed: {proc.stderr}"
+
+    makefile = (repo_root / "Makefile").read_text(encoding="utf-8")
+    for token in ("DOCKER_PLATFORM ?= linux/amd64", "--platform", "--user"):
+        assert token in makefile, f"Missing {token!r} in Makefile"

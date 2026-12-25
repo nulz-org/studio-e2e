@@ -6,6 +6,7 @@ VISUAL_MODE ?= auto
 VISUAL_GOLDENS_DIR ?= visual/goldens
 VISUAL_REPORT_DIR ?= $(ARTIFACTS_DIR)/visual-report
 DOCKER_VISUAL_IMAGE ?= nulz-studio-e2e-visual:local
+DOCKER_PLATFORM ?= linux/amd64
 
 .PHONY: sync lint format-check test-unit test-e2e test-visual docker-visual-build docker-visual-test docker-visual-update-goldens test-all clean
 
@@ -40,16 +41,22 @@ test-visual:
 		--visual-report-dir "$(VISUAL_REPORT_DIR)"
 
 docker-visual-build:
-	docker build -f Dockerfile.e2e-visual -t "$(DOCKER_VISUAL_IMAGE)" .
+	docker build --platform "$(DOCKER_PLATFORM)" -f Dockerfile.e2e-visual -t "$(DOCKER_VISUAL_IMAGE)" .
 
 docker-visual-test:
 	docker run --rm \
+		--platform "$(DOCKER_PLATFORM)" \
+		--user "$$(id -u):$$(id -g)" \
+		-e HOME=/tmp \
 		-v "$(abspath $(STUDIO_DIR)):/workspace/studio:ro" \
 		-v "$(CURDIR):/workspace/studio-e2e" \
 		"$(DOCKER_VISUAL_IMAGE)" --mode compare
 
 docker-visual-update-goldens:
 	docker run --rm \
+		--platform "$(DOCKER_PLATFORM)" \
+		--user "$$(id -u):$$(id -g)" \
+		-e HOME=/tmp \
 		-v "$(abspath $(STUDIO_DIR)):/workspace/studio:ro" \
 		-v "$(CURDIR):/workspace/studio-e2e" \
 		"$(DOCKER_VISUAL_IMAGE)" --mode update

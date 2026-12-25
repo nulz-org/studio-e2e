@@ -406,7 +406,11 @@ def write_scene_report(report_dir: Path, entry: VisualReportEntry) -> Path:
     return report_path
 
 
-def _serialize_index_row(entry: VisualReportEntry) -> dict[str, Any]:
+def _serialize_index_row(
+    entry: VisualReportEntry,
+    *,
+    has_report: bool = True,
+) -> dict[str, Any]:
     cmp_res = entry.comparison
     stats = entry.render_stats
     ssim_text = f"{cmp_res.ssim:.6f}" if cmp_res is not None else "-"
@@ -422,7 +426,7 @@ def _serialize_index_row(entry: VisualReportEntry) -> dict[str, Any]:
         "key": f"{entry.profile}/{entry.scene}",
         "profile": entry.profile,
         "scene": entry.scene,
-        "rel_href": quote(f"{_scene_dir_name(entry)}/report.html", safe="/"),
+        "rel_href": quote(f"{_scene_dir_name(entry)}/report.html", safe="/") if has_report else "",
         "status": entry.status,
         "ssim_text": ssim_text,
         "changed_text": changed_text,
@@ -459,7 +463,8 @@ def write_index_report(
             merged = {}
 
     for entry in entries:
-        row = _serialize_index_row(entry)
+        has_report = (report_dir / _scene_dir_name(entry) / "report.html").is_file()
+        row = _serialize_index_row(entry, has_report=has_report)
         merged[row["key"]] = row
 
     rows_data = list(merged.values())
@@ -477,10 +482,14 @@ def write_index_report(
 
     table_rows: list[str] = []
     for row in rows_data:
+        rel_href = str(row.get("rel_href") or "").strip()
+        label = f"{_esc(row['profile'])} / {_esc(row['scene'])}"
+        link_html = (
+            f'<a href="{_esc(rel_href)}">{label}</a>' if rel_href else f"<span>{label}</span>"
+        )
         table_rows.append(
             "<tr>"
-            f'<td><a href="{_esc(row["rel_href"])}">'
-            f"{_esc(row['profile'])} / {_esc(row['scene'])}</a></td>"
+            f"<td>{link_html}</td>"
             f"<td>{_badge_html(str(row['status']))}</td>"
             f'<td class="mono">{_esc(row["ssim_text"])}</td>'
             f'<td class="mono">{_esc(row["changed_text"])}</td>'

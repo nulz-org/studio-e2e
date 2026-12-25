@@ -16,9 +16,11 @@ from harness.fixtures import (
     studio_python,
     studio_session,
     visual_always_report,
+    visual_append_report,
     visual_goldens_dir,
     visual_mode,
     visual_report_dir,
+    visual_report_session_init,
 )
 
 __all__ = [
@@ -30,9 +32,11 @@ __all__ = [
     "studio_python",
     "studio_session",
     "visual_always_report",
+    "visual_append_report",
     "visual_goldens_dir",
     "visual_mode",
     "visual_report_dir",
+    "visual_report_session_init",
 ]
 
 

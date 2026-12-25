@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import shutil
 import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -115,6 +116,36 @@ def register_pytest_options(parser: pytest.Parser) -> None:
         default=False,
         help="Write HTML visual reports even when scenes pass or run in sanity mode.",
     )
+    group.addoption(
+        "--visual-append-report",
+        action="store_true",
+        default=False,
+        help=(
+            "Preserve existing entries in --visual-report-dir instead of resetting "
+            "once at session start."
+        ),
+    )
+
+
+def _resolve_visual_report_dir(config: pytest.Config) -> Path:
+    raw = config.getoption("--visual-report-dir")
+    if raw is not None and str(raw).strip():
+        return Path(raw).expanduser().resolve()
+    raw_artifacts = config.getoption("--artifacts-dir")
+    if raw_artifacts is not None and str(raw_artifacts).strip():
+        return (Path(raw_artifacts).expanduser().resolve() / "visual-report").resolve()
+    return (REPO_ROOT / "artifacts" / "visual-report").resolve()
+
+
+def _reset_visual_report_dir(report_dir: Path) -> None:
+    """Clear stale visual report outputs without touching unrelated files."""
+    for filename in ("index.json", "index.html"):
+        candidate = report_dir / filename
+        if candidate.is_file() or candidate.is_symlink():
+            candidate.unlink()
+    for child in report_dir.iterdir():
+        if child.is_dir() and not child.is_symlink() and (child / "report.html").is_file():
+            shutil.rmtree(child)
 
 
 @pytest.fixture
@@ -164,17 +195,29 @@ def visual_goldens_dir(request: pytest.FixtureRequest) -> Path:
     return Path(request.config.getoption("--visual-goldens-dir")).expanduser().resolve()
 
 
+@pytest.fixture(scope="session")
+def visual_append_report(request: pytest.FixtureRequest) -> bool:
+    return bool(request.config.getoption("--visual-append-report"))
+
+
+@pytest.fixture(scope="session")
+def visual_report_session_init(
+    request: pytest.FixtureRequest,
+    visual_append_report: bool,
+) -> Path:
+    report_dir = _resolve_visual_report_dir(request.config)
+    if not visual_append_report and report_dir.is_dir():
+        _reset_visual_report_dir(report_dir)
+    return report_dir
+
+
 @pytest.fixture
 def visual_report_dir(
     request: pytest.FixtureRequest,
-    artifacts_dir: Path | None,
+    visual_report_session_init: Path,
 ) -> Path:
-    raw = request.config.getoption("--visual-report-dir")
-    if raw is not None and str(raw).strip():
-        return Path(raw).expanduser().resolve()
-    if artifacts_dir is not None:
-        return (artifacts_dir / "visual-report").resolve()
-    return (REPO_ROOT / "artifacts" / "visual-report").resolve()
+    del visual_report_session_init
+    return _resolve_visual_report_dir(request.config)
 
 
 @pytest.fixture

@@ -5,6 +5,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
+import re
+import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -45,7 +48,28 @@ _CHROME_BAR_E2E_IDS: tuple[str, ...] = ("tabs.bar", "status.bar", "shell.toolbar
 _REPLAY_SEEK_TOLERANCE_S = 0.15
 _MIN_EDGE_DENSITY = 0.005
 _FULL_WINDOW_SIZE_TOLERANCE_FRAC = 0.05
-_CANVAS_SIZE_TOLERANCE_PX = 2
+_STRICT_WINDOW_SIZE_TOLERANCE_PX = 2
+_WINDOW_CAPTURE_TOLERANCE_PX = 2
+_XDPYINFO_DIMENSIONS_RE = re.compile(r"dimensions:\s+(\d+)x(\d+)\s+pixels")
+
+
+def _query_x11_screen_size() -> tuple[int, int] | None:
+    try:
+        proc = subprocess.run(
+            ["xdpyinfo"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    match = _XDPYINFO_DIMENSIONS_RE.search(proc.stdout)
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
 
 
 def _parse_mcp_json(result: dict[str, Any]) -> dict[str, Any]:
@@ -186,33 +210,45 @@ def _logical_size_and_assert_dimensions(
     actual_img: Image.Image,
     locator: dict[str, Any] | None,
     dpr: float,
+    *,
+    visual_mode: str,
 ) -> tuple[int, int]:
-    if locator is None:
-        logical_size = (profile.window_width, profile.window_height)
-        expected_w = round(profile.window_width * dpr)
-        expected_h = round(profile.window_height * dpr)
-        tol_w = max(2, round(expected_w * _FULL_WINDOW_SIZE_TOLERANCE_FRAC))
-        tol_h = max(2, round(expected_h * _FULL_WINDOW_SIZE_TOLERANCE_FRAC))
-        assert abs(actual_img.width - expected_w) <= tol_w, (
-            f"{profile.name}/{scene}: width {actual_img.width} outside expected "
-            f"{expected_w} +/- {tol_w} (dpr={dpr})"
-        )
-        assert abs(actual_img.height - expected_h) <= tol_h, (
-            f"{profile.name}/{scene}: height {actual_img.height} outside expected "
-            f"{expected_h} +/- {tol_h} (dpr={dpr})"
-        )
-        return logical_size
-
-    geom = client.get_widget_info(locator)["geometry"]
+    target_locator = _WINDOW_ROOT_LOCATOR if locator is None else locator
+    geom = client.get_widget_info(target_locator)["geometry"]
     logical_w = int(geom["w"])
     logical_h = int(geom["h"])
+
+    if locator is None:
+        if visual_mode in ("compare", "update"):
+            tol_w = _STRICT_WINDOW_SIZE_TOLERANCE_PX
+            tol_h = _STRICT_WINDOW_SIZE_TOLERANCE_PX
+        else:
+            tol_w = max(
+                _STRICT_WINDOW_SIZE_TOLERANCE_PX,
+                round(profile.window_width * _FULL_WINDOW_SIZE_TOLERANCE_FRAC),
+            )
+            tol_h = max(
+                _STRICT_WINDOW_SIZE_TOLERANCE_PX,
+                round(profile.window_height * _FULL_WINDOW_SIZE_TOLERANCE_FRAC),
+            )
+        assert abs(logical_w - profile.window_width) <= tol_w, (
+            f"{profile.name}/{scene}: logical width {logical_w} outside expected "
+            f"{profile.window_width} +/- {tol_w} (mode={visual_mode})"
+        )
+        assert abs(logical_h - profile.window_height) <= tol_h, (
+            f"{profile.name}/{scene}: logical height {logical_h} outside expected "
+            f"{profile.window_height} +/- {tol_h} (mode={visual_mode})"
+        )
+
     expected_w = round(logical_w * dpr)
     expected_h = round(logical_h * dpr)
-    assert abs(actual_img.width - expected_w) <= _CANVAS_SIZE_TOLERANCE_PX, (
-        f"{profile.name}/{scene}: width {actual_img.width} != expected {expected_w} (dpr={dpr})"
+    assert abs(actual_img.width - expected_w) <= _WINDOW_CAPTURE_TOLERANCE_PX, (
+        f"{profile.name}/{scene}: width {actual_img.width} != expected {expected_w} "
+        f"(logical_w={logical_w}, dpr={dpr})"
     )
-    assert abs(actual_img.height - expected_h) <= _CANVAS_SIZE_TOLERANCE_PX, (
-        f"{profile.name}/{scene}: height {actual_img.height} != expected {expected_h} (dpr={dpr})"
+    assert abs(actual_img.height - expected_h) <= _WINDOW_CAPTURE_TOLERANCE_PX, (
+        f"{profile.name}/{scene}: height {actual_img.height} != expected {expected_h} "
+        f"(logical_h={logical_h}, dpr={dpr})"
     )
     return (logical_w, logical_h)
 
@@ -268,14 +304,21 @@ def _evaluate_scene(
     goldens_dir: Path,
     report_dir: Path,
     visual_always_report: bool,
-    written_entries: list[VisualReportEntry],
+    recorded_entries: list[VisualReportEntry],
+    failures: list[str] | None = None,
 ) -> tuple[Any, Image.Image, list[MaskRect], float]:
     png_bytes, shot = _capture_png(client, locator=locator)
     dpr = float(shot.get("dpr") or 1.0)
     actual_img = load_rgb_image(png_bytes)
 
     logical_size = _logical_size_and_assert_dimensions(
-        client, profile, scene, actual_img, locator, dpr
+        client,
+        profile,
+        scene,
+        actual_img,
+        locator,
+        dpr,
+        visual_mode=visual_mode,
     )
     stats = analyze_render_sanity(actual_img)
     assert stats.non_uniform is True, (
@@ -299,9 +342,9 @@ def _evaluate_scene(
             render_stats=stats,
             actual_image=actual_img,
         )
+        recorded_entries.append(entry)
         if visual_always_report:
             write_scene_report(report_dir, entry)
-            written_entries.append(entry)
         return stats, actual_img, masks, dpr
 
     if visual_mode == "update":
@@ -322,18 +365,37 @@ def _evaluate_scene(
             render_stats=stats,
             actual_image=actual_img,
         )
+        recorded_entries.append(entry)
         if visual_always_report:
             write_scene_report(report_dir, entry)
-            written_entries.append(entry)
         return stats, actual_img, masks, dpr
 
     if visual_mode != "compare":
         raise AssertionError(f"Unsupported visual_mode: {visual_mode!r}")
 
-    assert target_golden.is_file(), (
-        f"Missing golden image {target_golden} for {profile.name}/{scene}. "
-        "Run `make docker-visual-update-goldens` to generate reference baselines."
-    )
+    if not target_golden.is_file():
+        msg = (
+            f"Missing golden image {target_golden} for {profile.name}/{scene}. "
+            "Run `make docker-visual-update-goldens` to generate reference baselines."
+        )
+        entry = VisualReportEntry(
+            profile=profile.name,
+            scene=scene,
+            status="failed",
+            dpr=dpr,
+            logical_size=logical_size,
+            render_stats=stats,
+            actual_image=actual_img,
+            notes=msg,
+        )
+        recorded_entries.append(entry)
+        if visual_always_report:
+            write_scene_report(report_dir, entry)
+        if failures is None:
+            raise AssertionError(msg)
+        failures.append(msg)
+        return stats, actual_img, masks, dpr
+
     golden_img = load_rgb_image(target_golden)
     result, diff_img, masked_img = compare_images(
         golden_img,
@@ -354,15 +416,19 @@ def _evaluate_scene(
         diff_image=diff_img,
         masked_image=masked_img,
     )
+    recorded_entries.append(entry)
     report_file: Path | None = None
     if not result.passed or visual_always_report:
         report_file = write_scene_report(report_dir, entry)
-        written_entries.append(entry)
-    assert result.passed, (
-        f"Visual diff failed for {profile.name}/{scene}: "
-        f"ssim={result.ssim:.6f}, changed_pixel_ratio={result.changed_pixel_ratio:.6f}, "
-        f"changed_pixels={result.changed_pixels}, report={report_file}"
-    )
+    if not result.passed:
+        msg = (
+            f"Visual diff failed for {profile.name}/{scene}: "
+            f"ssim={result.ssim:.6f}, changed_pixel_ratio={result.changed_pixel_ratio:.6f}, "
+            f"changed_pixels={result.changed_pixels}, report={report_file}"
+        )
+        if failures is None:
+            raise AssertionError(msg)
+        failures.append(msg)
     return stats, actual_img, masks, dpr
 
 
@@ -399,9 +465,9 @@ def _pick_unmasked_block(
     )
 
 
-def _flush_index_report(report_dir: Path, written_entries: list[VisualReportEntry]) -> None:
-    if written_entries:
-        write_index_report(report_dir, written_entries)
+def _flush_index_report(report_dir: Path, recorded_entries: list[VisualReportEntry]) -> None:
+    if recorded_entries:
+        write_index_report(report_dir, recorded_entries)
 
 
 def test_visual_dark_1x_and_day_1x_baselines(
@@ -415,7 +481,8 @@ def test_visual_dark_1x_and_day_1x_baselines(
     replay_csv = tmp_path / "deterministic_replay.csv"
     build_deterministic_replay_csv(replay_csv)
 
-    written_entries: list[VisualReportEntry] = []
+    recorded_entries: list[VisualReportEntry] = []
+    failures: list[str] = []
     main_stats: dict[str, Any] = {}
     canvas_stats: dict[str, Any] = {}
 
@@ -423,63 +490,68 @@ def test_visual_dark_1x_and_day_1x_baselines(
         for profile_name in ("dark_1x", "day_1x"):
             profile = VISUAL_PROFILES[profile_name]
             session = _launch_visual_profile(studio_launcher, profile, replay_csv)
-
-            stats_main, img_main, masks_main, _ = _evaluate_scene(
-                client=session.client,
-                profile=profile,
-                scene="main_replay_stopped",
-                locator=None,
-                visual_mode=visual_mode,
-                goldens_dir=visual_goldens_dir,
-                report_dir=visual_report_dir,
-                visual_always_report=visual_always_report,
-                written_entries=written_entries,
-            )
-            main_stats[profile_name] = stats_main
-
-            if profile_name == "dark_1x":
-                cap2_bytes, _ = _capture_png(session.client, locator=None)
-                cap2_img = load_rgb_image(cap2_bytes)
-                det_result, _, _ = compare_images(
-                    img_main,
-                    cap2_img,
-                    masks=masks_main,
-                    thresholds=CompareThresholds(),
+            try:
+                stats_main, img_main, masks_main, _ = _evaluate_scene(
+                    client=session.client,
+                    profile=profile,
+                    scene="main_replay_stopped",
+                    locator=None,
+                    visual_mode=visual_mode,
+                    goldens_dir=visual_goldens_dir,
+                    report_dir=visual_report_dir,
+                    visual_always_report=visual_always_report,
+                    recorded_entries=recorded_entries,
+                    failures=failures,
                 )
-                assert det_result.passed is True, f"Determinism check failed: {det_result!r}"
-                assert det_result.ssim >= 0.999, (
-                    f"Expected ssim >= 0.999, got {det_result.ssim:.6f}"
-                )
-                assert det_result.changed_pixel_ratio <= 0.001, (
-                    "Expected changed_pixel_ratio <= 0.001, "
-                    f"got {det_result.changed_pixel_ratio:.6f}"
-                )
+                main_stats[profile_name] = stats_main
 
-            stats_canvas, _, _, _ = _evaluate_scene(
-                client=session.client,
-                profile=profile,
-                scene="workspace_canvas",
-                locator=_CANVAS_LOCATOR,
-                visual_mode=visual_mode,
-                goldens_dir=visual_goldens_dir,
-                report_dir=visual_report_dir,
-                visual_always_report=visual_always_report,
-                written_entries=written_entries,
-            )
-            canvas_stats[profile_name] = stats_canvas
+                if profile_name == "dark_1x":
+                    cap2_bytes, _ = _capture_png(session.client, locator=None)
+                    cap2_img = load_rgb_image(cap2_bytes)
+                    det_result, _, _ = compare_images(
+                        img_main,
+                        cap2_img,
+                        masks=masks_main,
+                        thresholds=CompareThresholds(),
+                    )
+                    assert det_result.passed is True, f"Determinism check failed: {det_result!r}"
+                    assert det_result.ssim >= 0.999, (
+                        f"Expected ssim >= 0.999, got {det_result.ssim:.6f}"
+                    )
+                    assert det_result.changed_pixel_ratio <= 0.001, (
+                        "Expected changed_pixel_ratio <= 0.001, "
+                        f"got {det_result.changed_pixel_ratio:.6f}"
+                    )
 
-            _ensure_channels_dock_open(session.client)
-            _evaluate_scene(
-                client=session.client,
-                profile=profile,
-                scene="channels_dock_open",
-                locator=None,
-                visual_mode=visual_mode,
-                goldens_dir=visual_goldens_dir,
-                report_dir=visual_report_dir,
-                visual_always_report=visual_always_report,
-                written_entries=written_entries,
-            )
+                stats_canvas, _, _, _ = _evaluate_scene(
+                    client=session.client,
+                    profile=profile,
+                    scene="workspace_canvas",
+                    locator=_CANVAS_LOCATOR,
+                    visual_mode=visual_mode,
+                    goldens_dir=visual_goldens_dir,
+                    report_dir=visual_report_dir,
+                    visual_always_report=visual_always_report,
+                    recorded_entries=recorded_entries,
+                    failures=failures,
+                )
+                canvas_stats[profile_name] = stats_canvas
+
+                _ensure_channels_dock_open(session.client)
+                _evaluate_scene(
+                    client=session.client,
+                    profile=profile,
+                    scene="channels_dock_open",
+                    locator=None,
+                    visual_mode=visual_mode,
+                    goldens_dir=visual_goldens_dir,
+                    report_dir=visual_report_dir,
+                    visual_always_report=visual_always_report,
+                    recorded_entries=recorded_entries,
+                    failures=failures,
+                )
+            finally:
+                session.stop(force=True)
 
         assert (main_stats["day_1x"].mean_luma - main_stats["dark_1x"].mean_luma) > 35.0, (
             f"day_1x main_replay_stopped mean_luma ({main_stats['day_1x'].mean_luma:.2f}) "
@@ -489,24 +561,42 @@ def test_visual_dark_1x_and_day_1x_baselines(
             f"day_1x workspace_canvas mean_luma ({canvas_stats['day_1x'].mean_luma:.2f}) "
             f"not substantially brighter than dark_1x ({canvas_stats['dark_1x'].mean_luma:.2f})"
         )
+        assert not failures, "\n".join(failures)
     finally:
-        _flush_index_report(visual_report_dir, written_entries)
+        _flush_index_report(visual_report_dir, recorded_entries)
 
 
+@pytest.mark.visual_hidpi
 def test_visual_dark_2x_hidpi(
     studio_launcher: Callable[..., StudioSession],
+    qpa_platform: str | None,
     visual_mode: str,
     visual_goldens_dir: Path,
     visual_report_dir: Path,
     visual_always_report: bool,
     tmp_path: Path,
 ) -> None:
+    profile = VISUAL_PROFILES["dark_2x"]
+    is_x11_backend = qpa_platform == "xcb" or (
+        qpa_platform is None and bool(os.environ.get("DISPLAY"))
+    )
+    if visual_mode == "sanity" and is_x11_backend:
+        screen_size = _query_x11_screen_size()
+        required_w = profile.window_width * profile.qt_scale_factor
+        required_h = profile.window_height * profile.qt_scale_factor
+        if screen_size is not None and (screen_size[0] < required_w or screen_size[1] < required_h):
+            pytest.skip(
+                f"X11 screen {screen_size[0]}x{screen_size[1]} is smaller than required HiDPI "
+                f"window {required_w}x{required_h}; run with 3200x2000x24 Xvfb geometry or "
+                '-m "not visual_hidpi".'
+            )
+
     replay_csv = tmp_path / "deterministic_replay.csv"
     build_deterministic_replay_csv(replay_csv)
 
-    profile = VISUAL_PROFILES["dark_2x"]
     session = _launch_visual_profile(studio_launcher, profile, replay_csv)
-    written_entries: list[VisualReportEntry] = []
+    recorded_entries: list[VisualReportEntry] = []
+    failures: list[str] = []
 
     try:
         state = session.client.get_state()
@@ -522,11 +612,28 @@ def test_visual_dark_2x_hidpi(
             goldens_dir=visual_goldens_dir,
             report_dir=visual_report_dir,
             visual_always_report=visual_always_report,
-            written_entries=written_entries,
+            recorded_entries=recorded_entries,
+            failures=failures,
         )
         assert shot_dpr >= 2.0, f"Expected HiDPI screenshot dpr >= 2.0, got {shot_dpr!r}"
-        assert img_main.width >= round(profile.window_width * shot_dpr * 0.95)
-        assert img_main.height >= round(profile.window_height * shot_dpr * 0.95)
+        if visual_mode in ("compare", "update"):
+            expected_w = round(profile.window_width * shot_dpr)
+            expected_h = round(profile.window_height * shot_dpr)
+            strict_px_tol = max(
+                _STRICT_WINDOW_SIZE_TOLERANCE_PX,
+                round(_STRICT_WINDOW_SIZE_TOLERANCE_PX * shot_dpr),
+            )
+            assert abs(img_main.width - expected_w) <= strict_px_tol, (
+                f"Expected HiDPI width {expected_w} +/- {strict_px_tol}, "
+                f"got {img_main.width} (dpr={shot_dpr})"
+            )
+            assert abs(img_main.height - expected_h) <= strict_px_tol, (
+                f"Expected HiDPI height {expected_h} +/- {strict_px_tol}, "
+                f"got {img_main.height} (dpr={shot_dpr})"
+            )
+        else:
+            assert img_main.width >= round(profile.window_width * shot_dpr * 0.95)
+            assert img_main.height >= round(profile.window_height * shot_dpr * 0.95)
 
         _evaluate_scene(
             client=session.client,
@@ -537,10 +644,12 @@ def test_visual_dark_2x_hidpi(
             goldens_dir=visual_goldens_dir,
             report_dir=visual_report_dir,
             visual_always_report=visual_always_report,
-            written_entries=written_entries,
+            recorded_entries=recorded_entries,
+            failures=failures,
         )
+        assert not failures, "\n".join(failures)
     finally:
-        _flush_index_report(visual_report_dir, written_entries)
+        _flush_index_report(visual_report_dir, recorded_entries)
 
 
 def test_visual_ui_scale_125(
@@ -558,17 +667,22 @@ def test_visual_ui_scale_125(
     scaled_profile = VISUAL_PROFILES["dark_ui_scale_125"]
 
     base_session = _launch_visual_profile(studio_launcher, base_profile, replay_csv)
+    try:
+        base_heights = {
+            eid: int(base_session.client.get_widget_info({"e2e_id": eid})["geometry"]["h"])
+            for eid in _CHROME_BAR_E2E_IDS
+        }
+    finally:
+        base_session.stop(force=True)
+
+    recorded_entries: list[VisualReportEntry] = []
+    failures: list[str] = []
     scaled_session = _launch_visual_profile(studio_launcher, scaled_profile, replay_csv)
-    written_entries: list[VisualReportEntry] = []
 
     try:
         scaled_state = scaled_session.client.get_state()
         assert scaled_state.get("ui_scale") == pytest.approx(1.25, abs=0.01)
 
-        base_heights = {
-            eid: int(base_session.client.get_widget_info({"e2e_id": eid})["geometry"]["h"])
-            for eid in _CHROME_BAR_E2E_IDS
-        }
         scaled_heights = {
             eid: int(scaled_session.client.get_widget_info({"e2e_id": eid})["geometry"]["h"])
             for eid in _CHROME_BAR_E2E_IDS
@@ -593,7 +707,8 @@ def test_visual_ui_scale_125(
             goldens_dir=visual_goldens_dir,
             report_dir=visual_report_dir,
             visual_always_report=visual_always_report,
-            written_entries=written_entries,
+            recorded_entries=recorded_entries,
+            failures=failures,
         )
         _evaluate_scene(
             client=scaled_session.client,
@@ -604,10 +719,13 @@ def test_visual_ui_scale_125(
             goldens_dir=visual_goldens_dir,
             report_dir=visual_report_dir,
             visual_always_report=visual_always_report,
-            written_entries=written_entries,
+            recorded_entries=recorded_entries,
+            failures=failures,
         )
+        assert not failures, "\n".join(failures)
     finally:
-        _flush_index_report(visual_report_dir, written_entries)
+        scaled_session.stop(force=True)
+        _flush_index_report(visual_report_dir, recorded_entries)
 
 
 def test_visual_compare_and_html_diff_report_end_to_end(
@@ -646,7 +764,7 @@ def test_visual_compare_and_html_diff_report_end_to_end(
     assert pass_result.passed is True, f"Live canvas re-capture failed: {pass_result!r}"
     assert pass_result.ssim >= 0.999
 
-    block_size = 100
+    block_size = 60
     x0, y0 = _pick_unmasked_block(golden_img.width, golden_img.height, masks, block_size=block_size)
     arr = np.asarray(golden_img, dtype=np.uint8).copy()
     patch = arr[y0 : y0 + block_size, x0 : x0 + block_size]

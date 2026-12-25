@@ -6,6 +6,7 @@ FROM ubuntu:24.04
 ARG PYTHON_VERSION=3.11
 
 ENV DEBIAN_FRONTEND=noninteractive
+ENV PYTHON_VERSION=${PYTHON_VERSION}
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -48,14 +49,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     x11-utils \
     xdotool \
     xvfb \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /tmp/.X11-unix \
+    && chmod 1777 /tmp/.X11-unix
 
 COPY --from=uv_bin /uv /uvx /usr/local/bin/
 
 ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python \
+    UV_PROJECT_ENVIRONMENT=/opt/nulz-e2e-venv \
     UV_CACHE_DIR=/tmp/uv-cache
 
 RUN uv python install "${PYTHON_VERSION}"
+
+COPY pyproject.toml uv.lock /tmp/e2e-deps/
+RUN uv sync --frozen --no-install-project --python "${PYTHON_VERSION}" --project /tmp/e2e-deps \
+    && rm -rf /tmp/e2e-deps /tmp/uv-cache \
+    && chmod -R a+rX /opt/uv-python /opt/nulz-e2e-venv
 
 COPY docker/local.conf /etc/fonts/local.conf
 RUN fc-cache -f -v
@@ -69,8 +78,7 @@ ENV NULZ_E2E_VISUAL_DOCKER=1 \
     LIBGL_ALWAYS_SOFTWARE=1 \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
-    TZ=UTC \
-    UV_PYTHON_INSTALL_DIR=/opt/uv-python
+    TZ=UTC
 
 WORKDIR /workspace/studio-e2e
 

@@ -9,9 +9,19 @@ ARTIFACTS_DIR="/workspace/studio-e2e/artifacts/visual-docker"
 GOLDENS_DIR="/workspace/studio-e2e/visual/goldens"
 ALWAYS_REPORT=0
 
+PYTHON_VERSION="${PYTHON_VERSION:-3.11}"
+
 # Keep the container Linux venv separate from any host-mounted .venv.
-export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-/tmp/nulz-e2e-venv}"
+export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-/opt/nulz-e2e-venv}"
 export UV_CACHE_DIR="${UV_CACHE_DIR:-/tmp/uv-cache}"
+
+# Ensure arbitrary non-root --user uid:gid values have writable HOME/XDG dirs.
+export HOME="${HOME:-/tmp}"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/tmp/.cache}"
+export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-/tmp/.config}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-runtime}"
+mkdir -p "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_RUNTIME_DIR"
+chmod 700 "$XDG_RUNTIME_DIR"
 
 ACTIVE_XVFB_PID=""
 ACTIVE_WM_PID=""
@@ -130,7 +140,7 @@ provision_studio_python() {
 
   if [[ ! -x "$qt_env/bin/python" || "$existing_hash" != "$lock_hash" ]]; then
     echo "Provisioning studio Qt environment at $qt_env from $lock_file"
-    uv venv --no-config --clear --python 3.11 "$qt_env"
+    uv venv --no-config --clear --python "$PYTHON_VERSION" "$qt_env"
     uv pip install --no-config --python "$qt_env/bin/python" \
       --require-hashes --no-deps --only-binary :all: \
       -r "$lock_file"
@@ -173,29 +183,47 @@ start_xvfb_wm() {
   DISPLAY="$display" openbox >/dev/null 2>&1 &
   ACTIVE_WM_PID=$!
 
+  local wm_ready=0
+  local wm_prop=""
   for attempt in $(seq 1 25); do
     if ! kill -0 "$ACTIVE_WM_PID" 2>/dev/null; then
       echo "error: openbox exited early for display $display" >&2
       cleanup_x11
       return 1
     fi
-    if xprop -display "$display" -root _NET_SUPPORTING_WM_CHECK >/dev/null 2>&1; then
+    wm_prop="$(xprop -display "$display" -root _NET_SUPPORTING_WM_CHECK 2>/dev/null || true)"
+    if [[ "$wm_prop" == *"window id #"* ]]; then
+      wm_ready=1
       break
     fi
     sleep 0.2
   done
+
+  if [[ "$wm_ready" -ne 1 ]]; then
+    echo "error: timed out waiting for openbox on display $display" >&2
+    cleanup_x11
+    return 1
+  fi
 }
 
 run_pytest_common() {
   local display="$1"
   shift
 
-  DISPLAY="$display" uv run --project "$E2E_DIR" pytest -v \
-    "$@" \
-    --studio-dir "$STUDIO_DIR" \
-    --studio-python "$STUDIO_PYTHON" \
-    --qpa-platform xcb \
-    --artifacts-dir "$ARTIFACTS_DIR"
+  local sync_flags=(--frozen)
+  if [[ -x "$UV_PROJECT_ENVIRONMENT/bin/pytest" ]]; then
+    sync_flags+=(--no-sync)
+  fi
+
+  (
+    cd "$E2E_DIR" && \
+    DISPLAY="$display" uv run "${sync_flags[@]}" --python "$PYTHON_VERSION" --project "$E2E_DIR" pytest -v \
+      "$@" \
+      --studio-dir "$STUDIO_DIR" \
+      --studio-python "$STUDIO_PYTHON" \
+      --qpa-platform xcb \
+      --artifacts-dir "$ARTIFACTS_DIR"
+  )
 }
 
 run_pytest_visual() {
@@ -236,6 +264,7 @@ if [[ ! -x "$STUDIO_PYTHON" ]]; then
   exit 1
 fi
 
+rm -rf "$ARTIFACTS_DIR/visual-report"
 mkdir -p "$ARTIFACTS_DIR" "$ARTIFACTS_DIR/visual-report"
 
 echo "Visual runner mode: $MODE"
@@ -250,14 +279,14 @@ EXIT_CODE=0
 
 echo "=== Display phase 1: :99 (1600x1000x24) ==="
 if start_xvfb_wm ":99" "1600x1000x24"; then
-  run_pytest_visual ":99" suites/test_visual_regression.py -k "not dark_2x" || EXIT_CODE=$?
-  run_pytest_common ":99" suites/test_docks_and_dnd.py -k "xvfb_xdotool" || EXIT_CODE=$?
+  run_pytest_visual ":99" "$E2E_DIR/suites/test_visual_regression.py" -m "not visual_hidpi" || EXIT_CODE=$?
+  run_pytest_common ":99" "$E2E_DIR/suites/test_docks_and_dnd.py" -m "xvfb_xdotool" || EXIT_CODE=$?
   cleanup_x11
 else
   EXIT_CODE=$?
 fi
 
-echo "=== Display phase 2: :100 (2880x1800x24) ==="
-run_under_xvfb ":100" "2880x1800x24" suites/test_visual_regression.py -k "dark_2x" || EXIT_CODE=$?
+echo "=== Display phase 2: :100 (3200x2000x24) ==="
+run_under_xvfb ":100" "3200x2000x24" "$E2E_DIR/suites/test_visual_regression.py" -m "visual_hidpi" --visual-append-report || EXIT_CODE=$?
 
 exit "$EXIT_CODE"

@@ -49,8 +49,8 @@ class MaskRect:
 class CompareThresholds:
     """Acceptance thresholds for perceptual and per-pixel image comparison."""
 
-    min_ssim: float = 0.995
-    max_changed_ratio: float = 0.005
+    min_ssim: float = 0.998
+    max_changed_ratio: float = 0.0015
     channel_tolerance: int = 4
 
 
@@ -178,7 +178,9 @@ def _compute_ssim(
     max_channel_diff: int,
     unmasked_pixels: int,
 ) -> float:
-    if unmasked_pixels == 0 or max_channel_diff == 0:
+    if unmasked_pixels == 0:
+        return 0.0
+    if max_channel_diff == 0:
         return 1.0
     height, width = unmasked.shape
     min_dim = min(height, width)
@@ -189,14 +191,16 @@ def _compute_ssim(
     act_ssim = act_arr.copy()
     exp_ssim[~unmasked] = _NEUTRAL_SSIM_FILL
     act_ssim[~unmasked] = _NEUTRAL_SSIM_FILL
-    raw_ssim = structural_similarity(
+    _, ssim_map = structural_similarity(
         exp_ssim,
         act_ssim,
         channel_axis=-1,
         data_range=255,
         win_size=win_size,
+        full=True,
     )
-    return float(max(-1.0, min(1.0, float(raw_ssim))))
+    mean_ssim = float(np.asarray(ssim_map)[unmasked].mean())
+    return float(max(-1.0, min(1.0, mean_ssim)))
 
 
 def _build_diff_heatmap(
@@ -291,29 +295,35 @@ def compare_images(
     changed_pixel_ratio = (changed_pixels / unmasked_pixels) if unmasked_pixels > 0 else 0.0
     max_channel_diff = int(abs_diff[unmasked].max()) if unmasked_pixels > 0 else 0
 
-    ssim = _compute_ssim(
-        exp_arr,
-        act_arr,
-        unmasked,
-        changed_pixels=changed_pixels,
-        max_channel_diff=max_channel_diff,
-        unmasked_pixels=unmasked_pixels,
-    )
-
-    ssim_ok = ssim >= thresholds.min_ssim
-    ratio_ok = changed_pixel_ratio <= thresholds.max_changed_ratio
-    passed = ssim_ok and ratio_ok
-    if passed:
-        reason = "OK"
+    if unmasked_pixels == 0:
+        ssim = 0.0
+        passed = False
+        reason = "All pixels are masked (unmasked_pixels == 0)"
     else:
-        failures: list[str] = []
-        if not ssim_ok:
-            failures.append(f"SSIM {ssim:.6f} < {thresholds.min_ssim:.6f}")
-        if not ratio_ok:
-            failures.append(
-                f"changed pixel ratio {changed_pixel_ratio:.6f} > {thresholds.max_changed_ratio:.6f}"
-            )
-        reason = "; ".join(failures)
+        ssim = _compute_ssim(
+            exp_arr,
+            act_arr,
+            unmasked,
+            changed_pixels=changed_pixels,
+            max_channel_diff=max_channel_diff,
+            unmasked_pixels=unmasked_pixels,
+        )
+
+        ssim_ok = ssim >= thresholds.min_ssim
+        ratio_ok = changed_pixel_ratio <= thresholds.max_changed_ratio
+        passed = ssim_ok and ratio_ok
+        if passed:
+            reason = "OK"
+        else:
+            failures: list[str] = []
+            if not ssim_ok:
+                failures.append(f"SSIM {ssim:.6f} < {thresholds.min_ssim:.6f}")
+            if not ratio_ok:
+                failures.append(
+                    f"changed pixel ratio {changed_pixel_ratio:.6f} > "
+                    f"{thresholds.max_changed_ratio:.6f}"
+                )
+            reason = "; ".join(failures)
 
     result = ComparisonResult(
         passed=passed,

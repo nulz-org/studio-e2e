@@ -22,6 +22,7 @@ addopts = "-ra"
 markers = [
     "e2e: out-of-process end-to-end UI and protocol tests against nulz studio",
     "visual: QPainter visual regression and structural render sanity checks",
+    "visual_hidpi: HiDPI 2x visual checks requiring a 3200x2000 virtual display under XCB",
     "xvfb_xdotool: Linux Xvfb native pointer drag-and-drop sanity checks",
 ]
 

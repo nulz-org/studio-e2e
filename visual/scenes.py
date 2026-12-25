@@ -67,7 +67,7 @@ VISUAL_PROFILES: dict[str, VisualProfile] = {
         theme="dark",
         ui_scale=1.0,
         qt_scale_factor=2,
-        xvfb_geometry="2880x1800x24",
+        xvfb_geometry="3200x2000x24",
     ),
     "dark_ui_scale_125": VisualProfile(
         name="dark_ui_scale_125",
@@ -146,7 +146,7 @@ def build_deterministic_replay_csv(dest: Path) -> Path:
 
 
 def build_visual_workspace() -> dict[str, Any]:
-    """Return a valid v1 workspace spanning 28 x 15 grid cells with QPainter-rich widgets."""
+    """Return a valid v1 workspace spanning 28 x 26 grid cells with QPainter-rich widgets."""
     workspace: dict[str, Any] = {
         "version": 1,
         "active": "tab-visual",
@@ -163,9 +163,11 @@ def build_visual_workspace() -> dict[str, Any]:
                         "x": 0,
                         "y": 0,
                         "w": 7,
-                        "h": 3,
+                        "h": 4,
                         "options": {
                             "face": "scale",
+                            "min": 0,
+                            "max": 8000,
                             "alerts": [{"channel": "engine_rpm", "op": ">", "value": "6200"}],
                         },
                     },
@@ -177,7 +179,7 @@ def build_visual_workspace() -> dict[str, Any]:
                         "x": 7,
                         "y": 0,
                         "w": 7,
-                        "h": 3,
+                        "h": 4,
                         "options": {"face": "history"},
                     },
                     {
@@ -188,7 +190,7 @@ def build_visual_workspace() -> dict[str, Any]:
                         "x": 14,
                         "y": 0,
                         "w": 7,
-                        "h": 3,
+                        "h": 4,
                         "options": {"face": "history"},
                     },
                     {
@@ -199,7 +201,7 @@ def build_visual_workspace() -> dict[str, Any]:
                         "x": 21,
                         "y": 0,
                         "w": 7,
-                        "h": 3,
+                        "h": 4,
                         "options": {
                             "face": "history",
                             "alerts": [{"channel": "coolant_temp_c", "op": ">", "value": "100"}],
@@ -211,9 +213,9 @@ def build_visual_workspace() -> dict[str, Any]:
                         "title": "Engine Telemetry",
                         "ids": ["engine_rpm", "throttle_pct", "afr", "ignition_timing_deg"],
                         "x": 0,
-                        "y": 3,
-                        "w": 18,
-                        "h": 8,
+                        "y": 4,
+                        "w": 16,
+                        "h": 12,
                         "options": {
                             "panes": [
                                 ["engine_rpm", "throttle_pct"],
@@ -226,10 +228,10 @@ def build_visual_workspace() -> dict[str, Any]:
                         "type": "road_dyno",
                         "title": "Road Dyno",
                         "ids": ["engine_rpm", "vehicle_speed_kmh", "throttle_pct"],
-                        "x": 18,
-                        "y": 3,
-                        "w": 10,
-                        "h": 8,
+                        "x": 16,
+                        "y": 4,
+                        "w": 12,
+                        "h": 12,
                         "options": {},
                     },
                     {
@@ -238,9 +240,9 @@ def build_visual_workspace() -> dict[str, Any]:
                         "title": "Fuel & Manifold",
                         "ids": ["stft_pct", "ltft_pct", "manifold_kpa", "battery_v"],
                         "x": 0,
-                        "y": 11,
+                        "y": 16,
                         "w": 14,
-                        "h": 4,
+                        "h": 10,
                         "options": {"orientation": "horizontal", "scaleMode": "auto"},
                     },
                     {
@@ -255,9 +257,9 @@ def build_visual_workspace() -> dict[str, Any]:
                             "battery_v",
                         ],
                         "x": 14,
-                        "y": 11,
+                        "y": 16,
                         "w": 14,
-                        "h": 4,
+                        "h": 10,
                         "options": {
                             "alerts": [{"channel": "coolant_temp_c", "op": ">", "value": "100"}]
                         },
