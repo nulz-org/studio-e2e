@@ -477,6 +477,55 @@ def test_write_index_report_without_scene_html_renders_plain_label(tmp_path: Pat
     assert "report.html" not in index_html
 
 
+def test_write_index_report_clears_stale_failed_report_on_pass(tmp_path: Path) -> None:
+    report_dir = tmp_path / "stale-cleanup"
+    img = _draw_textured_frame((20, 24, 34), (90, 180, 240))
+    stats = analyze_render_sanity(img)
+
+    failed_entry = VisualReportEntry(
+        profile="dark_2x",
+        scene="main_replay_stopped",
+        status="failed",
+        dpr=2.0,
+        logical_size=(1440, 900),
+        render_stats=stats,
+        actual_image=img,
+        notes="previous failure",
+        has_report=True,
+    )
+    failed_report_path = write_scene_report(report_dir, failed_entry)
+    failed_index_path = write_index_report(report_dir, [failed_entry])
+    scene_dir = failed_report_path.parent
+    assert failed_report_path.is_file()
+    failed_index_html = failed_index_path.read_text(encoding="utf-8")
+    assert f"{scene_dir.name}/report.html" in failed_index_html
+    assert '<div class="label">Failed</div><div class="value">1</div>' in failed_index_html
+
+    passed_entry = VisualReportEntry(
+        profile="dark_2x",
+        scene="main_replay_stopped",
+        status="passed",
+        dpr=2.0,
+        logical_size=(1440, 900),
+        render_stats=stats,
+        actual_image=img,
+        has_report=False,
+    )
+    index_path = write_index_report(report_dir, [passed_entry], merge_existing=True)
+
+    assert not scene_dir.exists()
+    assert not failed_report_path.exists()
+    index_rows = json.loads((report_dir / "index.json").read_text(encoding="utf-8"))
+    assert len(index_rows) == 1
+    assert index_rows[0]["status"] == "passed"
+    assert index_rows[0]["rel_href"] == ""
+    index_html = index_path.read_text(encoding="utf-8")
+    assert "<span>dark_2x / main_replay_stopped</span>" in index_html
+    assert "report.html" not in index_html
+    assert '<div class="label">Passed</div><div class="value">1</div>' in index_html
+    assert '<div class="label">Failed</div><div class="value">0</div>' in index_html
+
+
 def test_docker_visual_files_are_valid_and_complete() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     dockerfile = (repo_root / "Dockerfile.e2e-visual").read_text(encoding="utf-8")

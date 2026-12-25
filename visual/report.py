@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import re
+import shutil
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -201,6 +202,7 @@ class VisualReportEntry:
     diff_image: Image.Image | None = None
     masked_image: Image.Image | None = None
     notes: str = ""
+    has_report: bool | None = None
 
 
 def _safe_slug(value: str) -> str:
@@ -463,7 +465,17 @@ def write_index_report(
             merged = {}
 
     for entry in entries:
-        has_report = (report_dir / _scene_dir_name(entry) / "report.html").is_file()
+        scene_dir = report_dir / _scene_dir_name(entry)
+        if entry.has_report is False:
+            if (
+                scene_dir.is_dir()
+                and not scene_dir.is_symlink()
+                and (scene_dir / "report.html").is_file()
+            ):
+                shutil.rmtree(scene_dir)
+            has_report = False
+        else:
+            has_report = (scene_dir / "report.html").is_file()
         row = _serialize_index_row(entry, has_report=has_report)
         merged[row["key"]] = row
 
