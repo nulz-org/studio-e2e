@@ -169,6 +169,7 @@ dependencies = [
 dev = [
     { name = "actionlint-py" },
     { name = "deptry" },
+    { name = "nulz-studio-sdk" },
     { name = "pre-commit" },
     { name = "ruff" },
     { name = "shellcheck-py" },
@@ -192,6 +193,7 @@ requires-dist = [
 dev = [
     { name = "actionlint-py", specifier = ">=1.7.12.25" },
     { name = "deptry", specifier = ">=0.25.1" },
+    { name = "nulz-studio-sdk", specifier = ">=1.0.0,<2" },
     { name = "pre-commit", specifier = ">=4.7.0" },
     { name = "ruff", specifier = ">=0.17.8" },
     { name = "shellcheck-py", specifier = ">=0.12.0.1" },
@@ -200,6 +202,27 @@ dev = [
     { name = "vulture", specifier = ">=2.16" },
 ]
 windows-ui = [{ name = "pywinauto", marker = "sys_platform == 'win32'", specifier = ">=0.6.8,<0.7" }]
+
+[[package]]
+name = "nulz-studio-sdk"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "nulz-telemetry" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/9e/39/b08f488dd6ed8913be746b00946c29506193b1d6210f4ad21234e8c765c6/nulz_studio_sdk-1.0.0.tar.gz", hash = "sha256:fa32c9b31e2e0cf3e3adefe87b24b3b40ff26f9aa80d75b2a28e89c6eea97850", size = 95534, upload-time = "2026-12-25T20:03:52.85Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fb/d3/510395371a03cf46d31619afcb3c36e286fccb317cc04fd89775c874be2f/nulz_studio_sdk-1.0.0-py3-none-any.whl", hash = "sha256:f442c50f0563c09410a78d21028967f81f0a9abdf2fcf9a92b5a946d35c5c45b", size = 105414, upload-time = "2026-12-25T20:03:51.569Z" },
+]
+
+[[package]]
+name = "nulz-telemetry"
+version = "0.1.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/f6/98/9a21247af85926fb84d8e4c46b8b591b5ed288c3146809631739fe76ca0f/nulz_telemetry-0.1.2.tar.gz", hash = "sha256:62f22d8cf0f98ab0976c2cd2feb4171d6dfb02183dcf891672098e6330ae566c", size = 48548, upload-time = "2026-12-25T17:57:06.82Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/47/e4/9a0dca04f26b2d948ccd1d5ca77bab5f2adf244341c623aa3ce801a6a683/nulz_telemetry-0.1.2-py3-none-any.whl", hash = "sha256:4b2e6891c6d7ef77a52bd5b00c0321ba95713195a2564f5fcad2ee59ce9e6973", size = 46967, upload-time = "2026-12-25T17:57:05.993Z" },
+]
 
 [[package]]
 name = "numpy"

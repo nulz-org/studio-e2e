@@ -13,7 +13,6 @@ from email.message import Message
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
-from nulz.plugins.api import PluginManifest
 from nulz.plugins.catalog import CatalogEntry
 from nulz.plugins.catalog_net import (
     ALLOWED_API_HOSTS,
@@ -24,6 +23,7 @@ from nulz.updater import (
     UpdateClient,
     validate_https_url,
 )
+from nulz_studio_sdk import PluginManifest
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping

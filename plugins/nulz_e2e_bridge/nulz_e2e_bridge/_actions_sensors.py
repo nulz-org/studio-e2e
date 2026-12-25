@@ -43,7 +43,7 @@ def handle_attach_external_sensor(win: QWidget, params: dict[str, Any]) -> dict[
         raise BridgeError("BAD_REQUEST", "attach_external_sensor 'bitrate' must be an integer")
 
     ctrl = _require_controller(win)
-    from nulz.transport.base import TransportConfig  # noqa: PLC0415
+    from nulz_studio_sdk import TransportConfig  # noqa: PLC0415
 
     cfg = TransportConfig(
         provider_id="external-sensor",

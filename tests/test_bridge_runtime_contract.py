@@ -53,7 +53,7 @@ from PySide6.QtWidgets import (
 )
 
 from harness.bridge_client import BridgeClient, BridgeError as ClientBridgeError
-from nulz.qt_ui.services import QtDialogService, WorkbenchServices
+from nulz.qt_ui.services import DialogService, QtDialogService, WorkbenchServices
 from nulz_e2e_bridge import input_synth
 from nulz_e2e_bridge.actions import ACTIONS, dispatch_action
 from nulz_e2e_bridge.locators import BridgeError as ServerBridgeError, resolve_widget
@@ -930,7 +930,7 @@ def main() -> None:
         assert set(layered_win.override_calls[0]) == {"dialogs"}
         assert len(layered_ctx.shutdown_registrations) == 1
         assert len(layered_win.shutdown_listeners) == 1
-        assert isinstance(layered_win.services.dialogs, QtDialogService)
+        assert isinstance(layered_win.services.dialogs, DialogService)
         assert layered_win.services.dialogs.native is False
         assert layered_win.services.plugin_catalog is layered_initial.plugin_catalog
         assert layered_win.services.updates is layered_initial.updates
@@ -947,7 +947,7 @@ def main() -> None:
         assert layered_win.undo_calls == 1
         assert len(layered_ctx.shutdown_registrations) == 2
         assert len(layered_win.shutdown_listeners) == 1
-        assert isinstance(layered_win.services.dialogs, QtDialogService)
+        assert isinstance(layered_win.services.dialogs, DialogService)
         assert layered_win.services.dialogs.native is False
 
         # Sibling plugin overrides plugin_catalog/updates; bridge unloads first.
@@ -1009,7 +1009,7 @@ def main() -> None:
         assert len(fb_win.override_calls) == 1
         assert len(fb_win.shutdown_listeners) == 1
         assert len(fb_ctx.cleanups) == 1
-        assert isinstance(fb_win.services.dialogs, QtDialogService)
+        assert isinstance(fb_win.services.dialogs, DialogService)
         assert fb_win.services.dialogs.native is False
 
         fb_plugin.register_ui(fb_ctx)
@@ -1036,7 +1036,7 @@ def main() -> None:
         assert (
             QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
         )
-        assert isinstance(legacy_win.services.dialogs, QtDialogService)
+        assert isinstance(legacy_win.services.dialogs, DialogService)
         assert legacy_win.services.dialogs.native is False
         assert len(legacy_ctx.cleanups) == 1
 
@@ -1081,7 +1081,7 @@ def main() -> None:
         legacy_plugin_2.register_ui(override_only_ctx)
         assert override_only_ctx.override_calls == 0
         assert legacy_win_2.configure_calls == 1
-        assert isinstance(legacy_win_2.services.dialogs, QtDialogService)
+        assert isinstance(legacy_win_2.services.dialogs, DialogService)
         assert legacy_win_2.services.dialogs.native is False
         override_only_ctx.cleanups[-1]()
         assert (

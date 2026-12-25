@@ -15,6 +15,7 @@ dependencies = [
 dev = [
     "actionlint-py>=1.7.12.25",
     "deptry>=0.25.1",
+    "nulz-studio-sdk>=1.0.0,<2",
     "pre-commit>=4.7.0",
     "ruff>=0.17.8",
     "shellcheck-py>=0.12.0.1",
@@ -238,6 +239,8 @@ extend_exclude = [
 [tool.deptry.per_rule_ignores]
 # Host application and Qt dependencies provided by the nulz studio runtime environment.
 DEP001 = ["PySide6", "shiboken6", "nulz"]
+# Plugin API contracts are provided by the studio host at runtime and installed in dev for typing.
+DEP004 = ["nulz_studio_sdk"]
 
 [tool.vulture]
 paths = ["harness", "visual", "lab", "plugins", "scripts"]

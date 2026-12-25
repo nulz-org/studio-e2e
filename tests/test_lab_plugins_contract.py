@@ -70,11 +70,10 @@ def test_lab_plugins_contract_and_toolkit_free_load(
     )
 
     script = f"""
-import json, sys
+import importlib, json, sys
 from pathlib import Path
-from nulz.plugins.host import PluginHost
-from nulz.plugins.sdk import verify_plugin_contract
 from nulz.rom.providers import default_format_registry
+from nulz_studio_sdk import PluginHost, inspect_plugin_package, verify_plugin_contract
 
 plugins_dir = Path({str(LAB_PLUGINS_DIR)!r})
 targets = [
@@ -83,7 +82,20 @@ targets = [
 ]
 results = {{}}
 for pid, pdir in targets:
-    report = verify_plugin_contract(pdir)
+    pkg_manifest, entrypoint = inspect_plugin_package(pdir)
+    mod_name, attr_path = entrypoint.split(":", 1)
+    pdir_str = str(pdir)
+    sys.path.insert(0, pdir_str)
+    try:
+        obj = importlib.import_module(mod_name)
+        for attr in attr_path.split("."):
+            obj = getattr(obj, attr)
+        plugin_instance = obj() if callable(obj) else obj
+    finally:
+        if pdir_str in sys.path:
+            sys.path.remove(pdir_str)
+    report = verify_plugin_contract(plugin_instance)
+    assert pkg_manifest.plugin_id == pid, (pkg_manifest.plugin_id, pid)
     host_default = PluginHost(rom_formats=default_format_registry())
     recs_default = host_default.load_core(
         include_entry_points=False,

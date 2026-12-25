@@ -124,6 +124,9 @@ trap cleanup_x11 EXIT INT TERM
 provision_studio_python() {
   local qt_env="/tmp/nulz-studio-qt-env"
   local lock_file="$STUDIO_DIR/nulz/requirements-qt-test-linux.lock"
+  local sdk_dir="$STUDIO_DIR/packages/nulz-studio-sdk"
+  local sdk_toml="$sdk_dir/pyproject.toml"
+  local sdk_src="$sdk_dir/src/nulz_studio_sdk"
   local stamp_file="$qt_env/.requirements-qt-test-linux.sha256"
 
   if [[ ! -f "$lock_file" ]]; then
@@ -131,8 +134,19 @@ provision_studio_python() {
     exit 1
   fi
 
+  local -a hash_files=("$lock_file")
+  if [[ -f "$sdk_toml" ]]; then
+    hash_files+=("$sdk_toml")
+  fi
+  if [[ -d "$sdk_src" ]]; then
+    local py_file
+    while IFS= read -r -d '' py_file; do
+      hash_files+=("$py_file")
+    done < <(find "$sdk_src" -type d -name __pycache__ -prune -o -type f -name '*.py' -print0 | LC_ALL=C sort -z)
+  fi
+
   local lock_hash
-  lock_hash="$(sha256sum "$lock_file" | awk '{print $1}')"
+  lock_hash="$(sha256sum "${hash_files[@]}" | sha256sum | awk '{print $1}')"
   local existing_hash=""
   if [[ -f "$stamp_file" ]]; then
     existing_hash="$(cat "$stamp_file")"
@@ -144,6 +158,20 @@ provision_studio_python() {
     uv pip install --no-config --python "$qt_env/bin/python" \
       --require-hashes --no-deps --only-binary :all: \
       -r "$lock_file"
+    if [[ -d "$sdk_dir" ]]; then
+      local sdk_stage
+      sdk_stage="$(mktemp -d)"
+      local install_rc=0
+      cp -R "$sdk_dir/." "$sdk_stage/" || install_rc=$?
+      if (( install_rc == 0 )); then
+        uv pip install --no-config --python "$qt_env/bin/python" --no-deps "$sdk_stage" || install_rc=$?
+      fi
+      rm -rf "$sdk_stage"
+      if (( install_rc != 0 )); then
+        return "$install_rc"
+      fi
+      uv pip check --no-config --python "$qt_env/bin/python"
+    fi
     printf '%s\n' "$lock_hash" >"$stamp_file"
   fi
 

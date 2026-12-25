@@ -124,7 +124,7 @@ def build_sample_plugin_zip(  # noqa: PLR0913
         '"""Synthetic E2E sample plugin implementing Plugin API v1.0."""\n\n'
         "from __future__ import annotations\n\n"
         "from typing import Any\n\n"
-        "from nulz.plugins.api import PluginManifest\n\n\n"
+        "from nulz_studio_sdk import PluginManifest\n\n\n"
         "class SampleCatalogPlugin:\n"
         "    manifest = PluginManifest(\n"
         f"        plugin_id={json.dumps(plugin_id)},\n"
