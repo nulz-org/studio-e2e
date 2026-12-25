@@ -170,6 +170,34 @@ VQ_CHECKSUM_LAYOUTS: dict[str, VqChecksumLayout] = {
         ),
         recalculation_order=("runtime_b", "runtime_a", "sum16_a", "sum16_b"),
     ),
+    "JK78C": VqChecksumLayout(
+        key="sh7058_jk78c",
+        rom_size=SH7058_ROM_SIZE,
+        ecu_id=b"1JK78C",
+        case_id=b"JK78CCASE",
+        sum16_domains=(
+            Sum16Domain("sum16_a", field=0x008200, start=0x008202, end=0x020000),
+            Sum16Domain("sum16_b", field=0x020000, start=0x020002, end=0x100000),
+        ),
+        runtime32_domains=(
+            Runtime32Domain(
+                "runtime_a",
+                xor_field=0x0093D4,
+                sum_field=0x0093DC,
+                start=0x008204,
+                end=0x100000,
+                exclusions=frozenset({0x0093D4, 0x0093DC, 0x020000}),
+            ),
+            Runtime32Domain(
+                "runtime_b",
+                xor_field=0x020408,
+                sum_field=0x020404,
+                start=0x02040C,
+                end=0x022604,
+            ),
+        ),
+        recalculation_order=("runtime_b", "runtime_a", "sum16_a", "sum16_b"),
+    ),
     "1ME3B": VqChecksumLayout(
         key="sh7059_1me3b",
         rom_size=SH7059_ROM_SIZE,
