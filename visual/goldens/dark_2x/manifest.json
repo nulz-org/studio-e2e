@@ -1,0 +1,27 @@
+{
+  "profile": {
+    "name": "dark_2x",
+    "qt_scale_factor": 2,
+    "theme": "dark",
+    "ui_scale": 1.0,
+    "window_height": 900,
+    "window_width": 1440,
+    "xvfb_geometry": "3200x2000x24"
+  },
+  "scenes": {
+    "main_replay_stopped": {
+      "dpr": 2.0,
+      "file": "main_replay_stopped.png",
+      "height": 1800,
+      "sha256": "6700adc9c4bd3810e7fb0bc18be8a733403921d95b796b303af07d99aca26b9d",
+      "width": 2880
+    },
+    "workspace_canvas": {
+      "dpr": 2.0,
+      "file": "workspace_canvas.png",
+      "height": 2078,
+      "sha256": "7931f94e0dc0eb0640f2d8467c8c0930df0db507289dc1fa8c431a4a31852a04",
+      "width": 2786
+    }
+  }
+}
