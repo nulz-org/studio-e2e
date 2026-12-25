@@ -55,7 +55,9 @@ class E2EBridgePlugin:
         )
         QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs, True)
 
-        prev_services: Any | None = None
+        undo_services: Callable[[], None] | None = None
+        prev_dialogs: Any | None = None
+        applied_dialogs: Any | None = None
         controller: BridgeServerController | None = None
         cleaned_up = False
 
@@ -75,26 +77,39 @@ class E2EBridgePlugin:
                     Qt.ApplicationAttribute.AA_DontUseNativeDialogs,
                     prev_non_native,
                 )
-            if prev_services is not None and not getattr(window, "closed", False):
-                restore_fn = getattr(window, "configure_services", None)
-                if callable(restore_fn):
+            if not getattr(window, "closed", False):
+                if undo_services is not None:
                     with contextlib.suppress(RuntimeError):
-                        restore_fn(prev_services)
+                        undo_services()
+                elif applied_dialogs is not None:
+                    cur_services = getattr(window, "services", None)
+                    restore_fn = getattr(window, "configure_services", None)
+                    if (
+                        callable(restore_fn)
+                        and cur_services is not None
+                        and getattr(cur_services, "dialogs", None) is applied_dialogs
+                        and callable(getattr(cur_services, "with_overrides", None))
+                    ):
+                        with contextlib.suppress(RuntimeError):
+                            restore_fn(cur_services.with_overrides(dialogs=prev_dialogs))
 
         self._cleanup = _cleanup
 
         try:
-            configure_services = getattr(window, "configure_services", None)
-            current_services = getattr(window, "services", None)
-            if (
-                callable(configure_services)
-                and current_services is not None
-                and callable(getattr(current_services, "with_overrides", None))
-            ):
-                prev_services = current_services
-                configure_services(
-                    current_services.with_overrides(dialogs=QtDialogService(native=False))
-                )
+            override_fn = getattr(window, "override_services", None)
+            if callable(override_fn):
+                undo_services = override_fn(dialogs=QtDialogService(native=False))
+            else:
+                configure_services = getattr(window, "configure_services", None)
+                current_services = getattr(window, "services", None)
+                if (
+                    callable(configure_services)
+                    and current_services is not None
+                    and callable(getattr(current_services, "with_overrides", None))
+                ):
+                    prev_dialogs = current_services.dialogs
+                    applied_dialogs = QtDialogService(native=False)
+                    configure_services(current_services.with_overrides(dialogs=applied_dialogs))
 
             controller = BridgeServerController(window)
             self._controller = controller

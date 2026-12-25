@@ -721,9 +721,67 @@ def main() -> None:
     finally:
         close_ctrl_2.stop()
 
-    # 15. E2EBridgePlugin.register_ui switches services.dialogs and AA_DontUseNativeDialogs,
-    # and cleanup restores both idempotently (and skips configure_services when window.closed).
-    class _ServiceWindow(QMainWindow):
+    # 15. E2EBridgePlugin.register_ui prefers layered override_services(dialogs=...),
+    # falls back to configure_services without clobbering sibling overrides, and
+    # restores AA_DontUseNativeDialogs idempotently (skipping service undo when closed).
+    class _LayeredServiceWindow(QMainWindow):
+        def __init__(self) -> None:
+            super().__init__()
+            self._base_services = WorkbenchServices(dialogs=QtDialogService(native=True))
+            self._service_layers: list[tuple[int, dict[str, object]]] = []
+            self._next_layer_id = 0
+            self.services = self._base_services
+            self.override_calls: list[dict[str, object]] = []
+            self.undo_calls = 0
+            self.configure_calls = 0
+            self.closed = False
+
+        def _rebuild_services(self) -> None:
+            merged = self._base_services
+            for _, layer in self._service_layers:
+                merged = merged.with_overrides(**layer)
+            self.services = merged
+
+        def configure_services(self, services: WorkbenchServices) -> None:
+            self.configure_calls += 1
+            self._base_services = services
+            self._rebuild_services()
+
+        def override_services(
+            self,
+            *,
+            dialogs=None,
+            plugin_catalog=None,
+            updates=None,
+        ):
+            layer: dict[str, object] = {}
+            if dialogs is not None:
+                layer["dialogs"] = dialogs
+            if plugin_catalog is not None:
+                layer["plugin_catalog"] = plugin_catalog
+            if updates is not None:
+                layer["updates"] = updates
+            self.override_calls.append(dict(layer))
+            layer_id = self._next_layer_id
+            self._next_layer_id += 1
+            self._service_layers.append((layer_id, layer))
+            self._rebuild_services()
+            removed = False
+
+            def _undo() -> None:
+                nonlocal removed
+                self.undo_calls += 1
+                if removed:
+                    return
+                removed = True
+                self._service_layers = [
+                    (lid, data) for lid, data in self._service_layers if lid != layer_id
+                ]
+                self._rebuild_services()
+
+            return _undo
+
+    class _LegacyServiceWindow(QMainWindow):
         def __init__(self) -> None:
             super().__init__()
             self.services = WorkbenchServices(dialogs=QtDialogService(native=True))
@@ -747,40 +805,108 @@ def main() -> None:
     )
     QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs, False)
     try:
-        svc_win = _ServiceWindow()
-        initial_services = svc_win.services
-        ctx = _PluginCtx(svc_win)
+        sibling_catalog = object()
+        sibling_updates = object()
+
+        # 15a. Layered override_services path.
+        layered_win = _LayeredServiceWindow()
+        layered_initial = layered_win.services
+        layered_ctx = _PluginCtx(layered_win)
         plugin = E2EBridgePlugin()
-        plugin.register_ui(ctx)
+        plugin.register_ui(layered_ctx)
         assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
-        assert isinstance(svc_win.services.dialogs, QtDialogService)
-        assert svc_win.services.dialogs.native is False
-        assert len(ctx.cleanups) == 1
+        assert layered_win.configure_calls == 0
+        assert len(layered_win.override_calls) == 1
+        assert set(layered_win.override_calls[0]) == {"dialogs"}
+        assert isinstance(layered_win.services.dialogs, QtDialogService)
+        assert layered_win.services.dialogs.native is False
+        assert layered_win.services.plugin_catalog is layered_initial.plugin_catalog
+        assert layered_win.services.updates is layered_initial.updates
+        assert len(layered_ctx.cleanups) == 1
 
         # Re-registering restores prior state before re-applying.
-        plugin.register_ui(ctx)
+        plugin.register_ui(layered_ctx)
         assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
-        assert isinstance(svc_win.services.dialogs, QtDialogService)
-        assert svc_win.services.dialogs.native is False
-        assert len(ctx.cleanups) == 2
+        assert layered_win.configure_calls == 0
+        assert len(layered_win.override_calls) == 2
+        assert layered_win.undo_calls == 1
+        assert isinstance(layered_win.services.dialogs, QtDialogService)
+        assert layered_win.services.dialogs.native is False
+        assert len(layered_ctx.cleanups) == 2
 
-        latest_cleanup = ctx.cleanups[-1]
-        latest_cleanup()
+        # Sibling plugin overrides plugin_catalog/updates; bridge unloads first.
+        undo_sibling = layered_win.override_services(
+            plugin_catalog=sibling_catalog,
+            updates=sibling_updates,
+        )
+        layered_cleanup = layered_ctx.cleanups[-1]
+        layered_cleanup()
         assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
-        assert svc_win.services is initial_services
-        assert svc_win.services.dialogs.native is True
-        calls_after_cleanup = svc_win.configure_calls
-        latest_cleanup()
-        assert svc_win.configure_calls == calls_after_cleanup
+        assert layered_win.configure_calls == 0
+        assert layered_win.undo_calls == 2
+        assert layered_win.services.dialogs is layered_initial.dialogs
+        assert layered_win.services.dialogs.native is True
+        assert layered_win.services.plugin_catalog is sibling_catalog
+        assert layered_win.services.updates is sibling_updates
 
-        # Closed window skips configure_services while still restoring the Qt attribute.
-        plugin.register_ui(ctx)
+        # Idempotent cleanup.
+        layered_cleanup()
+        assert layered_win.undo_calls == 2
+        assert layered_win.configure_calls == 0
+
+        undo_sibling()
+        assert layered_win.services.plugin_catalog is layered_initial.plugin_catalog
+        assert layered_win.services.updates is layered_initial.updates
+
+        # Closed window skips undo_services while still restoring the Qt attribute.
+        plugin.register_ui(layered_ctx)
         assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
-        calls_before_closed = svc_win.configure_calls
-        svc_win.closed = True
-        ctx.cleanups[-1]()
+        services_before_closed = layered_win.services
+        undo_before_closed = layered_win.undo_calls
+        layered_win.closed = True
+        layered_ctx.cleanups[-1]()
         assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
-        assert svc_win.configure_calls == calls_before_closed
+        assert layered_win.undo_calls == undo_before_closed
+        assert layered_win.services is services_before_closed
+
+        # 15b. Legacy configure_services fallback path.
+        legacy_win = _LegacyServiceWindow()
+        legacy_initial = legacy_win.services
+        legacy_ctx = _PluginCtx(legacy_win)
+        legacy_plugin = E2EBridgePlugin()
+        legacy_plugin.register_ui(legacy_ctx)
+        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
+        assert isinstance(legacy_win.services.dialogs, QtDialogService)
+        assert legacy_win.services.dialogs.native is False
+        assert len(legacy_ctx.cleanups) == 1
+
+        # Sibling plugin overrides plugin_catalog/updates via configure_services.
+        legacy_win.configure_services(
+            legacy_win.services.with_overrides(
+                plugin_catalog=sibling_catalog,
+                updates=sibling_updates,
+            )
+        )
+        legacy_cleanup = legacy_ctx.cleanups[-1]
+        legacy_cleanup()
+        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
+        assert legacy_win.services.dialogs is legacy_initial.dialogs
+        assert legacy_win.services.dialogs.native is True
+        assert legacy_win.services.plugin_catalog is sibling_catalog
+        assert legacy_win.services.updates is sibling_updates
+
+        legacy_calls_after_cleanup = legacy_win.configure_calls
+        legacy_cleanup()
+        assert legacy_win.configure_calls == legacy_calls_after_cleanup
+
+        # Closed legacy window skips configure_services while restoring the Qt attribute.
+        legacy_plugin.register_ui(legacy_ctx)
+        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
+        legacy_calls_before_closed = legacy_win.configure_calls
+        legacy_win.closed = True
+        legacy_ctx.cleanups[-1]()
+        assert QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
+        assert legacy_win.configure_calls == legacy_calls_before_closed
     finally:
         QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs, saved_attr)
 
