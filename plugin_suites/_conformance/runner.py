@@ -382,19 +382,23 @@ def _step_install_and_verify(
         raise AssertionError(f"Install metadata release_tag mismatch: {meta!r}")
 
     _select_installed_plugin(session, entry.plugin_id)
-    _wait_for_enabled(
-        session,
-        {"ui_id": "dialog.plugins.verify_btn"},
-        description="verify contract button enabled",
+    details = str(
+        session.client.get_widget_info({"ui_id": "dialog.plugins.details"}).get("text") or ""
     )
-    session.client.click({"ui_id": "dialog.plugins.verify_btn"})
-    verify_status = _wait_for_status(
-        session,
-        lambda text: f"Contract verification for {entry.plugin_id}: PASS" in text,
-        description="Verify Contract pass status",
+    if "State: loaded" not in details:
+        raise AssertionError(
+            f"Expected 'State: loaded' in Plugin Manager details for {entry.plugin_id}, "
+            f"got {details!r}"
+        )
+    if "Core error:" in details or "UI error:" in details:
+        raise AssertionError(
+            f"Unexpected core/UI error in Plugin Manager details for {entry.plugin_id}: {details!r}"
+        )
+    _assert_loaded_plugin_conformance(
+        entry,
+        session.client.get_plugin_host_info(),
+        check_mcp_extra_servers=False,
     )
-    if "0 error(s)" not in verify_status:
-        raise AssertionError(f"Expected zero errors from Verify Contract, got {verify_status!r}")
     return installed_dir
 
 
