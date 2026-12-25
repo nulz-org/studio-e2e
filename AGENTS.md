@@ -1,0 +1,43 @@
+# nulz studio E2E Suite - Contributor and Agent Rules
+
+Repository: `nulz-org/studio-e2e`
+Product: Dedicated non-blocking out-of-process E2E regression suite for `nulz studio` and its plugin ecosystem.
+
+---
+
+## Core Architectural Boundaries
+
+1. **Isolated Bridge Plugin Directory**:
+   - `plugins/` must contain only `nulz_e2e_bridge` (nested Python package layout, no symlinks or stray files).
+   - Additional synthetic test plugins (for example virtual ECU test packs) belong in a dedicated directory such as `lab/plugins/` and are loaded selectively via `LaunchConfig.extra_plugin_dirs`.
+   - Enforced automatically by `tests/test_bridge_plugin_contract.py`.
+
+2. **Toolkit-Free Harness, Visual Engine, and Core Bridge Loading**:
+   - Modules under `harness/`, `visual/`, and `tests/` must never import `PySide6`, `PySide6QtAds`, or `shiboken6`.
+   - `plugins/nulz_e2e_bridge/` must remain toolkit-free on `load_core()` (no top-level Qt imports) and must never depend on `PySide6.QtTest` so it works inside packaged `.app` and `.exe` builds.
+
+3. **Preserve Production Security Invariants**:
+   - Never weaken `nulz-org/studio` production security boundaries (HTTPS allowlists, port 443 validation, SHA-256 verification, J2534 registry discovery, or CAN TX confirmation gates) for test convenience.
+
+---
+
+## Required Verification Gates
+
+Run locally before opening a pull request:
+
+| Gate | Command | Scope |
+| --- | --- | --- |
+| Lint & Format | `make lint` | `ruff check .` and `ruff format --check .` |
+| Unit & Contract Tests | `make test-unit` | `tests/` (harness, bridge plugin contract, bridge runtime contract, visual engine) |
+| Live E2E Suites | `make test-e2e` | `suites/` against an isolated `nulz studio` subprocess |
+| Full Suite | `make test-all` | Runs `lint`, `test-unit`, and `test-e2e` |
+
+---
+
+## Code Style & Git Conventions
+
+- All repository code, docstrings, comments, documentation, and commit messages are written in clean, neutral, professional English using ASCII punctuation.
+- Never commit or push directly to `master` (`master` is protected by a repository ruleset requiring pull requests). Always create a dedicated branch (for example, `feat/...`, `fix/...`, `docs/...`, `chore/...`) and merge via a pull request.
+- Use Conventional Commits: `type(scope): concise present-tense description`.
+- Write documentation and commit/PR descriptions as self-contained artifacts describing the current state, without process narrative or phase labels.
+- Do not include AI, model, or tool attribution trailers or footers in commits, code, or documentation.
