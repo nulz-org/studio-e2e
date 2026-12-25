@@ -5,120 +5,29 @@ from __future__ import annotations
 import argparse
 import contextlib
 import shutil
-import struct
-import subprocess
 import sys
 from pathlib import Path
 from typing import Literal
+
+if __package__ in (None, ""):
+    _repo_root = str(Path(__file__).resolve().parents[2])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+
+from lab._win32_toolchain import (
+    find_mingw_gcc,
+    find_msvc_vcvars,
+    read_pe_bitness,
+    run_checked,
+    run_msvc_cl,
+)
 
 MOCK_PASSTHRU_DIR = Path(__file__).resolve().parent
 MOCK_PASSTHRU_C = MOCK_PASSTHRU_DIR / "mock_passthru.c"
 MOCK_PASSTHRU_DEF = MOCK_PASSTHRU_DIR / "mock_passthru.def"
 _PASSTHRU_ROOT_SUBKEY = r"SOFTWARE\PassThruSupport.04.04"
 _PASSTHRU_WOW64_DISPLAY_ROOT = r"HKLM\SOFTWARE\WOW6432Node\PassThruSupport.04.04"
-
-_VSWHERE_CANDIDATES: tuple[Path, ...] = (
-    Path(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"),
-    Path(r"C:\Program Files\Microsoft Visual Studio\Installer\vswhere.exe"),
-)
-
-_VCVARS_REL_PATHS: tuple[str, ...] = (
-    r"VC\Auxiliary\Build\vcvars32.bat",
-    r"VC\Auxiliary\Build\vcvarsall.bat",
-)
-
-
-def read_pe_bitness(path: Path) -> int | None:
-    """Inspect a Windows PE header and return 32 or 64, or None if unavailable."""
-    result: int | None = None
-    try:
-        if path.is_file():
-            with path.open("rb") as fh:
-                dos = fh.read(64)
-                if len(dos) >= 64 and dos[:2] == b"MZ":
-                    pe_offset = struct.unpack_from("<I", dos, 0x3C)[0]
-                    fh.seek(pe_offset)
-                    sig_and_hdr = fh.read(6)
-                    if len(sig_and_hdr) >= 6 and sig_and_hdr[:4] == b"PE\x00\x00":
-                        machine = struct.unpack_from("<H", sig_and_hdr, 4)[0]
-                        if machine == 0x014C:
-                            result = 32
-                        elif machine in (0x8664, 0xAA64):
-                            result = 64
-    except OSError:
-        return None
-    return result
-
-
-def _no_window_flags() -> int:
-    if sys.platform == "win32":
-        return int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
-    return 0
-
-
-def _find_vswhere() -> Path | None:
-    found = shutil.which("vswhere.exe") or shutil.which("vswhere")
-    if found is not None and found:
-        return Path(found)
-    for cand in _VSWHERE_CANDIDATES:
-        if cand.is_file():
-            return cand
-    return None
-
-
-def _vswhere_roots() -> list[Path]:
-    vswhere = _find_vswhere()
-    if vswhere is None:
-        return []
-    proc = subprocess.run(  # noqa: S603
-        [
-            str(vswhere),
-            "-latest",
-            "-products",
-            "*",
-            "-requires",
-            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-            "-property",
-            "installationPath",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        creationflags=_no_window_flags(),
-    )
-    if proc.returncode != 0:
-        return []
-    return [Path(raw) for line in proc.stdout.splitlines() if (raw := line.strip())]
-
-
-def _standard_vs_roots() -> list[Path]:
-    roots: list[Path] = []
-    for year in ("2022", "2019"):
-        for edition in ("Enterprise", "Professional", "Community", "BuildTools"):
-            for base in (r"C:\Program Files", r"C:\Program Files (x86)"):
-                cand = Path(rf"{base}\Microsoft Visual Studio\{year}\{edition}")
-                if cand.is_dir():
-                    roots.append(cand)
-    return roots
-
-
-def _find_msvc_vcvars32() -> tuple[Path, tuple[str, ...]] | None:
-    for root in _vswhere_roots() + _standard_vs_roots():
-        vcvars32 = root / _VCVARS_REL_PATHS[0]
-        if vcvars32.is_file():
-            return (vcvars32, ())
-        vcvarsall = root / _VCVARS_REL_PATHS[1]
-        if vcvarsall.is_file():
-            return (vcvarsall, ("x86",))
-    return None
-
-
-def _find_mingw32_gcc() -> Path | None:
-    for name in ("i686-w64-mingw32-gcc", "i686-w64-mingw32-gcc.exe"):
-        found = shutil.which(name)
-        if found is not None and found:
-            return Path(found)
-    return None
+_BUILD_LABEL = "mock_passthru compilation"
 
 
 def _find_host_cc_optional() -> Path | None:
@@ -140,64 +49,42 @@ def has_compiler(target: Literal["auto", "win32-x86", "host"] = "auto") -> bool:
     """Return True if a C compiler is available for the requested build target."""
     effective = ("win32-x86" if sys.platform == "win32" else "host") if target == "auto" else target
     if effective == "win32-x86":
-        return (
-            sys.platform == "win32" and _find_msvc_vcvars32() is not None
-        ) or _find_mingw32_gcc() is not None
+        return (sys.platform == "win32" and find_msvc_vcvars("x86") is not None) or find_mingw_gcc(
+            "x86"
+        ) is not None
     if effective == "host":
         return _find_host_cc_optional() is not None
     raise ValueError(f"Unsupported build target: {target!r}")
 
 
-def _run_checked(cmd: list[str], *, cwd: Path) -> None:
-    res = subprocess.run(  # noqa: S603
-        cmd,
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        check=False,
-        creationflags=_no_window_flags(),
-    )
-    if res.returncode != 0:
-        detail = (res.stderr or res.stdout or "").strip()
-        raise RuntimeError(f"mock_passthru compilation failed (rc={res.returncode}): {detail}")
-
-
 def _build_win32_msvc(src: Path, def_file: Path, out: Path, tmp_out: Path) -> bool:
-    vc = _find_msvc_vcvars32()
+    vc = find_msvc_vcvars("x86")
     if vc is None:
         return False
-    vcvars_path, vcvars_args = vc
     obj_path = out.with_name(f".{out.stem}.obj")
     lib_path = out.with_name(f".{out.stem}.lib")
     exp_path = out.with_name(f".{out.stem}.exp")
-    bat_path = out.with_name(f".{out.stem}.build.cmd")
-    vcvars_call = f'call "{vcvars_path}"'
-    if vcvars_args:
-        vcvars_call += " " + " ".join(vcvars_args)
     cl_cmd = (
         "cl.exe /nologo /O2 /W4 /WX /MT /LD /D_CRT_SECURE_NO_WARNINGS "
         f'/Fo:"{obj_path}" /Fe:"{tmp_out}" "{src}" '
         f'/link /DEF:"{def_file}" /IMPLIB:"{lib_path}" ws2_32.lib'
     )
-    bat_path.write_text(
-        "\r\n".join(("@echo off", f"{vcvars_call} || exit /b 1", cl_cmd)) + "\r\n",
-        encoding="utf-8",
+    run_msvc_cl(
+        vcvars=vc,
+        cl_cmd=cl_cmd,
+        work_dir=out.parent,
+        stem=out.stem,
+        extra_cleanup=(obj_path, lib_path, exp_path),
+        label=_BUILD_LABEL,
     )
-    try:
-        _run_checked(["cmd.exe", "/d", "/c", str(bat_path)], cwd=out.parent)
-    finally:
-        for artifact in (obj_path, lib_path, exp_path, bat_path):
-            if artifact.exists():
-                with contextlib.suppress(OSError):
-                    artifact.unlink()
     return True
 
 
 def _build_win32_mingw(src: Path, def_file: Path, out: Path, tmp_out: Path) -> bool:
-    gcc = _find_mingw32_gcc()
+    gcc = find_mingw_gcc("x86")
     if gcc is None:
         return False
-    _run_checked(
+    run_checked(
         [
             str(gcc),
             "-shared",
@@ -215,6 +102,7 @@ def _build_win32_mingw(src: Path, def_file: Path, out: Path, tmp_out: Path) -> b
             "-static-libgcc",
         ],
         cwd=out.parent,
+        label=_BUILD_LABEL,
     )
     return True
 
@@ -237,7 +125,7 @@ def _build_host_shared(src: Path, out: Path, tmp_out: Path) -> None:
         str(tmp_out),
         str(src),
     ]
-    _run_checked(cmd, cwd=out.parent)
+    run_checked(cmd, cwd=out.parent, label=_BUILD_LABEL)
 
 
 def _build_win32_target(out: Path, tmp_out: Path) -> None:

@@ -28,7 +28,13 @@ from lab.mock_catalog_updater import (
     build_updater_scenario,
     write_mock_services_config,
 )
-from lab.mock_cli_agent import MOCK_CLI_SCRIPT, create_mock_cli_wrapper, format_mcp_directive
+from lab.mock_cli_agent import (
+    MOCK_CLI_SCRIPT,
+    WIN32_LAUNCHER_C,
+    create_mock_cli_wrapper,
+    format_mcp_directive,
+)
+from lab.mock_cli_agent import _win32_build as win32_launcher_build
 from lab.mock_cli_agent.mock_cli import _append_trace_log, detect_engine
 from lab.virtual_ecu import (
     DBC_TELEMETRY_CAN_ID,
@@ -1108,7 +1114,23 @@ def test_build_updater_scenario_and_write_config(tmp_path: Path) -> None:
     assert leftovers == []
 
 
-def test_create_mock_cli_wrapper_platforms_and_exec(tmp_path: Path) -> None:
+def test_create_mock_cli_wrapper_platforms_and_exec(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert WIN32_LAUNCHER_C.is_file()
+    launcher_src = WIN32_LAUNCHER_C.read_text(encoding="utf-8")
+    for token in (
+        "GetCommandLineW",
+        "CreateProcessW",
+        "CreateJobObjectW",
+        "JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE",
+        "AssignProcessToJobObject",
+        "ResumeThread",
+        ".launch",
+    ):
+        assert token in launcher_src
+
     py_posix = "/opt/my python/python3"
     posix = create_mock_cli_wrapper(
         tmp_path / "posix",
@@ -1128,14 +1150,33 @@ def test_create_mock_cli_wrapper_platforms_and_exec(tmp_path: Path) -> None:
         name="mock-cli.py",
         python_executable=py_win,
         platform_name="win32",
+        prefer_native_exe=False,
     )
     assert win.name == "mock-cli.cmd"
     assert win.read_bytes() == f'@echo off\r\n"{py_win}" "{MOCK_CLI_SCRIPT}" %*\r\n'.encode()
 
+    win_from_exe = create_mock_cli_wrapper(
+        tmp_path / "win_exe_suffix",
+        name="mock-cli.exe",
+        python_executable=py_win,
+        platform_name="win32",
+        prefer_native_exe=False,
+    )
+    assert win_from_exe.name == "mock-cli.cmd"
+
     live = create_mock_cli_wrapper(tmp_path / "live", name="mock-cli-live")
+    if sys.platform == "win32":
+        assert live.suffix == ".exe"
+        launch_file = live.with_suffix(".launch")
+        assert launch_file.is_file()
+        assert launch_file.read_bytes() == (f"{sys.executable}\n{MOCK_CLI_SCRIPT}\n").encode()
+
+    trace_log = tmp_path / "live-trace.jsonl"
+    monkeypatch.setenv("NULZ_E2E_MOCK_CLI_LOG", str(trace_log))
+    system_prompt = '& | < > (test)\nLine 2 "quoted" %PATH%'
     stdin_msg = json.dumps({"type": "user", "message": {"role": "user", "content": "ping"}})
     proc = subprocess.run(
-        [str(live), "--input-format=stream-json"],
+        [str(live), "--input-format=stream-json", "--append-system-prompt", system_prompt],
         input=stdin_msg + "\n",
         cwd=str(tmp_path),
         capture_output=True,
@@ -1149,6 +1190,87 @@ def test_create_mock_cli_wrapper_platforms_and_exec(tmp_path: Path) -> None:
         e.get("type") == "stream_event" and "MOCK_CLAUDE_OK:" in e["event"]["delta"]["text"]
         for e in events
     )
+    logged = _read_jsonl(trace_log)
+    assert len(logged) == 1
+    assert "--append-system-prompt" in logged[0]["argv"]
+    idx = logged[0]["argv"].index("--append-system-prompt")
+    assert logged[0]["argv"][idx + 1] == system_prompt
+
+
+def test_win32_launcher_build_helpers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert isinstance(win32_launcher_build.has_win32_launcher_compiler(), bool)
+
+    formatted = win32_launcher_build.format_launch_file(
+        r"C:\Program Files\Python\python.exe",
+        r"C:\work\mock_cli.py",
+    )
+    assert formatted == "C:\\Program Files\\Python\\python.exe\nC:\\work\\mock_cli.py\n"
+
+    for bad_val in ("", "line1\nline2", "line1\rline2", "bad\x00path"):
+        with pytest.raises(ValueError):
+            win32_launcher_build.format_launch_file(bad_val, r"C:\work\mock_cli.py")
+        with pytest.raises(ValueError):
+            win32_launcher_build.format_launch_file(r"C:\Python\python.exe", bad_val)
+
+    def _forbid_discovery(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("compiler discovery must not run when launcher cache is populated")
+
+    monkeypatch.setattr("lab.mock_cli_agent.sys.platform", "win32")
+    monkeypatch.setattr(win32_launcher_build, "_LAUNCHER_CACHE", {})
+    monkeypatch.setattr(win32_launcher_build, "find_msvc_vcvars", _forbid_discovery)
+    monkeypatch.setattr(win32_launcher_build, "find_mingw_gcc", _forbid_discovery)
+
+    cache_tmp = tmp_path / "cached_tmp"
+    cache_dir = cache_tmp / "nulz-e2e-mock-cli-launcher"
+    cache_dir.mkdir(parents=True)
+    digest = hashlib.sha256(WIN32_LAUNCHER_C.read_bytes()).hexdigest()[:16]
+    arch = win32_launcher_build._sanitized_arch()
+    pe64_blob = (
+        b"MZ" + b"\x00" * 0x3A + struct.pack("<I", 0x40) + b"PE\x00\x00" + struct.pack("<H", 0x8664)
+    )
+    cached_exe = cache_dir / f"mock-cli-launcher-{digest}-{arch}.exe"
+    cached_exe.write_bytes(pe64_blob)
+    monkeypatch.setattr(win32_launcher_build.tempfile, "gettempdir", lambda: str(cache_tmp))
+
+    native = create_mock_cli_wrapper(
+        tmp_path / "native",
+        name="mock-cli.cmd",
+        python_executable=r"C:\Python\python.exe",
+        platform_name="win32",
+        prefer_native_exe=True,
+    )
+    assert native.name == "mock-cli.exe"
+    assert native.read_bytes() == pe64_blob
+    assert (
+        native.with_suffix(".launch").read_bytes()
+        == (f"C:\\Python\\python.exe\n{MOCK_CLI_SCRIPT}\n").encode()
+    )
+
+    monkeypatch.setattr(win32_launcher_build, "_LAUNCHER_CACHE", {})
+    monkeypatch.setattr(win32_launcher_build, "find_msvc_vcvars", lambda _arch="any": None)
+    monkeypatch.setattr(win32_launcher_build, "find_mingw_gcc", lambda _arch="any": None)
+    monkeypatch.setattr(win32_launcher_build.tempfile, "gettempdir", lambda: str(tmp_path / "tmp"))
+    with pytest.raises(RuntimeError, match="No Windows C compiler found"):
+        create_mock_cli_wrapper(
+            tmp_path / "missing_compiler",
+            name="mock-cli.cmd",
+            python_executable=r"C:\Python\python.exe",
+            platform_name="win32",
+            prefer_native_exe=True,
+        )
+
+    from lab import _win32_toolchain as win32_toolchain
+
+    def _only_bare_gcc(name: str) -> str | None:
+        if name in ("gcc", "gcc.exe"):
+            return r"C:\msys64\usr\bin\gcc.exe"
+        return None
+
+    monkeypatch.setattr(win32_toolchain.shutil, "which", _only_bare_gcc)
+    assert win32_toolchain.find_mingw_gcc("any") is None
 
 
 def _live_tx(core: VirtualEcuCore, data: bytes) -> bytes:
