@@ -827,8 +827,8 @@ def test_live_launch_transport_protocol_channel_bitrate_listen_only_flags(
             settings_overrides={
                 "auto_connect": True,
                 "connection": {
-                    "provider_id": "e2e-virtual-can",
-                    "interface": "virtual-can",
+                    "provider_id": "python-can",
+                    "interface": "pcan",
                     "channel": "127.0.0.1:1",
                     "bitrate": 500000,
                     "listen_only": False,
