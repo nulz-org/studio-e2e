@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shlex
 import shutil
 import sys
@@ -64,9 +65,87 @@ def create_mock_cli_wrapper(
     return wrapper
 
 
+def create_mock_node_cmd_shim(
+    dest_dir: Path,
+    *,
+    name: str = "claude.cmd",
+    python_executable: str | Path | None = None,
+) -> Path:
+    """Create an npm-style ``.cmd`` shim invoking ``node`` on a JS launcher for ``mock_cli.py``.
+
+    The generated batch wrapper matches the ``cmd-shim`` structure unwrapped by
+    ``nulz.agent.cli_windows.unwrap_windows_node_cmd_shim()`` without environment
+    mutations, so multi-line arguments survive via direct ``node.exe`` execution.
+    """
+    py_exe = str(sys.executable if python_executable is None else python_executable)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    stem = name
+    lower_stem = stem.lower()
+    for suffix in (".cmd", ".bat"):
+        if lower_stem.endswith(suffix):
+            stem = stem[: -len(suffix)]
+            break
+    pkg_dir = f"mock-{stem}"
+    script_dir = dest_dir / "node_modules" / pkg_dir
+    script_dir.mkdir(parents=True, exist_ok=True)
+    js_script = script_dir / "cli.js"
+    js_body = (
+        '"use strict";\n'
+        'const { spawn } = require("node:child_process");\n'
+        f"const pyExe = {json.dumps(py_exe)};\n"
+        f"const mockCli = {json.dumps(str(MOCK_CLI_SCRIPT))};\n"
+        "const child = spawn(pyExe, [mockCli, ...process.argv.slice(2)], {\n"
+        '  stdio: "inherit",\n'
+        "  windowsHide: true,\n"
+        "});\n"
+        'child.on("error", (err) => {\n'
+        '  process.stderr.write(String(err) + "\\n");\n'
+        "  process.exit(1);\n"
+        "});\n"
+        'child.on("exit", (code, signal) => {\n'
+        "  if (signal) {\n"
+        "    process.kill(process.pid, signal);\n"
+        "    return;\n"
+        "  }\n"
+        "  process.exit(code === null ? 1 : code);\n"
+        "});\n"
+    )
+    js_script.write_bytes(js_body.encode("utf-8"))
+
+    wrapper = dest_dir / f"{stem}.cmd"
+    rel_script = f"node_modules\\{pkg_dir}\\cli.js"
+    exec_line = (
+        'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  '
+        f'"%dp0%\\{rel_script}" %*'
+    )
+    cmd_lines = (
+        "@ECHO off",
+        "GOTO start",
+        ":find_dp0",
+        "SET dp0=%~dp0",
+        "EXIT /b",
+        ":start",
+        "SETLOCAL",
+        "CALL :find_dp0",
+        "",
+        'IF EXIST "%dp0%\\node.exe" (',
+        '  SET "_prog=%dp0%\\node.exe"',
+        ") ELSE (",
+        '  SET "_prog=node"',
+        "  SET PATHEXT=%PATHEXT:;.JS;=;%",
+        ")",
+        "",
+        exec_line,
+        "",
+    )
+    wrapper.write_bytes("\r\n".join(cmd_lines).encode("utf-8"))
+    return wrapper
+
+
 __all__ = [
     "MOCK_CLI_SCRIPT",
     "WIN32_LAUNCHER_C",
     "create_mock_cli_wrapper",
+    "create_mock_node_cmd_shim",
     "format_mcp_directive",
 ]

@@ -6,20 +6,25 @@ import hashlib
 import threading
 from typing import TYPE_CHECKING, Any
 
-from nulz.plugins.flashers.uds_flash import UdsFlashConfig, UdsFlashProvider
 from nulz.rom.checksum_core import recalculate_checksums, verify_checksums
 from nulz_studio_sdk import (
     ChecksumError,
     ChecksumReport,
     DiagnosticsExtensionProvider,
     DiagnosticTargetSpec,
-    FlashCapabilities,
     LiveAllocationItem,
     LiveResourceUsage,
     LiveSyncState,
     LiveTuningError,
     LiveTuningStateListener,
     LiveTuningStatus,
+)
+
+from ._flash_provider import (
+    E2E_ROM_ID,
+    E2E_ROM_SIZE,
+    E2E_SEED_KEY_XOR,
+    E2EUdsFlashProvider,
 )
 
 if TYPE_CHECKING:
@@ -30,9 +35,18 @@ if TYPE_CHECKING:
     from nulz_studio_sdk import TableDefProtocol as TableDef
     from nulz_studio_sdk import Transaction
 
-E2E_ROM_ID = "E2E_SYNTH_8K"
-E2E_ROM_SIZE = 0x2000
-E2E_SEED_KEY_XOR = 0xA5
+__all__ = [
+    "E2E_ROM_ID",
+    "E2E_ROM_SIZE",
+    "E2E_SEED_KEY_XOR",
+    "LIVE_TUNING_RX_CAN_ID",
+    "LIVE_TUNING_TX_CAN_ID",
+    "E2EDiagnosticsExtension",
+    "E2ELiveTuningManager",
+    "E2ELiveTuningProvider",
+    "E2ESynthChecksumProvider",
+    "E2EUdsFlashProvider",
+]
 
 LIVE_TUNING_TX_CAN_ID = 0x7A0
 LIVE_TUNING_RX_CAN_ID = 0x7A8
@@ -68,10 +82,6 @@ def _group_contiguous_addresses(
             length = 1
     chunks.append((start, length))
     return chunks
-
-
-def _e2e_seed_key(seed: bytes) -> bytes:
-    return bytes(b ^ E2E_SEED_KEY_XOR for b in seed)
 
 
 class E2ESynthChecksumProvider:
@@ -129,48 +139,6 @@ class E2EDiagnosticsExtension(DiagnosticsExtensionProvider):
                 description="Out-of-process VirtualECU ISO 14229-1 UDS diagnostic target",
                 order=20,
             ),
-        )
-
-
-class E2EUdsFlashProvider(UdsFlashProvider):
-    """Target-qualified UDS flasher bound to the 8 KiB VirtualECU ROM layout."""
-
-    provider_id: str = "e2e.uds_flash"
-    display_name: str = "E2E Virtual UDS Flasher"
-    supported_ecus: tuple[str, ...] = (E2E_ROM_ID,)
-
-    def __init__(self) -> None:
-        super().__init__(
-            config=UdsFlashConfig(
-                tx_id=0x7E0,
-                rx_id=0x7E8,
-                base_address=0x00000000,
-                rom_size=E2E_ROM_SIZE,
-                block_size=0x1000,
-                read_chunk_size=0x80,
-                transfer_chunk_size=0x400,
-                security_level=0x01,
-                seed_key_fn=_e2e_seed_key,
-                erase_routine_id=0xFF00,
-                check_memory_routine_id=0xFF01,
-                hardware_qualified=True,
-                timeout_s=2.0,
-            )
-        )
-
-    def capabilities(self) -> FlashCapabilities:
-        return FlashCapabilities(
-            supports_read=True,
-            supports_verify=True,
-            supports_write=True,
-            supports_block_write=True,
-            supports_recovery=True,
-            write_hardware_qualified=True,
-            read_only_default=True,
-            supported_transports=("e2e-virtual-can", "j2534", "sm2", "gs_usb", "python-can"),
-            expected_rom_sizes=(E2E_ROM_SIZE,),
-            block_size=0x1000,
-            notes="Target-qualified VirtualECU UDS 0x27/0x34/0x36/0x37 flasher.",
         )
 
 

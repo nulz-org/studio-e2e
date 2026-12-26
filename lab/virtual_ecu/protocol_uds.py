@@ -5,25 +5,25 @@ from __future__ import annotations
 import struct
 
 from .protocol_state import (
-    DEFAULT_CAL_ID,
-    DEFAULT_HW_NUMBER,
-    DEFAULT_PART_NUMBER,
     DEFAULT_SEED,
-    DEFAULT_SW_VERSION,
-    DEFAULT_VIN,
+    EEPROM_BASE_ADDRESS,
     SEED_KEY_XOR,
     TransferState,
     VirtualEcuState,
 )
 
-_DID_VALUES: dict[int, bytes] = {
-    0xF181: DEFAULT_CAL_ID.encode("ascii"),
-    0xF187: DEFAULT_PART_NUMBER.encode("ascii"),
-    0xF189: DEFAULT_SW_VERSION.encode("ascii"),
-    0xF190: DEFAULT_VIN.encode("ascii"),
-    0xF191: DEFAULT_HW_NUMBER.encode("ascii"),
-    0xF195: DEFAULT_SW_VERSION.encode("ascii"),
-}
+
+def _read_did_bytes(state: VirtualEcuState, did: int) -> bytes | None:
+    values = {
+        0xF181: state.cal_id,
+        0xF187: state.part_number,
+        0xF189: state.sw_version,
+        0xF190: state.vin,
+        0xF191: state.hw_number,
+        0xF195: state.sw_version,
+    }
+    text = values.get(did)
+    return text.encode("ascii") if text is not None else None
 
 
 def _decode_addr_len(alfid: int, raw: bytes) -> tuple[int, int] | None:
@@ -58,6 +58,7 @@ def _handle_ecu_reset(state: VirtualEcuState, req: bytes) -> bytes:
         return b"\x7f\x11\x12"
     state.reset_session()
     state.live_ram_patches.clear()
+    state.stats["ecu_resets"] += 1
     return b"\x51\x01"
 
 
@@ -110,14 +111,14 @@ def _handle_read_dtc(state: VirtualEcuState, req: bytes) -> bytes:
     return b"\x7f\x19\x12"
 
 
-def _handle_read_did(req: bytes) -> bytes:
+def _handle_read_did(state: VirtualEcuState, req: bytes) -> bytes:
     body = req[1:]
     if not body or len(body) % 2 != 0:
         return b"\x7f\x22\x13"
     out = bytearray((0x62,))
     for idx in range(0, len(body), 2):
         did = struct.unpack(">H", body[idx : idx + 2])[0]
-        val = _DID_VALUES.get(did)
+        val = _read_did_bytes(state, did)
         if val is None:
             return b"\x7f\x22\x31"
         out.extend(body[idx : idx + 2])
@@ -132,9 +133,40 @@ def _handle_read_mem(state: VirtualEcuState, req: bytes) -> bytes:
     if decoded is None:
         return b"\x7f\x23\x13"
     addr, size = decoded
-    if size <= 0 or addr + size > len(state.rom):
+    if size <= 0:
+        return b"\x7f\x23\x31"
+    eep_end = EEPROM_BASE_ADDRESS + len(state.eeprom)
+    if addr >= EEPROM_BASE_ADDRESS and addr + size <= eep_end:
+        rel = addr - EEPROM_BASE_ADDRESS
+        return bytes((0x63,)) + bytes(state.eeprom[rel : rel + size])
+    if addr + size > len(state.rom):
         return b"\x7f\x23\x31"
     return bytes((0x63,)) + bytes(state.rom[addr : addr + size])
+
+
+def _handle_write_mem(state: VirtualEcuState, req: bytes) -> bytes:
+    if len(req) < 5:
+        return b"\x7f\x3d\x13"
+    if not state.security_unlocked:
+        return b"\x7f\x3d\x33"
+    alfid = req[1]
+    addr_len = alfid & 0x0F
+    size_len = (alfid >> 4) & 0x0F
+    decoded = _decode_addr_len(alfid, req[2:])
+    if decoded is None:
+        return b"\x7f\x3d\x13"
+    addr, size = decoded
+    data_off = 2 + addr_len + size_len
+    payload = req[data_off:]
+    if size <= 0 or len(payload) != size:
+        return b"\x7f\x3d\x13"
+    eep_end = EEPROM_BASE_ADDRESS + len(state.eeprom)
+    if addr < EEPROM_BASE_ADDRESS or addr + size > eep_end:
+        return b"\x7f\x3d\x31"
+    rel = addr - EEPROM_BASE_ADDRESS
+    state.eeprom[rel : rel + size] = payload
+    state.stats["eeprom_writes"] += 1
+    return bytes((0x7D, alfid)) + req[2:data_off]
 
 
 def _handle_security_access(state: VirtualEcuState, req: bytes) -> bytes:
@@ -253,13 +285,14 @@ def handle_uds_request(state: VirtualEcuState, req: bytes) -> bytes | None:
         0x11: lambda: _handle_ecu_reset(state, req),
         0x14: lambda: _handle_clear_dtc(state, req),
         0x19: lambda: _handle_read_dtc(state, req),
-        0x22: lambda: _handle_read_did(req),
+        0x22: lambda: _handle_read_did(state, req),
         0x23: lambda: _handle_read_mem(state, req),
         0x27: lambda: _handle_security_access(state, req),
         0x31: lambda: _handle_routine_control(state, req),
         0x34: lambda: _handle_request_download(state, req),
         0x36: lambda: _handle_transfer_data(state, req),
         0x37: lambda: _handle_transfer_exit(state),
+        0x3D: lambda: _handle_write_mem(state, req),
         0x3E: lambda: _handle_tester_present(req),
     }
     handler = handlers.get(sid)

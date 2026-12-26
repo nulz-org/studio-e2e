@@ -15,6 +15,13 @@ DEFAULT_HW_NUMBER = "HW-REV1"
 DEFAULT_SW_VERSION = SYNTH_ROM_ID
 DEFAULT_SEED = b"\x11\x22\x33\x44"
 SEED_KEY_XOR = 0xA5
+EEPROM_BASE_ADDRESS = 0x00100000
+EEPROM_SIZE = 256
+
+
+def default_eeprom() -> bytes:
+    """Return a deterministic 256-byte default Serial EEPROM image."""
+    return bytes((idx * 3 + 0x5A) & 0xFF for idx in range(EEPROM_SIZE))
 
 
 @dataclass
@@ -32,6 +39,12 @@ class VirtualEcuState:
     """In-memory state for a single VirtualECU instance."""
 
     rom: bytearray = field(default_factory=lambda: bytearray(build_synthetic_rom_image()))
+    eeprom: bytearray = field(default_factory=lambda: bytearray(default_eeprom()))
+    sw_version: str = DEFAULT_SW_VERSION
+    cal_id: str = DEFAULT_CAL_ID
+    part_number: str = DEFAULT_PART_NUMBER
+    hw_number: str = DEFAULT_HW_NUMBER
+    vin: str = DEFAULT_VIN
     rpm: float = 2400.0
     coolant_c: float = 88.0
     throttle_pct: float = 35.0
@@ -80,6 +93,8 @@ class VirtualEcuState:
             "listen_only_rejected": 0,
             "nrc78_emitted": 0,
             "flash_writes_committed": 0,
+            "eeprom_writes": 0,
+            "ecu_resets": 0,
         }
     )
 

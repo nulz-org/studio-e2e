@@ -1,0 +1,9 @@
+[plugin]
+id = "nulz.e2e.hw_stubs"
+name = "nulz E2E Hardware Transport Stubs"
+version = "0.1.0"
+api_version = "1.0"
+entrypoint = "nulz_e2e_hw_stubs:E2EHwStubsPlugin"
+default_enabled = false
+capabilities = []
+description = "Toolkit-free gs_usb, sm2, and serial-kline hardware stub injector for E2E testing."

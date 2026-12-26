@@ -100,7 +100,9 @@ _LIVE_HANDLERS = {
 }
 
 _OBD2_SIDS = frozenset({0x01, 0x02, 0x03, 0x04, 0x07, 0x09, 0x0A})
-_UDS_SIDS = frozenset({0x10, 0x11, 0x14, 0x19, 0x22, 0x23, 0x27, 0x31, 0x34, 0x36, 0x37, 0x3E})
+_UDS_SIDS = frozenset(
+    {0x10, 0x11, 0x14, 0x19, 0x22, 0x23, 0x27, 0x31, 0x34, 0x36, 0x37, 0x3D, 0x3E}
+)
 _SSM_SIDS = frozenset({0xA0, 0xA8, 0xB8, 0xBF})
 
 _TELEMETRY_FIELDS: tuple[str, ...] = (
@@ -137,6 +139,22 @@ def _apply_fault_cmd(state: VirtualEcuState, msg: dict[str, Any]) -> dict[str, A
     if "ecu_corrupted" in msg and msg["ecu_corrupted"] is not None:
         state.ecu_corrupted = bool(msg["ecu_corrupted"])
     return {"ok": True, "cmd": "set_fault"}
+
+
+_IDENTITY_FIELDS: tuple[str, ...] = (
+    "sw_version",
+    "cal_id",
+    "part_number",
+    "hw_number",
+    "vin",
+)
+
+
+def _apply_identity_cmd(state: VirtualEcuState, msg: dict[str, Any]) -> dict[str, Any]:
+    for field_name in _IDENTITY_FIELDS:
+        if field_name in msg and msg[field_name] is not None:
+            setattr(state, field_name, str(msg[field_name]))
+    return {"ok": True, "cmd": "set_identity"}
 
 
 def _apply_dtcs_cmd(state: VirtualEcuState, msg: dict[str, Any]) -> dict[str, Any]:
@@ -276,16 +294,17 @@ class VirtualEcuCore:
         if cmd == "set_vbat":
             self.state.vbat_v = float(msg["voltage"])
             return {"ok": True, "vbat_v": self.state.vbat_v}
-        if cmd == "set_telemetry":
-            return _apply_telemetry_cmd(self.state, msg)
-        if cmd == "set_fault":
-            return _apply_fault_cmd(self.state, msg)
-        if cmd == "set_dtcs":
-            return _apply_dtcs_cmd(self.state, msg)
         if cmd == "clear_tx_log":
             self.state.tx_log.clear()
             return {"ok": True, "cmd": "clear_tx_log"}
-        return None
+        handlers = {
+            "set_telemetry": _apply_telemetry_cmd,
+            "set_fault": _apply_fault_cmd,
+            "set_dtcs": _apply_dtcs_cmd,
+            "set_identity": _apply_identity_cmd,
+        }
+        handler = handlers.get(cmd)
+        return handler(self.state, msg) if handler is not None else None
 
     def snapshot(self) -> dict[str, Any]:
         """Return a JSON-serializable summary of current VirtualECU state."""
@@ -302,6 +321,14 @@ class VirtualEcuCore:
                 f"0x{k:04X}": v for k, v in sorted(self.state.live_ram_patches.items())
             },
             "live_ram_patch_count": len(self.state.live_ram_patches),
+            "eeprom_hex": bytes(self.state.eeprom).hex().upper(),
+            "identity": {
+                "sw_version": self.state.sw_version,
+                "cal_id": self.state.cal_id,
+                "part_number": self.state.part_number,
+                "hw_number": self.state.hw_number,
+                "vin": self.state.vin,
+            },
             "dtcs": {
                 "confirmed": list(self.state.obd_confirmed_dtcs),
                 "pending": list(self.state.obd_pending_dtcs),

@@ -20,8 +20,38 @@ concurrency:
 
 jobs:
   e2e:
-    name: Nightly E2E
+    name: Nightly E2E (source)
     uses: ./.github/workflows/_e2e-matrix.yml
     with:
       studio_ref: ${{ inputs.studio_ref || 'master' }}
-      summary_title: "E2E Nightly Summary"
+      summary_title: "E2E Nightly Summary (source)"
+
+  resolve-latest-release:
+    name: Resolve latest nulz-org/studio release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.latest.outputs.tag }}
+    steps:
+      - name: Query latest published release tag
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$(gh release list --repo nulz-org/studio --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // empty')"
+          echo "Resolved latest release tag: ${tag:-<none>}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
+  packaged_latest:
+    name: Nightly E2E (packaged latest release)
+    needs: [resolve-latest-release]
+    if: ${{ needs.resolve-latest-release.outputs.tag != '' }}
+    uses: ./.github/workflows/_e2e-matrix.yml
+    with:
+      studio_release_tag: ${{ needs.resolve-latest-release.outputs.tag }}
+      run_linux: false
+      run_visual_docker: false
+      run_macos: true
+      run_windows: true
+      run_plugin_suites: true
+      summary_title: "E2E Nightly Summary (packaged ${{ needs.resolve-latest-release.outputs.tag }})"
