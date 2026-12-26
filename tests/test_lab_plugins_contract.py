@@ -18,8 +18,10 @@ if TYPE_CHECKING:
 LAB_PLUGINS_DIR = REPO_ROOT / "lab" / "plugins"
 ECU_PACK_DIR = LAB_PLUGINS_DIR / "nulz_e2e_ecu_pack"
 SERVICES_MOCK_DIR = LAB_PLUGINS_DIR / "nulz_e2e_services_mock"
+HW_STUBS_DIR = LAB_PLUGINS_DIR / "nulz_e2e_hw_stubs"
 ECU_PACK_ID = "nulz.e2e.ecu_pack"
 SERVICES_MOCK_ID = "nulz.e2e.services_mock"
+HW_STUBS_ID = "nulz.e2e.hw_stubs"
 
 
 def _run_studio_python(
@@ -53,7 +55,7 @@ def test_lab_plugins_directory_layout_and_no_symlinks() -> None:
     symlinks = [str(p) for p in LAB_PLUGINS_DIR.rglob("*") if p.is_symlink()]
     assert not symlinks, f"Symlinks are forbidden under lab/plugins/: {symlinks}"
 
-    for plugin_dir in (ECU_PACK_DIR, SERVICES_MOCK_DIR):
+    for plugin_dir in (ECU_PACK_DIR, SERVICES_MOCK_DIR, HW_STUBS_DIR):
         assert plugin_dir.is_dir(), f"Missing plugin dir: {plugin_dir}"
         assert (plugin_dir / "plugin.toml").is_file(), f"Missing plugin.toml in {plugin_dir}"
 
@@ -79,6 +81,7 @@ plugins_dir = Path({str(LAB_PLUGINS_DIR)!r})
 targets = [
     ({ECU_PACK_ID!r}, Path({str(ECU_PACK_DIR)!r})),
     ({SERVICES_MOCK_ID!r}, Path({str(SERVICES_MOCK_DIR)!r})),
+    ({HW_STUBS_ID!r}, Path({str(HW_STUBS_DIR)!r})),
 ]
 results = {{}}
 for pid, pdir in targets:
@@ -162,6 +165,17 @@ print(json.dumps(payload))
     assert svc["default_states"][SERVICES_MOCK_ID] == "disabled"
     assert svc["enabled_states"][SERVICES_MOCK_ID] == "loaded", svc["enabled_errors"]
     assert svc["unloaded"] is True
+
+    hw = data["plugins"][HW_STUBS_ID]
+    assert hw["passed"] is True, f"hw_stubs errors: {hw['errors']}"
+    assert hw["plugin_id"] == HW_STUBS_ID
+    assert hw["default_enabled"] is False
+    assert hw["capabilities"] == []
+    assert hw["errors"] == []
+    assert hw["warnings"] == []
+    assert hw["default_states"][HW_STUBS_ID] == "disabled"
+    assert hw["enabled_states"][HW_STUBS_ID] == "loaded", hw["enabled_errors"]
+    assert hw["unloaded"] is True
 
     sample = data["sample_zip"]
     assert sample["passed"] is True, f"sample zip errors: {sample['errors']}"
@@ -965,3 +979,109 @@ print(json.dumps(payload))
         assert data["ok"] is True
         assert data["pyside6_imported"] is False
         assert data["shiboken6_imported"] is False
+
+
+def test_hw_stubs_register_ui_replaces_and_restores_transports(
+    studio_dir: Path,
+    studio_python: Path,
+    tmp_path: Path,
+) -> None:
+    cfg_path = tmp_path / "hw_stubs.json"
+    script = f"""
+import json, os, sys, types
+from pathlib import Path
+
+sys.path.insert(0, str(Path({str(HW_STUBS_DIR)!r})))
+from nulz_e2e_hw_stubs import CONFIG_ENV_VAR, E2EHwStubsPlugin
+from nulz_e2e_hw_stubs.plugin import _ensure_repo_root_on_path
+
+cfg_path = Path({str(cfg_path)!r})
+expected_repo_root = Path({str(REPO_ROOT)!r}).resolve()
+prev_env = os.environ.get(CONFIG_ENV_VAR)
+
+_ensure_repo_root_on_path()
+assert str(expected_repo_root) in sys.path
+assert (expected_repo_root / "lab" / "usb_stubs").is_dir()
+
+class _FakeRegistry:
+    def __init__(self, items):
+        self._items = dict(items)
+
+    def get(self, pid):
+        if pid not in self._items:
+            raise KeyError(pid)
+        return self._items[pid]
+
+    def register(self, provider):
+        self._items[provider.provider_id] = provider
+
+    def unregister(self, pid):
+        self._items.pop(pid, None)
+
+class _FakeUiContext:
+    def __init__(self, reg):
+        self.cleanups = []
+        self.window = types.SimpleNamespace(
+            controller=types.SimpleNamespace(transport_registry=reg)
+        )
+
+    def add_cleanup(self, fn):
+        self.cleanups.append(fn)
+
+orig_gs = types.SimpleNamespace(provider_id="gs_usb", marker="orig_gs")
+orig_sm2 = types.SimpleNamespace(provider_id="sm2", marker="orig_sm2")
+orig_sk = types.SimpleNamespace(provider_id="serial-kline", marker="orig_sk")
+reg = _FakeRegistry({{
+    "gs_usb": orig_gs,
+    "sm2": orig_sm2,
+    "serial-kline": orig_sk,
+}})
+
+try:
+    os.environ.pop(CONFIG_ENV_VAR, None)
+    plugin = E2EHwStubsPlugin()
+    plugin.register_ui(_FakeUiContext(reg))
+    assert reg.get("serial-kline") is orig_sk
+
+    cfg_path.write_text(
+        json.dumps(
+            {{"ecu_addr": "127.0.0.1:12345", "providers": ["gs_usb", "sm2", "serial-kline"]}}
+        ),
+        encoding="utf-8",
+    )
+    os.environ[CONFIG_ENV_VAR] = str(cfg_path)
+    had_serial = "serial" in sys.modules
+    if not had_serial:
+        sys.modules["serial"] = types.ModuleType("serial")
+    try:
+        ctx = _FakeUiContext(reg)
+        plugin.register_ui(ctx)
+        replaced_sk = reg.get("serial-kline")
+        assert replaced_sk is not orig_sk
+        assert replaced_sk.provider_id == "serial-kline"
+        assert ctx.cleanups
+        for fn in ctx.cleanups:
+            fn()
+        assert reg.get("serial-kline") is orig_sk
+        assert reg.get("gs_usb") is orig_gs
+        assert reg.get("sm2") is orig_sm2
+    finally:
+        if not had_serial:
+            sys.modules.pop("serial", None)
+finally:
+    if prev_env is None:
+        os.environ.pop(CONFIG_ENV_VAR, None)
+    else:
+        os.environ[CONFIG_ENV_VAR] = prev_env
+
+payload = {{
+    "ok": True,
+    "pyside6_imported": any(k == "PySide6" or k.startswith("PySide6.") for k in sys.modules),
+    "shiboken6_imported": any(k == "shiboken6" or k.startswith("shiboken6.") for k in sys.modules),
+}}
+print(json.dumps(payload))
+"""
+    data = _run_studio_python(studio_dir, studio_python, script)
+    assert data["ok"] is True
+    assert data["pyside6_imported"] is False
+    assert data["shiboken6_imported"] is False

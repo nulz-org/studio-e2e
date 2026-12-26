@@ -131,6 +131,9 @@ class VirtualEcuControlClient:
     def set_dtcs(self, **params: Any) -> dict[str, Any]:  # noqa: ANN401
         return self.command("set_dtcs", **params)
 
+    def set_identity(self, **values: str) -> dict[str, Any]:
+        return self.command("set_identity", **values)
+
     def clear_tx_log(self) -> dict[str, Any]:
         return self.command("clear_tx_log")
 
