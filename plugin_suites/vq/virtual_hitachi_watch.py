@@ -1,4 +1,4 @@
-"""Pure-stdlib helpers for ``vq.watch_v3``, ``nissan.ncs_0x2c``, stock CAN, and chassis ECUs."""
+"""Stdlib helpers for ``vq.watch_v3``, ``nissan.ncs_0x2c``/``0xac``, stock CAN, chassis ECUs."""
 
 from __future__ import annotations
 
@@ -349,12 +349,15 @@ class VirtualWatchV3:
 
 @dataclass
 class VirtualNcsDynamicLid:
-    """Stateful Nissan NCS ``0x2C`` Dynamic LID table (``0xE0..0xEF``, max 62 B)."""
+    """Stateful Nissan NCS ``0x2C`` and ``0xAC`` Dynamic LID table (max 62 B)."""
 
     _defs: dict[int, list[tuple[str, int, int]]] = field(default_factory=dict)
 
     def clear(self) -> None:
         self._defs.clear()
+
+    def has_lid(self, lid: int) -> bool:
+        return lid in self._defs
 
     def handle_0x2c(self, pdu: bytes) -> bytes:
         """Handle a ``0x2C`` PDU and return either ``0x6C <lid>`` or NRC ``0x7F 0x2C <nrc>``."""
@@ -369,6 +372,25 @@ class VirtualNcsDynamicLid:
             return err
         self._defs[lid] = entries
         return bytes((0x6C, lid))
+
+    def handle_0xac(self, pdu: bytes) -> bytes:
+        """Handle a ``0xAC`` PDU and return either ``0xEC <lid>`` or NRC ``0x7F 0xAC <nrc>``."""
+        if len(pdu) < 7 or (len(pdu) - 2) % 5 != 0:
+            return b"\x7f\xac\x12"
+        lid = pdu[1]
+        body = pdu[2:]
+        count = len(body) // 5
+        if count > NCS_DYNAMIC_LID_MAX_BYTES:
+            return b"\x7f\xac\x31"
+        entries: list[tuple[str, int, int]] = []
+        for idx in range(count):
+            pos = idx * 5
+            if body[pos] != 0x83:
+                return b"\x7f\xac\x12"
+            addr = struct.unpack_from(">I", body, pos + 1)[0]
+            entries.append(("ram", addr, 1))
+        self._defs[lid] = entries
+        return bytes((0xEC, lid))
 
     def _parse_0x2c_entries(self, body: bytes) -> tuple[list[tuple[str, int, int]], bytes | None]:
         entries: list[tuple[str, int, int]] = []

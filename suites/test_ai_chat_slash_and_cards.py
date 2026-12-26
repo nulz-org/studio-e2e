@@ -779,7 +779,9 @@ def test_scroll_latest_work_steps_and_multi_question_cards(
         description="work steps expanded showing thinking, ok, and error steps",
     )
     step_matches = client.query(step_loc).get("matches", [])
-    step_texts = [str(m.get("text") or "") for m in step_matches if isinstance(m, dict)]
+    step_texts = [
+        str(m.get("tooltip") or m.get("text") or "") for m in step_matches if isinstance(m, dict)
+    ]
     assert any("Thinking" in t for t in step_texts)
     assert any("get_dashboard_state" in t for t in step_texts)
     assert any("error" in t.lower() for t in step_texts)
@@ -821,7 +823,6 @@ def test_scroll_latest_work_steps_and_multi_question_cards(
     client.wait_for(qa_card_loc)
     _wait_for_feed_marker(session, "RPM, AFR, OilTemp")
 
-    first_title = client.get_widget_info({"ui_id": "dock.agent_chat.session_combo"})["current_text"]
     client.click({"ui_id": "dock.agent_chat.new_session_btn"})
     _wait_until(
         lambda: (
@@ -829,7 +830,9 @@ def test_scroll_latest_work_steps_and_multi_question_cards(
         ),
         description="switched to second session",
     )
-    client.select_combo({"ui_id": "dock.agent_chat.session_combo"}, text=first_title)
+    combo_info = client.get_widget_info({"ui_id": "dock.agent_chat.session_combo"})
+    other_idx = 1 - int(combo_info["current_index"])
+    client.select_combo({"ui_id": "dock.agent_chat.session_combo"}, index=other_idx)
     client.wait_for(qa_card_loc)
     _wait_for_feed_marker(session, "RPM, AFR, OilTemp")
 

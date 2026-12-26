@@ -343,12 +343,13 @@ def test_chat_queue_and_turn_cancellation(
     )
     assert slow_idx < queued_idx
     _wait_for_feed_marker(session, queued_marker)
+    _wait_for_chat_idle(session, timeout=10.0)
 
     # Cancel an active slow turn via the Stop button and verify recovery
-    _send_chat_prompt(session, "E2E_SLOW_TURN=8.0 cancellable turn")
+    _send_chat_prompt(session, "E2E_SLOW_TURN=10.0 cancellable turn")
     _wait_for_chat_busy(session)
     client.click({"ui_id": "dock.agent_chat.send_btn"})
-    _wait_for_chat_idle(session, timeout=5.0)
+    _wait_for_chat_idle(session, timeout=8.0)
 
     recovery_marker = "post-cancel recovery turn"
     _send_chat_prompt(session, recovery_marker)

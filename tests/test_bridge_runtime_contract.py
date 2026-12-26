@@ -224,6 +224,7 @@ def main() -> None:
 
     line_edit = QLineEdit("focus target", central)
     line_edit.setProperty("ui_id", "test.line_edit")
+    line_edit.setToolTip("Full tooltip text")
     layout.addWidget(line_edit)
 
     def _expect_err(exc_cls, expected_code: str, fn, label: str = ""):
@@ -275,10 +276,7 @@ def main() -> None:
         results["parity_count"] = len(client_methods)
 
         # 2. query respects limit=1.
-        q_res = run_with_qt_loop(
-            app,
-            lambda: client.query({"class_name": "QPushButton"}, limit=1),
-        )
+        q_res = run_with_qt_loop(app, lambda: client.query({"class_name": "QPushButton"}, limit=1))
         assert len(q_res["matches"]) == 1, q_res
         assert q_res["count"] >= 2, q_res
         assert q_res["truncated"] is True, q_res
@@ -286,31 +284,19 @@ def main() -> None:
         # 3. process_events(rounds=2, delay_ms=30) runs 10ms QTimer and returns delay_ms == 30.
         timer_fired: list[bool] = []
         QTimer.singleShot(10, lambda: timer_fired.append(True))
-        pe_res = run_with_qt_loop(
-            app,
-            lambda: client.process_events(rounds=2, delay_ms=30),
-        )
+        pe_res = run_with_qt_loop(app, lambda: client.process_events(rounds=2, delay_ms=30))
         assert pe_res["delay_ms"] == 30, pe_res
         assert timer_fired == [True], "expected 10ms timer to fire during process_events"
 
         # 4. within + properties locators.
-        card_b_btn = run_with_qt_loop(
-            app,
-            lambda: client.get_widget_info(
-                {"ui_id": "rom3d.surface_btn", "within": {"ui_id": "card.b"}}
-            ),
-        )
+        card_b_loc = {"ui_id": "rom3d.surface_btn", "within": {"ui_id": "card.b"}}
+        card_b_btn = run_with_qt_loop(app, lambda: client.get_widget_info(card_b_loc))
         assert card_b_btn["object_name"] == "btn_b", card_b_btn
-
-        toast_k2_btn = run_with_qt_loop(
-            app,
-            lambda: client.get_widget_info(
-                {
-                    "ui_id": "toast.action",
-                    "within": {"ui_id": "toast.item", "properties": {"toast_key": "k2"}},
-                }
-            ),
-        )
+        toast_loc = {
+            "ui_id": "toast.action",
+            "within": {"ui_id": "toast.item", "properties": {"toast_key": "k2"}},
+        }
+        toast_k2_btn = run_with_qt_loop(app, lambda: client.get_widget_info(toast_loc))
         assert toast_k2_btn["object_name"] == "toast_act_2", toast_k2_btn
 
         # 5. resolve_widget with strict=True and index=None raises AMBIGUOUS; index=0 succeeds.
@@ -426,29 +412,17 @@ def main() -> None:
         assert not popup_menu.isVisible()
 
         # 11. QTabWidget and QTableWidget info and click_tab.
-        tabs_info = run_with_qt_loop(
-            app,
-            lambda: client.get_widget_info({"ui_id": "test.tabs"}),
-        )
+        tabs_info = run_with_qt_loop(app, lambda: client.get_widget_info({"ui_id": "test.tabs"}))
         assert tabs_info["current_index"] == 0, tabs_info
         assert tabs_info["current_text"] == "Installed", tabs_info
         assert tabs_info["count"] == 2, tabs_info
 
-        run_with_qt_loop(
-            app,
-            lambda: client.click_tab({"ui_id": "test.tabs"}, text="Catalog"),
-        )
-        tabs_after = run_with_qt_loop(
-            app,
-            lambda: client.get_widget_info({"ui_id": "test.tabs"}),
-        )
+        run_with_qt_loop(app, lambda: client.click_tab({"ui_id": "test.tabs"}, text="Catalog"))
+        tabs_after = run_with_qt_loop(app, lambda: client.get_widget_info({"ui_id": "test.tabs"}))
         assert tabs_after["current_index"] == 1, tabs_after
         assert tabs_after["current_text"] == "Catalog", tabs_after
 
-        table_info = run_with_qt_loop(
-            app,
-            lambda: client.get_widget_info({"ui_id": "test.table"}),
-        )
+        table_info = run_with_qt_loop(app, lambda: client.get_widget_info({"ui_id": "test.table"}))
         assert table_info["current_index"] == 1, table_info
         assert table_info["count"] == 2, table_info
 
@@ -521,6 +495,32 @@ def main() -> None:
                 [(existing_file, "BAD_REQUEST"), (tmp_dir / "no_such_dir", "NOT_FOUND")],
                 sub_dir,
             )
+
+        # 12b. widget_info tooltip + select_list_item(right_click=True) on QTreeWidget.
+        le_info = run_with_qt_loop(app, lambda: client.get_widget_info({"ui_id": "test.line_edit"}))
+        assert le_info["tooltip"] == "Full tooltip text", le_info
+        btn_info = run_with_qt_loop(app, lambda: client.get_widget_info({"object_name": "btn_a"}))
+        assert btn_info["tooltip"] == "", btn_info
+        ctx_points: list[QPoint] = []
+        tloc = {"ui_id": "test.tree"}
+        tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        tree.customContextMenuRequested.connect(lambda pt: ctx_points.append(pt))
+        run_with_qt_loop(
+            app, lambda: client.select_list_item(tloc, text="Item A", right_click=True)
+        )
+        assert len(ctx_points) == 1, ctx_points
+        rc_async = run_with_qt_loop(
+            app,
+            lambda: client.select_list_item(
+                tloc, text="Item A", right_click=True, async_dispatch=True
+            ),
+        )
+        assert rc_async["dispatched"] is True, rc_async
+        dl_ctx = time.monotonic() + 2.0
+        while len(ctx_points) < 2 and time.monotonic() < dl_ctx:
+            app.processEvents()
+            time.sleep(0.005)
+        assert len(ctx_points) == 2, ctx_points
 
         # 13. Deferred QTreeWidgetItem action survives tree.clear() without RuntimeError.
         deferred = dispatch_action(

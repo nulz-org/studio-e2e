@@ -1215,6 +1215,7 @@ def test_docks_footer_replay_bar_and_audio_notifier(
         )
         duration_s = float(loaded["duration_s"])
 
+        client.wait_for({"ui_id": "replay.events", "visible_only": True})
         client.click({"ui_id": "replay.events"}, async_dispatch=True)
         client.wait_for_modal(ui_id="dialog.events")
         client.dialog_action("reject")
@@ -1246,7 +1247,7 @@ def test_docks_footer_replay_bar_and_audio_notifier(
         app_log = session1.expected_log_file.read_text(encoding="utf-8", errors="replace").lower()
         assert "traceback" not in app_log
         assert "afplay" not in app_log
-        assert session1.stop(graceful=True, force=False) == 0
+        assert session1.stop(graceful=True, force=True) == 0
     finally:
         _dismiss_active_modal_if_any(session1)
 

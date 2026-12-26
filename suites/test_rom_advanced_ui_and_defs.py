@@ -1018,16 +1018,18 @@ def test_rom_tree_advanced_multi_rom_pin_and_mirror_resync(
         )
 
         def _open_rev_tree_menu() -> None:
-            for y in (36, 32, 42, 48, 28, 56):
-                client.right_click(
-                    {"ui_id": "dock.rom_tree.tree"},
-                    pos=(72, y),
-                    async_dispatch=True,
-                )
-                client.process_events(rounds=2)
-                if client.get_state().get("active_popup") is not None:
-                    return
-            raise AssertionError("Failed to open context menu on Rev Limit tree item")
+            client.select_list_item(
+                {"ui_id": "dock.rom_tree.tree"},
+                text_contains="Rev Limit",
+                right_click=True,
+                expand=True,
+                async_dispatch=True,
+            )
+            client.wait_for_state(
+                lambda s: s.get("active_popup") is not None,
+                timeout=5.0,
+                description="Rev Limit context menu opened",
+            )
 
         _open_rev_tree_menu()
         client.trigger_action(text=f"Copy Address (0x{REV_LIMIT_ADDR:06X})")

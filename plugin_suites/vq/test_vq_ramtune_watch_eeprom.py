@@ -351,9 +351,10 @@ assert (
 
 can_prov = host.transports.get("e2e-virtual-can")
 watch_v3 = host.dynamic_watch.get("vq.watch_v3")
-ncs_watch = host.dynamic_watch.get("nissan.ncs_0x2c")
+ncs_watch = host.dynamic_watch.get("nissan.ncs_0x2c") or host.dynamic_watch.get("nissan.ncs_0xac")
 ncs_proto = host.protocols.get("nissan_ncs")
 assert watch_v3 is not None and ncs_watch is not None and ncs_proto is not None
+ncs_provider_id = ncs_watch.provider_id
 
 cat = watch_v3.catalog_for({"layout": "7mfk", "rom_id": "JK08A"})
 assert cat is not None
@@ -412,29 +413,46 @@ with VirtualEcuControlClient.from_addr(addr) as ctrl, can_prov.open(cfg) as can_
     stats_v3_cleared = ctrl.get_stats()
     v3_active_after_clear = watch_v3.status().active
 
-    # Part B: nissan.ncs_0x2c (0x2C dynamic LIDs 0xE0..0xEF + 0x21 read).
+    # Part B: Nissan NCS dynamic LID (nissan.ncs_0x2c or nissan.ncs_0xac).
     ncs = ncs_proto.create_session(can_conn)
     ncs.open()
     try:
         ncs.start_diagnostic_session(0xC0)
         plan_ncs = ncs_watch.plan(sigs, divider=1)
-        st_ncs = ncs_watch.apply(ncs, plan_ncs, allow_bench_fallback=False)
-        ncs_lid = ncs_watch.active_lid
-        ncs_mode = ncs_watch.mode
-        ncs_sample_1 = ncs_watch.read_sample(ncs, allow_bench_fallback=False)
+        if ncs_provider_id == "nissan.ncs_0x2c":
+            st_ncs = ncs_watch.apply(ncs, plan_ncs, allow_bench_fallback=False)
+            ncs_lid = ncs_watch.active_lid
+            ncs_mode = ncs_watch.mode
+            ncs_sample_1 = ncs_watch.read_sample(ncs, allow_bench_fallback=False)
 
-        ctrl.command("set_ram_bytes", addr=0xFFFF1170, data_hex="99")
-        ctrl.command("set_ram_bytes", addr=0xFFFF23FA, data_hex="1234")
-        ncs_sample_2 = ncs_watch.read_sample(ncs, allow_bench_fallback=False)
-        ncs_watch.clear(ncs)
+            ctrl.command("set_ram_bytes", addr=0xFFFF1170, data_hex="99")
+            ctrl.command("set_ram_bytes", addr=0xFFFF23FA, data_hex="1234")
+            ncs_sample_2 = ncs_watch.read_sample(ncs, allow_bench_fallback=False)
+            ncs_watch.clear(ncs)
 
-        # Fallback path when ECU rejects 0x2C with NRC 0x22.
-        ctrl.command("set_fault", reject_0x2c_with_nrc22=True)
-        ncs_watch.apply(ncs, plan_ncs, allow_bench_fallback=True)
-        fb_mode = ncs_watch.mode
-        fb_sample = ncs_watch.read_sample(ncs, allow_bench_fallback=True)
-        ncs_watch.clear(ncs)
-        ctrl.command("set_fault", reject_0x2c_with_nrc22=False)
+            # Fallback path when ECU rejects 0x2C with NRC 0x22.
+            ctrl.command("set_fault", reject_0x2c_with_nrc22=True)
+            ncs_watch.apply(ncs, plan_ncs, allow_bench_fallback=True)
+            fb_mode = ncs_watch.mode
+            fb_sample = ncs_watch.read_sample(ncs, allow_bench_fallback=True)
+            ncs_watch.clear(ncs)
+            ctrl.command("set_fault", reject_0x2c_with_nrc22=False)
+            ncs_active_after_clear = ncs_watch.status().active
+        else:
+            st_ncs = ncs_watch.apply(ncs, plan_ncs)
+            ncs_lid = ncs_watch.lid
+            ncs_mode = "0xac"
+            raw_1 = ncs.nissan_read_dynamic_lid(lid=ncs_watch.lid)
+            ncs_sample_1 = ncs_watch.decode_lid_response(raw_1)
+
+            ctrl.command("set_ram_bytes", addr=0xFFFF1170, data_hex="99")
+            ctrl.command("set_ram_bytes", addr=0xFFFF23FA, data_hex="1234")
+            raw_2 = ncs.nissan_read_dynamic_lid(lid=ncs_watch.lid)
+            ncs_sample_2 = ncs_watch.decode_lid_response(raw_2)
+            ncs_watch.clear(ncs)
+            ncs_active_after_clear = ncs_watch.status().active
+            fb_mode = None
+            fb_sample = None
     finally:
         ncs.close()
 
@@ -445,12 +463,14 @@ payload = {
     "v3_ecu_active": stats_v3_active["watch_active"],
     "v3_ecu_cleared": not stats_v3_cleared["watch_active"],
     "v3_active_after_clear": v3_active_after_clear,
+    "ncs_provider_id": ncs_provider_id,
     "ncs_active": st_ncs.active,
     "ncs_confirmed": st_ncs.confirmed,
     "ncs_lid": ncs_lid,
     "ncs_mode": ncs_mode,
     "ncs_sample_1": ncs_sample_1,
     "ncs_sample_2": ncs_sample_2,
+    "ncs_active_after_clear": ncs_active_after_clear,
     "fb_mode": fb_mode,
     "fb_sample": fb_sample,
 }
@@ -730,16 +750,24 @@ def test_vq_dynamic_watch_v3_and_ncs_0x2c(
 
     assert probe["ncs_active"] is True
     assert probe["ncs_confirmed"] is True
-    assert 0xE0 <= int(probe["ncs_lid"]) <= 0xEF
-    assert probe["ncs_mode"] == "0x2c"
-    for sample in (probe["ncs_sample_2"], probe["fb_sample"]):
+    assert probe["ncs_active_after_clear"] is False
+    if probe["ncs_provider_id"] == "nissan.ncs_0x2c":
+        assert 0xE0 <= int(probe["ncs_lid"]) <= 0xEF
+        assert probe["ncs_mode"] == "0x2c"
+        assert probe["fb_mode"] == "0x23_fb"
+        samples_2 = (probe["ncs_sample_2"], probe["fb_sample"])
+    else:
+        assert probe["ncs_provider_id"] == "nissan.ncs_0xac"
+        assert 0x80 <= int(probe["ncs_lid"]) <= 0xFE
+        assert probe["ncs_mode"] == "0xac"
+        samples_2 = (probe["ncs_sample_2"],)
+    for sample in samples_2:
         assert sample["watch:alpha_n_flow"] == pytest.approx(0x99, abs=1e-6)
         assert sample["watch:calculated_load"] == pytest.approx(
             0x80 * (100.0 / 255.0),
             abs=0.05,
         )
         assert sample["watch:etc_airflow_compensation_word_1218"] == pytest.approx(0x1234, abs=1e-6)
-    assert probe["fb_mode"] == "0x23_fb"
 
 
 def test_vq_hitachi_eeprom_10fa_and_wdt_reboot(

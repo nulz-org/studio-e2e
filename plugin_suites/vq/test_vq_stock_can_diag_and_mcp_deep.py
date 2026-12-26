@@ -494,6 +494,7 @@ def test_vq_events_exits_virtuals_aliases_and_road_dyno_presets(
         session, mcp = _connect_live_virtual_can(studio_launcher, vq_plugin_dir, server)
         client = session.client
         client.set_window_size(1440, 900, x=0, y=0)
+        _wait_for_live_values(mcp, {"selected_map": (1.0, 0.01)}, timeout=10.0)
 
         with VirtualEcuControlClient(server.host, server.port) as ctrl:
             ctrl.command("set_vq_state", selected_map=2)
