@@ -309,14 +309,12 @@ def _select_file_in_modal(session: StudioSession, path: Path) -> None:
 
 
 def _find_ext_toolbar_label(session: StudioSession, text: str) -> list[dict[str, Any]]:
-    # Note: QLabel("STARTER", visible_main_window) starts with isHidden()=True during live
-    # install, so _register_topbar_widget mounts its QAction hidden until startup/reload.
     res = session.client.query(
         {
             "class_name": "QLabel",
             "text": text,
             "within": {"ui_id": "shell.toolbar.ext"},
-            "visible_only": False,
+            "visible_only": True,
         }
     )
     matches = res.get("matches", [])

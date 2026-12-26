@@ -678,9 +678,7 @@ def test_menubar_shortcuts_and_sync_transitions(
         client.dialog_action("reject")
         client.wait_for_no_modal()
 
-        # On Linux/Windows, QMenuBar mnemonic "&Tools" collides with Alt+T, so
-        # exercise menu.view.new_tab via action dispatch cross-platform.
-        client.trigger_action(ui_id="menu.view.new_tab", async_dispatch=True)
+        client.key_press("T", modifiers=("Ctrl",), locator=canvas_loc, async_dispatch=True)
         client.wait_for_modal(class_name="QInputDialog")
         client.dialog_action("reject")
         client.wait_for_no_modal()
@@ -689,8 +687,18 @@ def test_menubar_shortcuts_and_sync_transitions(
         client.wait_for_modal(class_name="QInputDialog")
         client.dialog_action("reject")
         client.wait_for_no_modal()
-        # On Linux/Windows, ROM menu mnemonic "&ROM" collides with Alt+R.
-        client.trigger_action(ui_id="menu.rec.replay")
+
+        client.key_press(
+            "V",
+            modifiers=("Alt", "Shift"),
+            locator=canvas_loc,
+            async_dispatch=True,
+        )
+        client.wait_for_modal(ui_id="dialog.virtuals")
+        client.dialog_action("reject")
+        client.wait_for_no_modal()
+
+        client.key_press("R", modifiers=("Alt", "Shift"), locator=canvas_loc)
         client.wait_for({"ui_id": "replay.bar", "visible_only": True})
 
         _parse_mcp_json(

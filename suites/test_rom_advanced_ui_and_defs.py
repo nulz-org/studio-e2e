@@ -556,8 +556,7 @@ def test_live_tuning_popover_enable_edit_unmap_verify_diverge_and_actions(
             assert "Commit Changes to Flash..." in pop_btns
             assert "Disable Live Edit..." in pop_btns
 
-            # Note: prompt_disable_live_tuning's "Revert ECU back to Flash" calls
-            # live_revert_all() without disarming; verify RAM reverted, then disarm.
+            # "Revert ECU back to Flash" disarms Live Edit and reverts ECU RAM in one step.
             client.click(
                 {"class_name": "QPushButton", "text": "Disable Live Edit...", "scope": "popup"},
                 async_dispatch=True,
@@ -565,12 +564,25 @@ def test_live_tuning_popover_enable_edit_unmap_verify_diverge_and_actions(
             client.wait_for_modal(class_name="QMessageBox")
             client.dialog_action("button", button="Revert ECU back to Flash")
             client.wait_for_no_modal()
-            _wait_for_toast(session, "Reverted all live edits in ECU RAM")
+            _wait_for_toast(session, "Live Edit disabled and ECU RAM reverted to Flash")
             _wait_until(
                 lambda: int(ctrl.get_stats()["live_ram_patch_count"]) == 0,
                 timeout=10.0,
                 description="ECU RAM reverted after disable choice",
             )
+
+            # Disarmed popover exposes Enable Live Edit, Reconnect Sync, and Commit Changes.
+            _open_live_popover(client)
+            off_btns = _popup_button_texts(client)
+            assert "Enable Live Edit" in off_btns
+            assert "Reconnect Sync" in off_btns
+            assert "Commit Changes to Flash..." in off_btns
+
+            # Re-enable and verify the "Keep changes active in RAM" disable option as well.
+            client.click(
+                {"class_name": "QPushButton", "text": "Enable Live Edit", "scope": "popup"}
+            )
+            _wait_for_toast(session, "Live Edit enabled")
 
             _open_live_popover(client)
             client.click(
@@ -585,12 +597,7 @@ def test_live_tuning_popover_enable_edit_unmap_verify_diverge_and_actions(
             client.wait_for_no_modal()
             _wait_for_toast(session, "Live Edit disabled")
 
-            # Disarmed popover exposes Enable Live Edit, Reconnect Sync, and Commit Changes.
             _open_live_popover(client)
-            off_btns = _popup_button_texts(client)
-            assert "Enable Live Edit" in off_btns
-            assert "Reconnect Sync" in off_btns
-            assert "Commit Changes to Flash..." in off_btns
             client.click({"class_name": "QPushButton", "text": "Reconnect Sync", "scope": "popup"})
             _wait_for_toast(session, "Discovered")
         finally:
