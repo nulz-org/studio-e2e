@@ -21,6 +21,8 @@ from nulz_studio_sdk import (
 )
 
 from ._flash_provider import (
+    E2E_KNOWN_PREV_ROM_ID,
+    E2E_KNOWN_SUPERSESSIONS,
     E2E_ROM_ID,
     E2E_ROM_SIZE,
     E2E_SEED_KEY_XOR,
@@ -36,6 +38,8 @@ if TYPE_CHECKING:
     from nulz_studio_sdk import Transaction
 
 __all__ = [
+    "E2E_KNOWN_PREV_ROM_ID",
+    "E2E_KNOWN_SUPERSESSIONS",
     "E2E_ROM_ID",
     "E2E_ROM_SIZE",
     "E2E_SEED_KEY_XOR",
@@ -545,23 +549,36 @@ class E2ELiveTuningManager:
         self._last_error = ""
         return self._emit_status()
 
+    def _table_unmap_ranges(self, item_id: str, addr: int, length: int) -> tuple[int, ...]:
+        try:
+            tbl = self._session.table(item_id)
+        except KeyError:
+            addrs: tuple[int, ...] = (addr,)
+        else:
+            addrs = tuple(dict.fromkeys((addr, *tbl.mirrors)))
+        for range_addr in addrs:
+            if not (0 <= range_addr <= 0xFFFF and 0 <= length <= 0xFFFF):
+                raise LiveTuningError(
+                    f"live tuning unmap range out of bounds: 0x{range_addr:X}+{length}"
+                )
+        return addrs
+
     def unmap_item(self, item_id: str) -> LiveTuningStatus:
         entry = self._table_allocs.get(item_id)
         if entry is not None:
             _name, addr, length = entry
-            if not (0 <= addr <= 0xFFFF and 0 <= length <= 0xFFFF):
-                raise LiveTuningError(f"live tuning unmap range out of bounds: 0x{addr:X}+{length}")
-            self._transact(
-                _LT_OP_UNMAP_RANGE,
-                (addr >> 8) & 0xFF,
-                addr & 0xFF,
-                (length >> 8) & 0xFF,
-                length & 0xFF,
-            )
+            for range_addr in self._table_unmap_ranges(item_id, addr, length):
+                self._transact(
+                    _LT_OP_UNMAP_RANGE,
+                    (range_addr >> 8) & 0xFF,
+                    range_addr & 0xFF,
+                    (length >> 8) & 0xFF,
+                    length & 0xFF,
+                )
+                for off in range(range_addr, range_addr + length):
+                    self._ram_bytes.pop(off, None)
+                    self._cell_states.pop(off, None)
             self._table_allocs.pop(item_id, None)
-            for off in range(addr, addr + length):
-                self._ram_bytes.pop(off, None)
-                self._cell_states.pop(off, None)
         return self._emit_status()
 
     def cell_state(self, rom_addr: int) -> LiveSyncState:

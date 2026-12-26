@@ -65,6 +65,7 @@ class VirtualEcuState:
     uds_dtcs: list[tuple[int, int]] = field(
         default_factory=lambda: [(0x030012, 0x09), (0x017100, 0x08)]
     )
+    uds_dtc_snapshots: dict[int, tuple[float, float]] = field(default_factory=dict)
     ssm_dtc_active: bool = True
     ssm_memory: dict[int, int] = field(default_factory=dict)
     live_ram_patches: dict[int, int] = field(default_factory=dict)
@@ -74,8 +75,11 @@ class VirtualEcuState:
     transfer: TransferState | None = None
     dirty_regions: list[tuple[int, int]] = field(default_factory=list)
     ecu_corrupted: bool = False
+    in_bootloader: bool = False
 
+    fail_multi_pid: bool = False
     nrc78_remaining: dict[int, int] = field(default_factory=dict)
+    uds_nrc_overrides: dict[int, int] = field(default_factory=dict)
     fail_transfer_block: int | None = None
 
     tx_log: list[dict[str, Any]] = field(default_factory=list)

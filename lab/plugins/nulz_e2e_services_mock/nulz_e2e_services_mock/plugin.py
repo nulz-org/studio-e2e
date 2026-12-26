@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -13,7 +14,13 @@ from email.message import Message
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
-from nulz.plugins.catalog import CatalogEntry
+from nulz.brand import PLUGIN_CATALOG_ASSET_NAME
+from nulz.plugins.catalog import (
+    CatalogEntry,
+    load_cached_catalog,
+    refresh_catalog_from_github_releases,
+    refresh_remote_catalog_cache,
+)
 from nulz.plugins.catalog_net import (
     ALLOWED_API_HOSTS,
     ALLOWED_DOWNLOAD_HOSTS,
@@ -26,7 +33,10 @@ from nulz.updater import (
 from nulz_studio_sdk import PluginManifest
 
 if TYPE_CHECKING:
+    import threading
     from collections.abc import Callable, Mapping
+
+    from nulz._github_releases import ReleaseETagCache
 
 PLUGIN_ID = "nulz.e2e.services_mock"
 PLUGIN_NAME = "nulz E2E Services Mock"
@@ -72,11 +82,53 @@ def _lookup_route(routes: Mapping[str, Any], url: str) -> Mapping[str, Any] | No
     return None
 
 
+def _sleep_ms(delay_ms: int) -> None:
+    if delay_ms <= 0:
+        return
+    deadline = time.monotonic() + (delay_ms / 1000.0)
+    while (remaining := deadline - time.monotonic()) > 0.0:
+        time.sleep(min(0.025, remaining))
+
+
+def _request_header(req: urllib.request.Request | None, name: str) -> str:
+    if req is None:
+        return ""
+    target = name.lower()
+    for key, val in req.header_items():
+        if key.lower() == target:
+            return str(val).strip()
+    return ""
+
+
+def _route_etag(route: Mapping[str, Any], headers: Message) -> str:
+    explicit = route.get("etag")
+    if isinstance(explicit, str) and explicit.strip():
+        return str(explicit).strip()
+    for key, val in headers.items():
+        if key.lower() == "etag" and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def _etag_matches(if_none_match: str, etag: str) -> bool:
+    if not if_none_match or not etag:
+        return False
+    norm_etag = etag.removeprefix("W/").strip()
+    for token in if_none_match.split(","):
+        cleaned = token.strip()
+        if cleaned in {"*", etag} or cleaned.removeprefix("W/").strip() == norm_etag:
+            return True
+    return False
+
+
 def _build_headers(route: Mapping[str, Any], body_len: int) -> Message:
     headers = Message()
     content_type = str(route.get("content_type") or "application/octet-stream")
     headers["Content-Type"] = content_type
     headers["Content-Length"] = str(body_len)
+    explicit_etag = route.get("etag")
+    if isinstance(explicit_etag, str) and explicit_etag.strip():
+        headers["ETag"] = explicit_etag.strip()
     extra = route.get("headers")
     if isinstance(extra, dict):
         for key, value in extra.items():
@@ -97,15 +149,34 @@ def _read_route_body(route: Mapping[str, Any]) -> bytes:
 class _MockHttpResponse:
     """Minimal ``http.client``-compatible response returned by mock catalog/updater openers."""
 
-    def __init__(self, *, url: str, body_bytes: bytes, status: int, headers: Message) -> None:
+    def __init__(  # noqa: PLR0913
+        self,
+        *,
+        url: str,
+        body_bytes: bytes,
+        status: int,
+        headers: Message,
+        stream_delay_ms: int = 0,
+        stream_chunk_bytes: int = 0,
+    ) -> None:
         self._url = url
         self._buffer = io.BytesIO(body_bytes)
         self.status = status
         self.code = status
         self.headers = headers
+        self._stream_delay_ms = max(0, int(stream_delay_ms))
+        self._stream_chunk_bytes = max(0, int(stream_chunk_bytes))
 
     def read(self, amt: int | None = -1) -> bytes:
-        return self._buffer.read(-1 if amt is None else amt)
+        req_amt = -1 if amt is None else int(amt)
+        if self._stream_chunk_bytes > 0:
+            req_amt = (
+                self._stream_chunk_bytes if req_amt < 0 else min(req_amt, self._stream_chunk_bytes)
+            )
+        chunk = self._buffer.read(req_amt)
+        if chunk and self._stream_delay_ms > 0:
+            _sleep_ms(self._stream_delay_ms)
+        return chunk
 
     def geturl(self) -> str:
         return self._url
@@ -129,6 +200,7 @@ def _open_mock_route(
     routes: Mapping[str, Any],
     *,
     validator: Callable[[str], str],
+    req: urllib.request.Request | None = None,
 ) -> _MockHttpResponse:
     validated = validator(url)
     route = _lookup_route(routes, validated)
@@ -144,12 +216,24 @@ def _open_mock_route(
             hdrs,
             io.BytesIO(err_body),
         )
+    delay_ms = max(0, int(route.get("delay_ms") or 0))
+    _sleep_ms(delay_ms)
     err_reason = route.get("error")
     if isinstance(err_reason, str) and err_reason.strip():
-        raise urllib.error.URLError(err_reason.strip())
+        reason_clean = err_reason.strip()
+        if reason_clean.lower() == "timeout":
+            raise TimeoutError("Mock HTTP request timed out")
+        raise urllib.error.URLError(reason_clean)
     status = int(route.get("status", 200))
+    if status == 304:
+        headers = _build_headers(route, 0)
+        return _MockHttpResponse(url=validated, body_bytes=b"", status=304, headers=headers)
     body_bytes = _read_route_body(route)
     headers = _build_headers(route, len(body_bytes))
+    if status == 200:
+        inm = _request_header(req, "If-None-Match")
+        if _etag_matches(inm, _route_etag(route, headers)):
+            return _MockHttpResponse(url=validated, body_bytes=b"", status=304, headers=headers)
     if status >= 400:
         reason = str(route.get("reason") or f"HTTP {status}")
         raise urllib.error.HTTPError(
@@ -159,7 +243,14 @@ def _open_mock_route(
             headers,
             io.BytesIO(body_bytes),
         )
-    return _MockHttpResponse(url=validated, body_bytes=body_bytes, status=status, headers=headers)
+    return _MockHttpResponse(
+        url=validated,
+        body_bytes=body_bytes,
+        status=status,
+        headers=headers,
+        stream_delay_ms=int(route.get("stream_delay_ms") or 0),
+        stream_chunk_bytes=int(route.get("stream_chunk_bytes") or 0),
+    )
 
 
 class _DummyProcess:
@@ -204,7 +295,8 @@ class _FileBackedCatalogService:
     def __init__(self, config_path: Path) -> None:
         self._config_path = config_path
 
-    def load_entries(self) -> tuple[CatalogEntry, ...]:
+    def load_entries(self, *, include_prereleases: bool = False) -> tuple[CatalogEntry, ...]:
+        del include_prereleases
         cfg = _load_config(self._config_path)
         catalog_cfg = cfg.get("catalog")
         if not isinstance(catalog_cfg, dict):
@@ -215,6 +307,54 @@ class _FileBackedCatalogService:
         return tuple(
             _catalog_entry_from_dict(item) for item in raw_entries if isinstance(item, dict)
         )
+
+    def refresh_remote_entries(
+        self,
+        *,
+        include_prereleases: bool = False,
+        cancel_event: threading.Event | None = None,
+        etag_cache: ReleaseETagCache | None = None,
+    ) -> tuple[CatalogEntry, ...]:
+        cfg = _load_config(self._config_path)
+        catalog_cfg = cfg.get("catalog")
+        if not isinstance(catalog_cfg, dict):
+            return ()
+        raw_cache = catalog_cfg.get("cache_path")
+        cache_path = Path(raw_cache) if isinstance(raw_cache, str) and raw_cache.strip() else None
+        raw_app_ver = catalog_cfg.get("current_app_version")
+        app_ver = (
+            raw_app_ver.strip() if isinstance(raw_app_ver, str) and raw_app_ver.strip() else None
+        )
+        remote_url = str(catalog_cfg.get("remote_catalog_url") or "").strip()
+        if remote_url:
+            return refresh_remote_catalog_cache(
+                remote_url,
+                cache_path=cache_path,
+                urlopen_fn=self.urlopen_fn,
+                cancel_event=cancel_event,
+                etag_cache=etag_cache,
+                current_app_version=app_ver,
+            )
+        github_repo = str(catalog_cfg.get("github_repo") or "").strip()
+        if github_repo:
+            asset_name = str(catalog_cfg.get("asset_name") or PLUGIN_CATALOG_ASSET_NAME).strip()
+            return refresh_catalog_from_github_releases(
+                github_repo,
+                asset_name=asset_name,
+                include_prereleases=include_prereleases,
+                cache_path=cache_path,
+                urlopen_fn=self.urlopen_fn,
+                cancel_event=cancel_event,
+                etag_cache=etag_cache,
+                current_app_version=app_ver,
+            )
+        if cache_path is not None:
+            return load_cached_catalog(
+                cache_path,
+                current_app_version=app_ver,
+                include_prereleases=include_prereleases,
+            )
+        return self.load_entries(include_prereleases=include_prereleases)
 
     @property
     def urlopen_fn(self) -> Callable[..., _MockHttpResponse]:
@@ -238,6 +378,7 @@ class _FileBackedCatalogService:
                     host_allowed=lambda host: host.rstrip(".").lower() in allowed,
                     label="URL",
                 ),
+                req=req,
             )
 
         return _urlopen
@@ -264,6 +405,7 @@ class _MockUpdateOpener:
                 host_allowed=self._host_allowed,
                 label="request URL",
             ),
+            req=req,
         )
 
 

@@ -52,6 +52,10 @@ jobs:
           uv run --frozen pytest -q
           tests/test_launcher_and_protocol.py
           tests/test_visual_engine.py
+          tests/test_windows_ui_sanity_unit.py
           tests/test_virtual_lab_unit.py
+          tests/test_virtual_lab_extended_unit.py
           tests/test_platform_stubs_unit.py
           tests/test_plugin_suites_unit.py
+          --studio-dir /nonexistent
+          --studio-python /nonexistent

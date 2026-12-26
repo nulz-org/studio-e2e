@@ -16,12 +16,54 @@
       "sha256": "81d5003068a3a35e6369a82f20473d56eab6e9af8e94f7d34ec2e60bc31825bb",
       "width": 1440
     },
+    "docks_pinned_both": {
+      "dpr": 1.0,
+      "file": "docks_pinned_both.png",
+      "height": 900,
+      "sha256": "487c96cfb0fa3f2a1382034f9a2bcd6e8931968adab6ec94f54dbc7d13fb6df9",
+      "width": 1440
+    },
+    "empty_tab_state": {
+      "dpr": 1.0,
+      "file": "empty_tab_state.png",
+      "height": 900,
+      "sha256": "a7471bf94c410c1329387288487975a77a2b1b5131bf06867bed770b16ae90a0",
+      "width": 1440
+    },
+    "footer_health_expanded": {
+      "dpr": 1.0,
+      "file": "footer_health_expanded.png",
+      "height": 900,
+      "sha256": "a7ecf223f2fb329e1d880eb597bab687bf87e728d48f0943e896cd9392057e48",
+      "width": 1440
+    },
     "main_replay_stopped": {
       "dpr": 1.0,
       "file": "main_replay_stopped.png",
       "height": 900,
       "sha256": "3172e63fab2695c3dd3cd9bf0da62fd1c69ddbd8741ce70a1ec37ed87b86c50c",
       "width": 1440
+    },
+    "narrow_viewport_icon_only": {
+      "dpr": 1.0,
+      "file": "narrow_viewport_icon_only.png",
+      "height": 720,
+      "sha256": "60f62aa3b98ba3ea6d128dfc8e2de405dc191466ded22dadfd993434ed552645",
+      "width": 1024
+    },
+    "settings_dialog_appearance": {
+      "dpr": 1.0,
+      "file": "settings_dialog_appearance.png",
+      "height": 520,
+      "sha256": "25c5941290c4c48ad2e41e17864a0e79b756dce54a1ea0edfac2fbd0537bdffe",
+      "width": 820
+    },
+    "widgets_rich_showcase": {
+      "dpr": 1.0,
+      "file": "widgets_rich_showcase.png",
+      "height": 898,
+      "sha256": "ab587af28aaba419d1eb935b6e979208dd484df7c7d09cbe494f1c3af14d173b",
+      "width": 1393
     },
     "workspace_canvas": {
       "dpr": 1.0,

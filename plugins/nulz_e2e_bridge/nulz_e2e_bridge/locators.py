@@ -9,6 +9,7 @@ from PySide6.QtCore import QObject, QPoint
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QAbstractScrollArea,
     QAbstractSlider,
     QAbstractSpinBox,
     QApplication,
@@ -150,6 +151,19 @@ def _widget_value(widget: QWidget) -> int | float | None:
     return raw_val if isinstance(raw_val, (int, float)) else None
 
 
+def _widget_scroll_info(widget: QWidget) -> dict[str, int]:
+    if not isinstance(widget, QAbstractScrollArea):
+        return {}
+    vbar = optional_qt(widget.verticalScrollBar())
+    hbar = optional_qt(widget.horizontalScrollBar())
+    return {
+        "vertical_scroll": int(vbar.value()) if vbar is not None else 0,
+        "vertical_scroll_max": int(vbar.maximum()) if vbar is not None else 0,
+        "horizontal_scroll": int(hbar.value()) if hbar is not None else 0,
+        "horizontal_scroll_max": int(hbar.maximum()) if hbar is not None else 0,
+    }
+
+
 def widget_info(widget: QWidget) -> dict[str, Any]:
     """Serialize observable state and geometry of a QWidget."""
     geom = widget.geometry()
@@ -188,6 +202,7 @@ def widget_info(widget: QWidget) -> dict[str, Any]:
             global_origin.x(), global_origin.y(), geom.width(), geom.height()
         ),
         "properties": _dynamic_properties(widget),
+        **_widget_scroll_info(widget),
     }
 
 

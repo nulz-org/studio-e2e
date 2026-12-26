@@ -1,5 +1,16 @@
 {
   "schema_version": 1,
+  "supersessions": [
+    {
+      "source": "E2E_KNOWN_PREV_8K",
+      "target": "E2E_SYNTH_8K",
+      "kind": "factory-update",
+      "mcu": "UDS",
+      "flash_size": 8192,
+      "requires_full_write": true,
+      "notes": "Known synthetic supersession for E2E cross-flash testing."
+    }
+  ],
   "roms": [
     {
       "rom_id": {

@@ -141,6 +141,11 @@ def prepare_key_press(
     def _dispatch() -> None:
         if not _is_alive(target):
             return
+        if QApplication.activeWindow() is None:
+            target.window().activateWindow()
+            QApplication.processEvents()
+            if not _is_alive(target):
+                return
         press_ev = QKeyEvent(QEvent.Type.KeyPress, key_code, mods, eff_text)
         QApplication.sendEvent(target, press_ev)
         if _is_alive(target):

@@ -557,6 +557,87 @@ class BridgeClient:
             params["splitter_handle_index"] = int(splitter_handle_index)
         return self.call("mouse_drag", params)
 
+    def scroll_widget(
+        self,
+        locator: dict[str, Any],
+        *,
+        vertical: int | None = None,
+        horizontal: int | None = None,
+        to_bottom: bool = False,
+        to_top: bool = False,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "locator": dict(locator),
+            "to_bottom": bool(to_bottom),
+            "to_top": bool(to_top),
+        }
+        if vertical is not None:
+            params["vertical"] = int(vertical)
+        if horizontal is not None:
+            params["horizontal"] = int(horizontal)
+        return self.call("scroll_widget", params)
+
+    def wheel(  # noqa: PLR0913
+        self,
+        locator: dict[str, Any],
+        *,
+        angle_delta_y: int = -120,
+        angle_delta_x: int = 0,
+        x: int | None = None,
+        y: int | None = None,
+        modifiers: Sequence[str] = (),
+        use_viewport: bool = True,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "locator": dict(locator),
+            "angle_delta_y": int(angle_delta_y),
+            "angle_delta_x": int(angle_delta_x),
+            "modifiers": list(modifiers),
+            "use_viewport": bool(use_viewport),
+        }
+        if x is not None:
+            params["x"] = int(x)
+        if y is not None:
+            params["y"] = int(y)
+        return self.call("wheel", params)
+
+    def set_text_selection(
+        self,
+        locator: dict[str, Any],
+        start: int,
+        end: int,
+    ) -> dict[str, Any]:
+        return self.call(
+            "set_text_selection",
+            {"locator": dict(locator), "start": int(start), "end": int(end)},
+        )
+
+    def get_text_selection(self, locator: dict[str, Any]) -> dict[str, Any]:
+        return self.call("get_text_selection", {"locator": dict(locator)})
+
+    def activate_link(  # noqa: PLR0913
+        self,
+        locator: dict[str, Any],
+        *,
+        href: str | None = None,
+        text_contains: str | None = None,
+        link_index: int = 0,
+        require_present: bool = True,
+        async_dispatch: bool = False,
+    ) -> dict[str, Any]:
+        if href is None and text_contains is None:
+            raise ValueError("activate_link requires href or text_contains")
+        params: dict[str, Any] = {
+            "locator": dict(locator),
+            "link_index": int(link_index),
+            "require_present": bool(require_present),
+        }
+        if href is not None:
+            params["href"] = href
+        if text_contains is not None:
+            params["text_contains"] = text_contains
+        return self.call("activate_link", params, async_dispatch=async_dispatch)
+
     def screenshot(
         self,
         *,

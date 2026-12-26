@@ -9,7 +9,7 @@ import signal
 import threading
 from pathlib import Path
 
-from lab.virtual_ecu.server import VirtualEcuServer
+from lab.virtual_ecu.server import VirtualEcuServer, _frame_message
 
 from .virtual_hitachi_ecu import VirtualHitachiVqCore
 
@@ -32,15 +32,28 @@ class VirtualHitachiServer(VirtualEcuServer):
         port: int = 0,
         broadcast_hz: float = 20.0,
         cal_id: str = "JK08A",
+        enable_10fa: bool = False,
         core: VirtualHitachiVqCore | None = None,
     ) -> None:
-        effective_core = core if core is not None else VirtualHitachiVqCore(cal_id=cal_id)
+        effective_core = (
+            core
+            if core is not None
+            else VirtualHitachiVqCore(cal_id=cal_id, enable_10fa=enable_10fa)
+        )
         super().__init__(
             host=host,
             port=port,
             broadcast_hz=broadcast_hz,
             core=effective_core,
         )
+
+    def broadcast_stock_can_frames(self) -> list[tuple[int, bytes]]:
+        """Emit and broadcast valid frames for all 16 ``VQ_STOCK_CAN_IDS`` to subscribers."""
+        with self._lock:
+            frames: list[tuple[int, bytes]] = list(self.core.emit_stock_can_frames())
+        for can_id, data in frames:
+            self._broadcast_can_frame(_frame_message(can_id, data))
+        return frames
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -50,6 +63,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--broadcast-hz", type=float, default=20.0)
     parser.add_argument("--cal-id", default="JK08A")
+    parser.add_argument("--enable-10fa", action="store_true")
     parser.add_argument("--ready-file", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -58,6 +72,7 @@ def main(argv: list[str] | None = None) -> int:
         port=args.port,
         broadcast_hz=args.broadcast_hz,
         cal_id=args.cal_id,
+        enable_10fa=args.enable_10fa,
     )
     stop_event = threading.Event()
 

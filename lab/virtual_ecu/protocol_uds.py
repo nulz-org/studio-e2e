@@ -14,6 +14,8 @@ from .protocol_state import (
 
 
 def _read_did_bytes(state: VirtualEcuState, did: int) -> bytes | None:
+    if did == 0xF186:
+        return bytes((0x02 if state.in_bootloader else state.diagnostic_session,))
     values = {
         0xF181: state.cal_id,
         0xF187: state.part_number,
@@ -90,8 +92,12 @@ def _handle_read_dtc_snapshot(state: VirtualEcuState, req: bytes) -> bytes:
     match = next(((d, s) for d, s in state.uds_dtcs if d == dtc24), None)
     if match is None:
         return b"\x7f\x19\x31"
-    rpm_raw = max(0, min(0xFFFF, round(state.obd_freeze_frame_rpm * 4.0)))
-    ect_raw = max(0, min(0xFF, round(state.obd_freeze_frame_coolant_c + 40.0)))
+    snap_rpm, snap_ect = state.uds_dtc_snapshots.get(
+        dtc24,
+        (state.obd_freeze_frame_rpm, state.obd_freeze_frame_coolant_c),
+    )
+    rpm_raw = max(0, min(0xFFFF, round(snap_rpm * 4.0)))
+    ect_raw = max(0, min(0xFF, round(snap_ect + 40.0)))
     return (
         bytes((0x59, 0x04))
         + dtc24.to_bytes(3, "big")

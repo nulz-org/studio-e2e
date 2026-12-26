@@ -14,6 +14,21 @@ from ._win32_build import (
     format_launch_file,
 )
 from .mcp_http import format_mcp_directive
+from .mock_cli import (
+    CAN_TX_DANGEROUS_TRIGGER,
+    CODEX_PERMISSION_TRIGGER,
+    ECHO_AGREEMENTS_TRIGGER,
+    ERROR_TURN_TRIGGER,
+    NEAR_LIMIT_TRIGGER,
+    PERMISSION_TRIGGER,
+    QUESTION_MULTI_TRIGGER,
+    QUESTION_TRIGGER,
+    READ_ATTACHMENT_TRIGGER,
+    RECOVERABLE_THREAD_ERR_TRIGGER,
+    SLOW_TURN_TRIGGER,
+    WIDE_TABLE_DEEPLINKS_TRIGGER,
+    WORK_STEPS_TRIGGER,
+)
 
 MOCK_CLI_SCRIPT: Path = Path(__file__).resolve().with_name("mock_cli.py")
 
@@ -143,8 +158,21 @@ def create_mock_node_cmd_shim(
 
 
 __all__ = [
+    "CAN_TX_DANGEROUS_TRIGGER",
+    "CODEX_PERMISSION_TRIGGER",
+    "ECHO_AGREEMENTS_TRIGGER",
+    "ERROR_TURN_TRIGGER",
     "MOCK_CLI_SCRIPT",
+    "NEAR_LIMIT_TRIGGER",
+    "PERMISSION_TRIGGER",
+    "QUESTION_MULTI_TRIGGER",
+    "QUESTION_TRIGGER",
+    "READ_ATTACHMENT_TRIGGER",
+    "RECOVERABLE_THREAD_ERR_TRIGGER",
+    "SLOW_TURN_TRIGGER",
+    "WIDE_TABLE_DEEPLINKS_TRIGGER",
     "WIN32_LAUNCHER_C",
+    "WORK_STEPS_TRIGGER",
     "create_mock_cli_wrapper",
     "create_mock_node_cmd_shim",
     "format_mcp_directive",

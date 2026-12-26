@@ -9,6 +9,13 @@
     "xvfb_geometry": "1600x1000x24"
   },
   "scenes": {
+    "channels_dock_open": {
+      "dpr": 1.0,
+      "file": "channels_dock_open.png",
+      "height": 900,
+      "sha256": "e4ed37280085c5213c66a04e1c89cbc14f85f3b8258e12f047e4f8a4fee04167",
+      "width": 1440
+    },
     "main_replay_stopped": {
       "dpr": 1.0,
       "file": "main_replay_stopped.png",

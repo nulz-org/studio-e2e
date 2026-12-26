@@ -341,8 +341,8 @@ jobs:
       - name: Sync locked studio-e2e environment
         working-directory: studio-e2e
         run: uv sync --frozen
-      - name: Checkout nulz-org/vq for packaged plugin suites
-        if: ${{ inputs.studio_release_tag != '' && inputs.run_plugin_suites }}
+      - name: Checkout nulz-org/vq for plugin suites
+        if: ${{ inputs.run_plugin_suites }}
         uses: actions/checkout@v7
         with:
           repository: nulz-org/vq
@@ -364,56 +364,58 @@ jobs:
             done < <(uv run --no-project python -c 'import os, shlex, sys; [sys.stdout.buffer.write(a.encode() + b"\0") for a in shlex.split(os.environ["PYTEST_ARGS"])]')
           fi
           if [[ -n "${RELEASE_TAG}" ]]; then
-            status_main=0
-            uv run --frozen pytest -ra suites \
-              --studio-bin "${STUDIO_BIN}" \
-              --qpa-platform offscreen \
-              --visual-mode sanity \
-              --artifacts-dir artifacts \
-              -m "not xvfb_xdotool and not visual_hidpi and not windows_ui" \
-              --junitxml=artifacts/junit-macos.xml \
-              ${extra_args[@]+"${extra_args[@]}"} || status_main=$?
-            status_plugins=0
-            ran_plugins=0
-            if [[ "${RUN_PLUGIN_SUITES}" == "true" ]]; then
-              ran_plugins=1
-              uv run --frozen pytest -ra plugin_suites \
-                --studio-bin "${STUDIO_BIN}" \
-                --vq-dir ../vq \
-                --qpa-platform offscreen \
-                --artifacts-dir artifacts \
-                --junitxml=artifacts/junit-macos-plugins.xml \
-                ${extra_args[@]+"${extra_args[@]}"} || status_plugins=$?
-            fi
-            if [[ -n "${PYTEST_ARGS}" ]]; then
-              if [[ "${status_main}" -eq 5 && ( "${ran_plugins}" -eq 0 || "${status_plugins}" -eq 5 ) ]]; then
-                exit 5
-              fi
-              if [[ "${status_main}" -eq 5 ]]; then
-                status_main=0
-              fi
-              if [[ "${ran_plugins}" -eq 1 && "${status_plugins}" -eq 5 ]]; then
-                status_plugins=0
-              fi
-            fi
-            if [[ "${status_main}" -ne 0 ]]; then
-              exit "${status_main}"
-            fi
-            if [[ "${ran_plugins}" -eq 1 ]]; then
-              exit "${status_plugins}"
-            fi
-            exit 0
+            target_args=(suites --studio-bin "${STUDIO_BIN}")
+            plugin_target_args=(--studio-bin "${STUDIO_BIN}")
           else
-            uv run --frozen pytest -ra tests suites \
-              --studio-dir ../studio \
-              --studio-python ../studio/tmp/qt-test-env/bin/python \
-              --qpa-platform offscreen \
-              --visual-mode sanity \
-              --artifacts-dir artifacts \
-              -m "not xvfb_xdotool and not visual_hidpi and not windows_ui" \
-              --junitxml=artifacts/junit-macos.xml \
-              ${extra_args[@]+"${extra_args[@]}"}
+            target_args=(
+              tests suites
+              --studio-dir ../studio
+              --studio-python ../studio/tmp/qt-test-env/bin/python
+            )
+            plugin_target_args=(
+              --studio-dir ../studio
+              --studio-python ../studio/tmp/qt-test-env/bin/python
+            )
           fi
+          status_main=0
+          uv run --frozen pytest -ra \
+            "${target_args[@]}" \
+            --qpa-platform offscreen \
+            --visual-mode sanity \
+            --artifacts-dir artifacts \
+            -m "not xvfb_xdotool and not visual_hidpi and not windows_ui" \
+            --junitxml=artifacts/junit-macos.xml \
+            ${extra_args[@]+"${extra_args[@]}"} || status_main=$?
+          status_plugins=0
+          ran_plugins=0
+          if [[ "${RUN_PLUGIN_SUITES}" == "true" ]]; then
+            ran_plugins=1
+            uv run --frozen pytest -ra plugin_suites \
+              "${plugin_target_args[@]}" \
+              --vq-dir ../vq \
+              --qpa-platform offscreen \
+              --artifacts-dir artifacts \
+              --junitxml=artifacts/junit-macos-plugins.xml \
+              ${extra_args[@]+"${extra_args[@]}"} || status_plugins=$?
+          fi
+          if [[ -n "${PYTEST_ARGS}" ]]; then
+            if [[ "${status_main}" -eq 5 && ( "${ran_plugins}" -eq 0 || "${status_plugins}" -eq 5 ) ]]; then
+              exit 5
+            fi
+            if [[ "${status_main}" -eq 5 ]]; then
+              status_main=0
+            fi
+            if [[ "${ran_plugins}" -eq 1 && "${status_plugins}" -eq 5 ]]; then
+              status_plugins=0
+            fi
+          fi
+          if [[ "${status_main}" -ne 0 ]]; then
+            exit "${status_main}"
+          fi
+          if [[ "${ran_plugins}" -eq 1 ]]; then
+            exit "${status_plugins}"
+          fi
+          exit 0
       - name: Upload macOS E2E artifacts
         if: always()
         uses: actions/upload-artifact@v7
@@ -512,8 +514,8 @@ jobs:
       - name: Sync locked studio-e2e environment with pywinauto
         working-directory: studio-e2e
         run: uv sync --frozen --group windows-ui
-      - name: Checkout nulz-org/vq for packaged plugin suites
-        if: ${{ inputs.studio_release_tag != '' && inputs.run_plugin_suites }}
+      - name: Checkout nulz-org/vq for plugin suites
+        if: ${{ inputs.run_plugin_suites }}
         uses: actions/checkout@v7
         with:
           repository: nulz-org/vq
@@ -553,9 +555,14 @@ jobs:
             --studio-dir ../studio
             --studio-python ../studio/tmp/qt-test-env/Scripts/python.exe
           )
+          plugin_target_args=(
+            --studio-dir ../studio
+            --studio-python ../studio/tmp/qt-test-env/Scripts/python.exe
+          )
           if [[ -n "${RELEASE_TAG}" ]]; then
             target_args=(suites --studio-bin "${STUDIO_BIN}")
             ui_target_args=(suites/test_windows_ui_sanity.py --studio-bin "${STUDIO_BIN}")
+            plugin_target_args=(--studio-bin "${STUDIO_BIN}")
           fi
           status_main=0
           .venv/Scripts/python.exe -m pytest -ra \
@@ -576,10 +583,10 @@ jobs:
             ${extra_args[@]+"${extra_args[@]}"} || status_ui=$?
           status_plugins=0
           ran_plugins=0
-          if [[ -n "${RELEASE_TAG}" && "${RUN_PLUGIN_SUITES}" == "true" ]]; then
+          if [[ "${RUN_PLUGIN_SUITES}" == "true" ]]; then
             ran_plugins=1
             .venv/Scripts/python.exe -m pytest -ra plugin_suites \
-              --studio-bin "${STUDIO_BIN}" \
+              "${plugin_target_args[@]}" \
               --vq-dir ../vq \
               --qpa-platform offscreen \
               --artifacts-dir artifacts \
@@ -697,14 +704,40 @@ jobs:
           uv pip install --no-config --python studio/tmp/qt-test-env/bin/python \
             --require-hashes --no-deps --only-binary :all: \
             -r studio/nulz/requirements-qt-test-linux.lock
-          cat <<'EOF' > "${RUNNER_TEMP}/pyserial.lock"
-          pyserial==3.5 \
-              --hash=sha256:3c77e014170dfffbd816e6ffc205e9842efb10be9f58ec16d3e8675b4925cddb \
-              --hash=sha256:c4451db6ba391ca6ca299fb3ec7bae67a5c55dde170964c7a14ceefec02f2cf0
+          uv run --no-project python - studio/nulz/requirements-macos.lock "${RUNNER_TEMP}/transport-deps.lock" <<'EOF'
+          import pathlib, sys
+          wanted = {
+              "pyserial",
+              "pyusb",
+              "nulz-gsusb",
+              "nulz-sm2",
+              "python-can",
+              "packaging",
+              "typing-extensions",
+              "wrapt",
+          }
+          lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+          out, found, keep = [], set(), False
+          for line in lines:
+              stripped = line.strip()
+              if not stripped or stripped.startswith("#"):
+                  keep = False if not stripped else keep
+                  continue
+              if not line[0].isspace():
+                  pkg = stripped.split("==", 1)[0].strip().lower().replace("_", "-")
+                  keep = pkg in wanted
+                  if keep:
+                      found.add(pkg)
+              if keep:
+                  out.append(line)
+          missing = sorted(wanted - found)
+          if missing:
+              raise SystemExit(f"missing pinned transport deps in lock: {missing}")
+          pathlib.Path(sys.argv[2]).write_text("\n".join(out) + "\n", encoding="utf-8")
           EOF
           uv pip install --no-config --python studio/tmp/qt-test-env/bin/python \
             --require-hashes --no-deps --only-binary :all: \
-            -r "${RUNNER_TEMP}/pyserial.lock"
+            -r "${RUNNER_TEMP}/transport-deps.lock"
           if [[ -d studio/packages/nulz-studio-sdk ]]; then
             uv pip install --no-config --python studio/tmp/qt-test-env/bin/python \
               --no-deps ./studio/packages/nulz-studio-sdk

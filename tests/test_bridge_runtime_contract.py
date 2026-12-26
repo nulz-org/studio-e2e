@@ -42,10 +42,14 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMenu,
+    QPlainTextEdit,
     QPushButton,
+    QScrollArea,
+    QScrollBar,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QTextBrowser,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -179,45 +183,24 @@ def main() -> None:
     layout = QVBoxLayout(central)
     win.setCentralWidget(central)
 
-    # Cards with duplicate button ui_id for `within` locator testing.
-    card_a = QFrame(central)
-    card_a.setProperty("ui_id", "card.a")
-    card_a_layout = QVBoxLayout(card_a)
-    btn_a = QPushButton("Surface", card_a)
-    btn_a.setObjectName("btn_a")
-    btn_a.setProperty("ui_id", "rom3d.surface_btn")
-    card_a_layout.addWidget(btn_a)
-    layout.addWidget(card_a)
-
-    card_b = QFrame(central)
-    card_b.setProperty("ui_id", "card.b")
-    card_b_layout = QVBoxLayout(card_b)
-    btn_b = QPushButton("Surface", card_b)
-    btn_b.setObjectName("btn_b")
-    btn_b.setProperty("ui_id", "rom3d.surface_btn")
-    card_b_layout.addWidget(btn_b)
-    layout.addWidget(card_b)
-
-    # Toasts with dynamic `toast_key` property for `within` + `properties` testing.
-    toast_1 = QFrame(central)
-    toast_1.setProperty("ui_id", "toast.item")
-    toast_1.setProperty("toast_key", "k1")
-    toast_1_layout = QVBoxLayout(toast_1)
-    toast_act_1 = QPushButton("Retry", toast_1)
-    toast_act_1.setObjectName("toast_act_1")
-    toast_act_1.setProperty("ui_id", "toast.action")
-    toast_1_layout.addWidget(toast_act_1)
-    layout.addWidget(toast_1)
-
-    toast_2 = QFrame(central)
-    toast_2.setProperty("ui_id", "toast.item")
-    toast_2.setProperty("toast_key", "k2")
-    toast_2_layout = QVBoxLayout(toast_2)
-    toast_act_2 = QPushButton("Retry", toast_2)
-    toast_act_2.setObjectName("toast_act_2")
-    toast_act_2.setProperty("ui_id", "toast.action")
-    toast_2_layout.addWidget(toast_act_2)
-    layout.addWidget(toast_2)
+    # Cards with duplicate button ui_id and toasts with dynamic toast_key for within/properties.
+    for tag in ("a", "b"):
+        card = QFrame(central)
+        card.setProperty("ui_id", f"card.{tag}")
+        btn = QPushButton("Surface", card)
+        btn.setObjectName(f"btn_{tag}")
+        btn.setProperty("ui_id", "rom3d.surface_btn")
+        QVBoxLayout(card).addWidget(btn)
+        layout.addWidget(card)
+    for idx in (1, 2):
+        toast = QFrame(central)
+        toast.setProperty("ui_id", "toast.item")
+        toast.setProperty("toast_key", f"k{idx}")
+        tbtn = QPushButton("Retry", toast)
+        tbtn.setObjectName(f"toast_act_{idx}")
+        tbtn.setProperty("ui_id", "toast.action")
+        QVBoxLayout(toast).addWidget(tbtn)
+        layout.addWidget(toast)
 
     tabs = QTabWidget(central)
     tabs.setProperty("ui_id", "test.tabs")
@@ -242,6 +225,18 @@ def main() -> None:
     line_edit = QLineEdit("focus target", central)
     line_edit.setProperty("ui_id", "test.line_edit")
     layout.addWidget(line_edit)
+
+    def _expect_err(exc_cls, expected_code: str, fn, label: str = ""):
+        try:
+            fn()
+        except exc_cls as exc:
+            assert exc.code == expected_code, (
+                f"expected {expected_code!r}{f' for {label}' if label else ''}, got {exc.code!r}"
+            )
+            return exc
+        raise AssertionError(
+            f"expected {expected_code!r}{f' for {label}' if label else ''}, got no error"
+        )
 
     disabled_act = QAction("Disabled Action", win)
     disabled_act.setProperty("ui_id", "act.disabled")
@@ -319,37 +314,33 @@ def main() -> None:
         assert toast_k2_btn["object_name"] == "toast_act_2", toast_k2_btn
 
         # 5. resolve_widget with strict=True and index=None raises AMBIGUOUS; index=0 succeeds.
-        ambig_code = None
-        try:
-            resolve_widget(win, {"class_name": "QPushButton", "strict": True, "index": None})
-        except ServerBridgeError as exc:
-            ambig_code = exc.code
-        assert ambig_code == "AMBIGUOUS", f"expected AMBIGUOUS, got {ambig_code!r}"
+        _expect_err(
+            ServerBridgeError,
+            "AMBIGUOUS",
+            lambda: resolve_widget(
+                win, {"class_name": "QPushButton", "strict": True, "index": None}
+            ),
+        )
         resolved_first = resolve_widget(
             win, {"class_name": "QPushButton", "strict": True, "index": 0}
         )
         assert isinstance(resolved_first, QPushButton)
 
         # 6. async_dispatch=True surfaces NOT_FOUND and NOT_READY synchronously.
-        not_found_code = None
-        try:
-            run_with_qt_loop(
-                app,
-                lambda: client.click({"ui_id": "does.not.exist"}, async_dispatch=True),
-            )
-        except ClientBridgeError as exc:
-            not_found_code = exc.code
-        assert not_found_code == "NOT_FOUND", f"expected NOT_FOUND, got {not_found_code!r}"
-
-        not_ready_code = None
-        try:
-            run_with_qt_loop(
-                app,
-                lambda: client.trigger_action(ui_id="act.disabled", async_dispatch=True),
-            )
-        except ClientBridgeError as exc:
-            not_ready_code = exc.code
-        assert not_ready_code == "NOT_READY", f"expected NOT_READY, got {not_ready_code!r}"
+        _expect_err(
+            ClientBridgeError,
+            "NOT_FOUND",
+            lambda: run_with_qt_loop(
+                app, lambda: client.click({"ui_id": "does.not.exist"}, async_dispatch=True)
+            ),
+        )
+        _expect_err(
+            ClientBridgeError,
+            "NOT_READY",
+            lambda: run_with_qt_loop(
+                app, lambda: client.trigger_action(ui_id="act.disabled", async_dispatch=True)
+            ),
+        )
 
         # 8. drag_drop_mime rejection semantics.
         reject_enter = DragProbeWidget(accept_enter=False, accept_move=False)
@@ -469,120 +460,67 @@ def main() -> None:
             sub_dir = tmp_dir / "sub_dir"
             sub_dir.mkdir()
 
-            def _assert_set_file_error(
-                dlg_id: str,
-                file_path: Path,
-                expected_code: str,
-            ) -> None:
-                err_code = None
+            def _set_file(dlg_id: str, path: Path) -> dict[str, object]:
+                return run_with_qt_loop(
+                    app,
+                    lambda: client.dialog_action(
+                        "set_file", file_path=path, accept=True, locator={"ui_id": dlg_id}
+                    ),
+                )
+
+            def _dlg_case(dlg_id, mode, accept_mode, dirs_only, bad_cases, ok_path):
+                dlg = QFileDialog(win)
+                dlg.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+                dlg.setFileMode(mode)
+                if accept_mode is not None:
+                    dlg.setAcceptMode(accept_mode)
+                if dirs_only:
+                    dlg.setOption(QFileDialog.Option.ShowDirsOnly, True)
+                dlg.setProperty("ui_id", dlg_id)
+                dlg.open()
+                app.processEvents()
                 try:
-                    run_with_qt_loop(
-                        app,
-                        lambda: client.dialog_action(
-                            "set_file",
-                            file_path=file_path,
-                            accept=True,
-                            locator={"ui_id": dlg_id},
-                        ),
-                    )
-                except ClientBridgeError as exc:
-                    err_code = exc.code
-                assert err_code == expected_code, (
-                    f"expected {expected_code!r} for {file_path}, got {err_code!r}"
-                )
+                    for bad_path, code in bad_cases:
+                        _expect_err(
+                            ClientBridgeError,
+                            code,
+                            lambda p=bad_path: _set_file(dlg_id, p),
+                            str(bad_path),
+                        )
+                    res = _set_file(dlg_id, ok_path)
+                    assert res["accepted"] is True, res
+                    assert Path(res["file_path"]).resolve() == ok_path.resolve()
+                    if mode == QFileDialog.FileMode.ExistingFile:
+                        assert dlg.result() == QDialog.DialogCode.Accepted
+                finally:
+                    dlg.close()
+                    dlg.deleteLater()
+                    app.processEvents()
 
-            existing_dlg = QFileDialog(win)
-            existing_dlg.setOption(QFileDialog.Option.DontUseNativeDialog, True)
-            existing_dlg.setFileMode(QFileDialog.FileMode.ExistingFile)
-            existing_dlg.setProperty("ui_id", "test.file_dlg.existing")
-            existing_dlg.open()
-            app.processEvents()
-            try:
-                _assert_set_file_error(
-                    "test.file_dlg.existing",
-                    tmp_dir / "missing.dbc",
-                    "NOT_FOUND",
-                )
-                existing_res = run_with_qt_loop(
-                    app,
-                    lambda: client.dialog_action(
-                        "set_file",
-                        file_path=existing_file,
-                        accept=True,
-                        locator={"ui_id": "test.file_dlg.existing"},
-                    ),
-                )
-                assert existing_res["accepted"] is True, existing_res
-                assert Path(existing_res["file_path"]).resolve() == existing_file.resolve()
-                assert existing_dlg.result() == QDialog.DialogCode.Accepted
-            finally:
-                existing_dlg.close()
-                existing_dlg.deleteLater()
-                app.processEvents()
-
-            save_dlg = QFileDialog(win)
-            save_dlg.setOption(QFileDialog.Option.DontUseNativeDialog, True)
-            save_dlg.setFileMode(QFileDialog.FileMode.AnyFile)
-            save_dlg.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
-            save_dlg.setProperty("ui_id", "test.file_dlg.save")
-            save_dlg.open()
-            app.processEvents()
-            try:
-                _assert_set_file_error(
-                    "test.file_dlg.save",
-                    tmp_dir / "no_such_dir" / "out.bin",
-                    "NOT_FOUND",
-                )
-                save_target = sub_dir / "out.bin"
-                save_res = run_with_qt_loop(
-                    app,
-                    lambda: client.dialog_action(
-                        "set_file",
-                        file_path=save_target,
-                        accept=True,
-                        locator={"ui_id": "test.file_dlg.save"},
-                    ),
-                )
-                assert save_res["accepted"] is True, save_res
-                assert Path(save_res["file_path"]).resolve() == save_target.resolve()
-            finally:
-                save_dlg.close()
-                save_dlg.deleteLater()
-                app.processEvents()
-
-            dir_dlg = QFileDialog(win)
-            dir_dlg.setOption(QFileDialog.Option.DontUseNativeDialog, True)
-            dir_dlg.setFileMode(QFileDialog.FileMode.Directory)
-            dir_dlg.setOption(QFileDialog.Option.ShowDirsOnly, True)
-            dir_dlg.setProperty("ui_id", "test.file_dlg.dir")
-            dir_dlg.open()
-            app.processEvents()
-            try:
-                _assert_set_file_error(
-                    "test.file_dlg.dir",
-                    existing_file,
-                    "BAD_REQUEST",
-                )
-                _assert_set_file_error(
-                    "test.file_dlg.dir",
-                    tmp_dir / "no_such_dir",
-                    "NOT_FOUND",
-                )
-                dir_res = run_with_qt_loop(
-                    app,
-                    lambda: client.dialog_action(
-                        "set_file",
-                        file_path=sub_dir,
-                        accept=True,
-                        locator={"ui_id": "test.file_dlg.dir"},
-                    ),
-                )
-                assert dir_res["accepted"] is True, dir_res
-                assert Path(dir_res["file_path"]).resolve() == sub_dir.resolve()
-            finally:
-                dir_dlg.close()
-                dir_dlg.deleteLater()
-                app.processEvents()
+            _dlg_case(
+                "test.file_dlg.existing",
+                QFileDialog.FileMode.ExistingFile,
+                None,
+                False,
+                [(tmp_dir / "missing.dbc", "NOT_FOUND")],
+                existing_file,
+            )
+            _dlg_case(
+                "test.file_dlg.save",
+                QFileDialog.FileMode.AnyFile,
+                QFileDialog.AcceptMode.AcceptSave,
+                False,
+                [(tmp_dir / "no_such_dir" / "out.bin", "NOT_FOUND")],
+                sub_dir / "out.bin",
+            )
+            _dlg_case(
+                "test.file_dlg.dir",
+                QFileDialog.FileMode.Directory,
+                None,
+                True,
+                [(existing_file, "BAD_REQUEST"), (tmp_dir / "no_such_dir", "NOT_FOUND")],
+                sub_dir,
+            )
 
         # 13. Deferred QTreeWidgetItem action survives tree.clear() without RuntimeError.
         deferred = dispatch_action(
@@ -615,16 +553,13 @@ def main() -> None:
             {"width": 800, "height": -1},
             {"width": 800, "height": 600, "x": True},
         ):
-            bad_code = None
-            try:
-                run_with_qt_loop(
-                    app,
-                    lambda p=bad_params: client.call("set_window_size", p),
-                )
-            except ClientBridgeError as exc:
-                bad_code = exc.code
-            assert bad_code == "BAD_REQUEST", (
-                f"expected BAD_REQUEST for {bad_params}, got {bad_code!r}"
+            _expect_err(
+                ClientBridgeError,
+                "BAD_REQUEST",
+                lambda p=bad_params: run_with_qt_loop(
+                    app, lambda p=p: client.call("set_window_size", p)
+                ),
+                str(bad_params),
             )
 
         win.activateWindow()
@@ -637,6 +572,186 @@ def main() -> None:
         assert QApplication.focusWidget() is None
         cleared_again = run_with_qt_loop(app, lambda: client.clear_focus())
         assert cleared_again == {"cleared": False, "previous_class": None}, cleared_again
+
+        # 13c. Scroll, wheel, text selection, activate_link, and widget_info scroll fields.
+        def _rpc(fn):
+            return run_with_qt_loop(app, fn)
+
+        scroll_win = QWidget()
+        s_lay = QVBoxLayout(scroll_win)
+        notes = QTextBrowser(scroll_win)
+        notes.setProperty("ui_id", "test.notes")
+        notes.setOpenLinks(False)
+        notes.setOpenExternalLinks(False)
+        notes.setLineWrapMode(QTextBrowser.LineWrapMode.NoWrap)
+        notes.setFixedSize(180, 70)
+        wide = "".join(f"<p>Note line {i} extra wide text pad.</p>" for i in range(25))
+        notes.setHtml(
+            "<p>Intro line with extra horizontal padding text for scroll testing.</p>"
+            '<p><a href="note-task:0">Task 0</a> <a href="rom:?id=FuelMap"><b>Fuel</b> Map</a> '
+            f'<a href="replay:?t=12.5">Jump 12.5</a></p>{wide}'
+        )
+        plain = QPlainTextEdit("alpha\nbeta\ngamma", scroll_win)
+        plain.setProperty("ui_id", "test.plain")
+        wrap_frame = QFrame(scroll_win)
+        wrap_frame.setProperty("ui_id", "test.scroll_wrap")
+        inner_scroll = QScrollArea(wrap_frame)
+        inner_scroll.setFixedSize(160, 60)
+        inner_body = QWidget()
+        inner_body.setFixedSize(320, 400)
+        inner_scroll.setWidget(inner_body)
+        QVBoxLayout(wrap_frame).addWidget(inner_scroll)
+        vbar_only = QScrollBar(Qt.Orientation.Vertical, scroll_win)
+        vbar_only.setProperty("ui_id", "test.vbar_only")
+        vbar_only.setRange(0, 100)
+        wheel_seen: list[tuple[int, int, int]] = []
+
+        class _WheelProbe(QWidget):
+            def wheelEvent(self, ev) -> None:
+                ad = ev.angleDelta()
+                wheel_seen.append((ad.x(), ad.y(), int(ev.modifiers().value)))
+                ev.accept()
+
+        wheel_probe = _WheelProbe(scroll_win)
+        wheel_probe.setProperty("ui_id", "test.wheel_probe")
+        wheel_probe.setFixedSize(80, 40)
+        for w in (notes, plain, wrap_frame, vbar_only, wheel_probe):
+            s_lay.addWidget(w)
+        clicked_links: list[str] = []
+        notes.anchorClicked.connect(lambda url: clicked_links.append(url.toString()))
+        scroll_win.show()
+        app.processEvents()
+        try:
+            ui = {"ui_id": "test.notes"}
+            assert "vertical_scroll" not in _rpc(
+                lambda: client.get_widget_info({"object_name": "btn_a"})
+            )
+            ni = _rpc(lambda: client.get_widget_info(ui))
+            s_keys = (
+                "vertical_scroll",
+                "vertical_scroll_max",
+                "horizontal_scroll",
+                "horizontal_scroll_max",
+            )
+            assert all(isinstance(ni.get(k), int) for k in s_keys), ni
+            assert ni["vertical_scroll_max"] > 0 and ni["horizontal_scroll_max"] > 0
+
+            sc_bot = _rpc(lambda: client.scroll_widget(ui, to_bottom=True))
+            assert sc_bot["vertical"] == sc_bot["vertical_max"] > 0
+            assert sc_bot["vertical_page_step"] > 0
+            sc_pos = _rpc(lambda: client.scroll_widget(ui, vertical=25, horizontal=15))
+            assert (sc_pos["vertical"], sc_pos["horizontal"]) == (25, 15), sc_pos
+            assert _rpc(lambda: client.scroll_widget(ui, to_top=True))["vertical"] == 0
+            sc_w = _rpc(
+                lambda: client.scroll_widget(
+                    {"ui_id": "test.scroll_wrap"}, vertical=40, horizontal=20
+                )
+            )
+            assert (sc_w["vertical"], sc_w["horizontal"]) == (40, 20), sc_w
+            sc_b = _rpc(lambda: client.scroll_widget({"ui_id": "test.vbar_only"}, vertical=33))
+            assert sc_b["vertical"] == 33 and sc_b["horizontal_max"] == 0, sc_b
+            for bad_sc in (
+                {"locator": {"object_name": "btn_a"}},
+                {"locator": ui, "to_bottom": True, "to_top": True},
+                {"locator": ui, "vertical": 10, "to_bottom": True},
+                {"locator": ui, "vertical": True},
+                {"locator": {"ui_id": "test.vbar_only"}, "horizontal": 5},
+            ):
+                _expect_err(
+                    ClientBridgeError,
+                    "BAD_REQUEST",
+                    lambda p=bad_sc: _rpc(lambda p=p: client.call("scroll_widget", p)),
+                    str(bad_sc),
+                )
+
+            wh_n = _rpc(lambda: client.wheel(ui, angle_delta_y=-240))
+            assert wh_n["accepted"] is True and wh_n["scroll"]["vertical"] > 0, wh_n
+            wh_p = _rpc(
+                lambda: client.wheel(
+                    {"ui_id": "test.wheel_probe"},
+                    angle_delta_y=-120,
+                    angle_delta_x=60,
+                    x=10,
+                    y=10,
+                    modifiers=("Shift",),
+                    use_viewport=False,
+                )
+            )
+            assert wh_p["accepted"] is True and wh_p["target_class"] == "_WheelProbe", wh_p
+            assert wheel_seen == [(60, -120, int(Qt.KeyboardModifier.ShiftModifier.value))]
+            _expect_err(
+                ClientBridgeError,
+                "BAD_REQUEST",
+                lambda: _rpc(lambda: client.wheel(ui, modifiers=("Bogus",))),
+            )
+
+            assert _rpc(lambda: client.set_text_selection(ui, 0, 5)) == {
+                "selected_text": "Intro",
+                "start": 0,
+                "end": 5,
+                "cursor_position": 5,
+            }
+            got_n = _rpc(lambda: client.get_text_selection(ui))
+            assert got_n["has_selection"] is True and got_n["selected_text"] == "Intro"
+            pl, le = {"ui_id": "test.plain"}, {"ui_id": "test.line_edit"}
+            assert _rpc(lambda: client.set_text_selection(pl, 0, 10))["selected_text"] == (
+                "alpha\nbeta"
+            )
+            sel_bk = _rpc(lambda: client.set_text_selection(pl, 10, 6))
+            assert sel_bk["selected_text"] == "beta" and sel_bk["cursor_position"] == 6
+            assert _rpc(lambda: client.set_text_selection(le, 0, 5))["selected_text"] == "focus"
+            _rpc(lambda: client.set_text_selection(le, 3, 3))
+            assert _rpc(lambda: client.get_text_selection(le)) == {
+                "selected_text": "",
+                "start": 3,
+                "end": 3,
+                "cursor_position": 3,
+                "has_selection": False,
+            }
+            for bad_sel in (
+                {"locator": {"object_name": "btn_a"}, "start": 0, "end": 1},
+                {"locator": le, "start": -1, "end": 2},
+                {"locator": le, "start": 0, "end": 999},
+                {"locator": pl, "start": 0, "end": 999},
+            ):
+                _expect_err(
+                    ClientBridgeError,
+                    "BAD_REQUEST",
+                    lambda p=bad_sel: _rpc(lambda p=p: client.call("set_text_selection", p)),
+                    str(bad_sel),
+                )
+
+            ln1 = _rpc(lambda: client.activate_link(ui, text_contains="Fuel Map"))
+            assert ln1 == {"activated": True, "href": "rom:?id=FuelMap", "text": "Fuel Map"}
+            assert _rpc(lambda: client.activate_link(ui, href="note-task:0"))["href"] == (
+                "note-task:0"
+            )
+            ln3 = _rpc(lambda: client.activate_link(ui, href="replay:?t=12.5", async_dispatch=True))
+            assert ln3["dispatched"] is True and ln3["href"] == "replay:?t=12.5"
+            _rpc(lambda: client.process_events(rounds=2))
+            ln4 = _rpc(lambda: client.activate_link(ui, href="custom://x", require_present=False))
+            assert ln4["href"] == "custom://x"
+            assert clicked_links == ["rom:?id=FuelMap", "note-task:0", "replay:?t=12.5", "custom://x"]
+            nf = _expect_err(
+                ClientBridgeError,
+                "NOT_FOUND",
+                lambda: _rpc(lambda: client.activate_link(ui, href="missing://x")),
+            )
+            assert len(nf.details.get("available_links", [])) == 3, nf.details
+            _expect_err(
+                ClientBridgeError,
+                "BAD_REQUEST",
+                lambda: _rpc(lambda: client.activate_link({"object_name": "btn_a"}, href="x://y")),
+            )
+            _expect_err(
+                ClientBridgeError,
+                "BAD_REQUEST",
+                lambda: _rpc(lambda: client.call("activate_link", {"locator": ui})),
+            )
+        finally:
+            scroll_win.close()
+            scroll_win.deleteLater()
+            app.processEvents()
     finally:
         controller.stop()
 
@@ -669,62 +784,31 @@ def main() -> None:
     assert float(blocked_outcome["elapsed"]) < 2.0, blocked_outcome
 
     # 14. close_window returns closed=True when closeEvent / shutdown calls controller.stop().
-    close_win_1 = ClosingWindow(with_shutdown=False)
-    close_win_1.resize(200, 120)
-    close_win_1.show()
-    app.processEvents()
-    close_ctrl_1 = BridgeServerController(close_win_1)
-    close_win_1.ctrl = close_ctrl_1
-    close_ctrl_1.start()
-    try:
-        close_client_1 = BridgeClient(
-            "127.0.0.1", close_ctrl_1.port, close_ctrl_1.token, timeout=5.0
-        )
-        close_res_1 = run_with_qt_loop(
-            app,
-            lambda: close_client_1.close_window(force=False),
-        )
-        assert close_res_1.get("closed") is True, close_res_1
-        deadline_1 = time.monotonic() + 1.0
-        while time.monotonic() < deadline_1 and not (
-            close_win_1.closed_flag and close_ctrl_1.stopped
-        ):
-            app.processEvents()
-            QApplication.sendPostedEvents(None, 0)
-            time.sleep(0.005)
-        assert close_win_1.closed_flag is True
-        assert close_ctrl_1.stopped is True
-    finally:
-        close_ctrl_1.stop()
+    def _run_close_case(*, with_shutdown: bool, force: bool) -> None:
+        cw = ClosingWindow(with_shutdown=with_shutdown)
+        cw.resize(200, 120)
+        cw.show()
+        app.processEvents()
+        cc = BridgeServerController(cw)
+        cw.ctrl = cc
+        cc.start()
+        try:
+            cl = BridgeClient("127.0.0.1", cc.port, cc.token, timeout=5.0)
+            res = run_with_qt_loop(app, lambda: cl.close_window(force=force))
+            assert res.get("closed") is True, res
+            dl = time.monotonic() + 1.0
+            while time.monotonic() < dl and not (cw.closed_flag and cc.stopped):
+                app.processEvents()
+                QApplication.sendPostedEvents(None, 0)
+                time.sleep(0.005)
+            assert cw.closed_flag is True and cc.stopped is True
+            if with_shutdown:
+                assert cw.closed is True
+        finally:
+            cc.stop()
 
-    close_win_2 = ClosingWindow(with_shutdown=True)
-    close_win_2.resize(200, 120)
-    close_win_2.show()
-    app.processEvents()
-    close_ctrl_2 = BridgeServerController(close_win_2)
-    close_win_2.ctrl = close_ctrl_2
-    close_ctrl_2.start()
-    try:
-        close_client_2 = BridgeClient(
-            "127.0.0.1", close_ctrl_2.port, close_ctrl_2.token, timeout=5.0
-        )
-        close_res_2 = run_with_qt_loop(
-            app,
-            lambda: close_client_2.close_window(force=True),
-        )
-        assert close_res_2.get("closed") is True, close_res_2
-        deadline_2 = time.monotonic() + 1.0
-        while time.monotonic() < deadline_2 and not (
-            close_win_2.closed_flag and close_ctrl_2.stopped
-        ):
-            app.processEvents()
-            QApplication.sendPostedEvents(None, 0)
-            time.sleep(0.005)
-        assert close_win_2.closed is True
-        assert close_win_2.closed_flag is True
-        assert close_ctrl_2.stopped is True
-    finally:
-        close_ctrl_2.stop()
+    _run_close_case(with_shutdown=False, force=False)
+    _run_close_case(with_shutdown=True, force=True)
 
     # 14b. Deferred non-force close_window suppresses RuntimeError from target.close().
     class _RuntimeErrorCloseWindow(QMainWindow):
@@ -783,20 +867,16 @@ def main() -> None:
             self._base_services = services
             self._rebuild_services()
 
-        def override_services(
-            self,
-            *,
-            dialogs=None,
-            plugin_catalog=None,
-            updates=None,
-        ):
-            layer: dict[str, object] = {}
-            if dialogs is not None:
-                layer["dialogs"] = dialogs
-            if plugin_catalog is not None:
-                layer["plugin_catalog"] = plugin_catalog
-            if updates is not None:
-                layer["updates"] = updates
+        def override_services(self, *, dialogs=None, plugin_catalog=None, updates=None):
+            layer = {
+                k: v
+                for k, v in (
+                    ("dialogs", dialogs),
+                    ("plugin_catalog", plugin_catalog),
+                    ("updates", updates),
+                )
+                if v is not None
+            }
             self.override_calls.append(dict(layer))
             layer_id = self._next_layer_id
             self._next_layer_id += 1
@@ -810,9 +890,7 @@ def main() -> None:
                 if removed:
                     return
                 removed = True
-                self._service_layers = [
-                    (lid, data) for lid, data in self._service_layers if lid != layer_id
-                ]
+                self._service_layers = [(i, d) for i, d in self._service_layers if i != layer_id]
                 self._rebuild_services()
 
             return _undo
@@ -835,20 +913,16 @@ def main() -> None:
             self.override_calls: list[dict[str, object]] = []
             self.shutdown_registrations: list[object] = []
 
-        def override_services(
-            self,
-            *,
-            dialogs=None,
-            plugin_catalog=None,
-            updates=None,
-        ):
-            kwargs: dict[str, object] = {}
-            if dialogs is not None:
-                kwargs["dialogs"] = dialogs
-            if plugin_catalog is not None:
-                kwargs["plugin_catalog"] = plugin_catalog
-            if updates is not None:
-                kwargs["updates"] = updates
+        def override_services(self, *, dialogs=None, plugin_catalog=None, updates=None):
+            kwargs = {
+                k: v
+                for k, v in (
+                    ("dialogs", dialogs),
+                    ("plugin_catalog", plugin_catalog),
+                    ("updates", updates),
+                )
+                if v is not None
+            }
             self.override_calls.append(dict(kwargs))
             undo = self.window.override_services(**kwargs)
             done = False
@@ -906,189 +980,118 @@ def main() -> None:
     try:
         sibling_catalog = object()
         sibling_updates = object()
+        aa_no_native = Qt.ApplicationAttribute.AA_DontUseNativeDialogs
+
+        def _assert_no_native(expected: bool) -> None:
+            assert QCoreApplication.testAttribute(aa_no_native) is expected
+
+        def _assert_mock_dialogs(w: QMainWindow) -> None:
+            assert isinstance(w.services.dialogs, DialogService) and not w.services.dialogs.native
 
         # 15a. ctx.override_services + ctx.register_shutdown_listener path.
-        layered_win = _LayeredServiceWindow()
+        lw = _LayeredServiceWindow()
         for prop_name in ("services", "base_services"):
             try:
-                setattr(layered_win, prop_name, layered_win.base_services)
+                setattr(lw, prop_name, lw.base_services)
             except AttributeError:
                 pass
             else:
                 raise AssertionError(f"Expected {prop_name} to be a read-only property")
-        layered_initial = layered_win.services
-        layered_ctx = _PluginCtx(layered_win)
-        plugin = E2EBridgePlugin()
-        plugin.register_ui(layered_ctx)
-        assert (
-            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
-        )
-        assert layered_win.configure_calls == 0
-        assert len(layered_ctx.override_calls) == 1
-        assert set(layered_ctx.override_calls[0]) == {"dialogs"}
-        assert len(layered_win.override_calls) == 1
-        assert set(layered_win.override_calls[0]) == {"dialogs"}
-        assert len(layered_ctx.shutdown_registrations) == 1
-        assert len(layered_win.shutdown_listeners) == 1
-        assert isinstance(layered_win.services.dialogs, DialogService)
-        assert layered_win.services.dialogs.native is False
-        assert layered_win.services.plugin_catalog is layered_initial.plugin_catalog
-        assert layered_win.services.updates is layered_initial.updates
-        assert layered_win.base_services is layered_initial
+        lw_init, lc, plugin = lw.services, _PluginCtx(lw), E2EBridgePlugin()
+        plugin.register_ui(lc)
+        _assert_no_native(True)
+        assert lw.configure_calls == 0
+        assert len(lc.override_calls) == 1 and set(lc.override_calls[0]) == {"dialogs"}
+        assert len(lw.override_calls) == 1 and set(lw.override_calls[0]) == {"dialogs"}
+        assert len(lc.shutdown_registrations) == 1 and len(lw.shutdown_listeners) == 1
+        _assert_mock_dialogs(lw)
+        assert lw.services.plugin_catalog is lw_init.plugin_catalog
+        assert lw.services.updates is lw_init.updates and lw.base_services is lw_init
 
-        # Re-registering without rollback restores prior state and leaks zero listeners.
-        plugin.register_ui(layered_ctx)
-        assert (
-            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
-        )
-        assert layered_win.configure_calls == 0
-        assert len(layered_ctx.override_calls) == 2
-        assert len(layered_win.override_calls) == 2
-        assert layered_win.undo_calls == 1
-        assert len(layered_ctx.shutdown_registrations) == 2
-        assert len(layered_win.shutdown_listeners) == 1
-        assert isinstance(layered_win.services.dialogs, DialogService)
-        assert layered_win.services.dialogs.native is False
+        plugin.register_ui(lc)
+        _assert_no_native(True)
+        assert lw.configure_calls == 0 and lw.undo_calls == 1
+        assert len(lc.override_calls) == 2 and len(lw.override_calls) == 2
+        assert len(lc.shutdown_registrations) == 2 and len(lw.shutdown_listeners) == 1
+        _assert_mock_dialogs(lw)
 
-        # Sibling plugin overrides plugin_catalog/updates; bridge unloads first.
-        undo_sibling = layered_win.override_services(
-            plugin_catalog=sibling_catalog,
-            updates=sibling_updates,
-        )
-        layered_cleanup = layered_ctx.cleanups[-1]
-        layered_cleanup()
-        assert (
-            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
-        )
-        assert layered_win.configure_calls == 0
-        assert layered_win.undo_calls == 2
-        assert len(layered_win.shutdown_listeners) == 0
-        assert layered_win.services.dialogs is layered_initial.dialogs
-        assert layered_win.services.dialogs.native is True
-        assert layered_win.services.plugin_catalog is sibling_catalog
-        assert layered_win.services.updates is sibling_updates
+        undo_sib = lw.override_services(plugin_catalog=sibling_catalog, updates=sibling_updates)
+        lw_cleanup = lc.cleanups[-1]
+        lw_cleanup()
+        _assert_no_native(False)
+        assert lw.configure_calls == 0 and lw.undo_calls == 2 and not lw.shutdown_listeners
+        assert lw.services.dialogs is lw_init.dialogs and lw.services.dialogs.native
+        assert lw.services.plugin_catalog is sibling_catalog
+        assert lw.services.updates is sibling_updates
 
-        # Idempotent cleanup and rollback.
-        layered_cleanup()
-        layered_ctx.rollback()
-        assert layered_win.undo_calls == 2
-        assert layered_win.configure_calls == 0
-        assert len(layered_win.shutdown_listeners) == 0
+        lw_cleanup()
+        lc.rollback()
+        assert lw.undo_calls == 2 and lw.configure_calls == 0 and not lw.shutdown_listeners
+        undo_sib()
+        assert lw.services.plugin_catalog is lw_init.plugin_catalog
+        assert lw.services.updates is lw_init.updates
 
-        undo_sibling()
-        assert layered_win.services.plugin_catalog is layered_initial.plugin_catalog
-        assert layered_win.services.updates is layered_initial.updates
-
-        # Closed window skips service undo while restoring Qt attribute and clearing listener.
-        plugin.register_ui(layered_ctx)
-        assert (
-            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
-        )
-        assert len(layered_win.shutdown_listeners) == 1
-        services_before_closed = layered_win.services
-        undo_before_closed = layered_win.undo_calls
-        layered_win.closed = True
-        layered_ctx.rollback()
-        assert (
-            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
-        )
-        assert layered_win.undo_calls == undo_before_closed
-        assert layered_win.services is services_before_closed
-        assert len(layered_win.shutdown_listeners) == 0
+        plugin.register_ui(lc)
+        _assert_no_native(True)
+        assert len(lw.shutdown_listeners) == 1
+        svc_before, undo_before = lw.services, lw.undo_calls
+        lw.closed = True
+        lc.rollback()
+        _assert_no_native(False)
+        assert lw.undo_calls == undo_before and lw.services is svc_before
+        assert not lw.shutdown_listeners
 
         # 15b. Fallback path when ctx lacks override_services and register_shutdown_listener.
-        fb_win = _LayeredServiceWindow()
-        fb_initial = fb_win.services
-        fb_ctx = _FallbackPluginCtx(fb_win)
-        fb_plugin = E2EBridgePlugin()
-        fb_plugin.register_ui(fb_ctx)
-        assert (
-            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
-        )
-        assert fb_win.configure_calls == 0
-        assert len(fb_win.override_calls) == 1
-        assert len(fb_win.shutdown_listeners) == 1
-        assert len(fb_ctx.cleanups) == 1
-        assert isinstance(fb_win.services.dialogs, DialogService)
-        assert fb_win.services.dialogs.native is False
-
-        fb_plugin.register_ui(fb_ctx)
-        assert fb_win.undo_calls == 1
-        assert len(fb_win.override_calls) == 2
-        assert len(fb_win.shutdown_listeners) == 1
-        assert len(fb_ctx.cleanups) == 2
-
-        fb_ctx.cleanups[-1]()
-        assert (
-            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
-        )
-        assert fb_win.undo_calls == 2
-        assert len(fb_win.shutdown_listeners) == 0
-        assert fb_win.services.dialogs is fb_initial.dialogs
-        assert fb_win.services.dialogs.native is True
+        fw = _LayeredServiceWindow()
+        fw_init, fw_ctx, fw_plugin = fw.services, _FallbackPluginCtx(fw), E2EBridgePlugin()
+        fw_plugin.register_ui(fw_ctx)
+        _assert_no_native(True)
+        assert fw.configure_calls == 0 and len(fw.override_calls) == 1
+        assert len(fw.shutdown_listeners) == 1 and len(fw_ctx.cleanups) == 1
+        _assert_mock_dialogs(fw)
+        fw_plugin.register_ui(fw_ctx)
+        assert fw.undo_calls == 1 and len(fw.override_calls) == 2
+        assert len(fw.shutdown_listeners) == 1 and len(fw_ctx.cleanups) == 2
+        fw_ctx.cleanups[-1]()
+        _assert_no_native(False)
+        assert fw.undo_calls == 2 and not fw.shutdown_listeners
+        assert fw.services.dialogs is fw_init.dialogs and fw.services.dialogs.native
 
         # 15c. Legacy configure_services window fallback path.
-        legacy_win = _LegacyServiceWindow()
-        legacy_initial = legacy_win.services
-        legacy_ctx = _FallbackPluginCtx(legacy_win)
-        legacy_plugin = E2EBridgePlugin()
-        legacy_plugin.register_ui(legacy_ctx)
-        assert (
-            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
+        lg = _LegacyServiceWindow()
+        lg_init, lg_ctx, lg_plugin = lg.services, _FallbackPluginCtx(lg), E2EBridgePlugin()
+        lg_plugin.register_ui(lg_ctx)
+        _assert_no_native(True)
+        _assert_mock_dialogs(lg)
+        assert len(lg_ctx.cleanups) == 1
+        lg.configure_services(
+            lg.services.with_overrides(plugin_catalog=sibling_catalog, updates=sibling_updates)
         )
-        assert isinstance(legacy_win.services.dialogs, DialogService)
-        assert legacy_win.services.dialogs.native is False
-        assert len(legacy_ctx.cleanups) == 1
+        lg_cleanup = lg_ctx.cleanups[-1]
+        lg_cleanup()
+        _assert_no_native(False)
+        assert lg.services.dialogs is lg_init.dialogs and lg.services.dialogs.native
+        assert lg.services.plugin_catalog is sibling_catalog
+        assert lg.services.updates is sibling_updates
+        lg_calls = lg.configure_calls
+        lg_cleanup()
+        assert lg.configure_calls == lg_calls
+        lg_plugin.register_ui(lg_ctx)
+        _assert_no_native(True)
+        lg_calls_closed = lg.configure_calls
+        lg.closed = True
+        lg_ctx.cleanups[-1]()
+        _assert_no_native(False)
+        assert lg.configure_calls == lg_calls_closed
 
-        # Sibling plugin overrides plugin_catalog/updates via configure_services.
-        legacy_win.configure_services(
-            legacy_win.services.with_overrides(
-                plugin_catalog=sibling_catalog,
-                updates=sibling_updates,
-            )
-        )
-        legacy_cleanup = legacy_ctx.cleanups[-1]
-        legacy_cleanup()
-        assert (
-            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
-        )
-        assert legacy_win.services.dialogs is legacy_initial.dialogs
-        assert legacy_win.services.dialogs.native is True
-        assert legacy_win.services.plugin_catalog is sibling_catalog
-        assert legacy_win.services.updates is sibling_updates
-
-        legacy_calls_after_cleanup = legacy_win.configure_calls
-        legacy_cleanup()
-        assert legacy_win.configure_calls == legacy_calls_after_cleanup
-
-        # Closed legacy window skips configure_services while restoring the Qt attribute.
-        legacy_plugin.register_ui(legacy_ctx)
-        assert (
-            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is True
-        )
-        legacy_calls_before_closed = legacy_win.configure_calls
-        legacy_win.closed = True
-        legacy_ctx.cleanups[-1]()
-        assert (
-            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
-        )
-        assert legacy_win.configure_calls == legacy_calls_before_closed
-
-        # Newer ctx with override_services wrapping legacy window falls back to configure_services.
-        legacy_win_2 = _LegacyServiceWindow()
-        override_only_ctx = _OverrideOnlyCtx(legacy_win_2)
-        legacy_plugin_2 = E2EBridgePlugin()
-        legacy_plugin_2.register_ui(override_only_ctx)
-        assert override_only_ctx.override_calls == 0
-        assert legacy_win_2.configure_calls == 1
-        assert isinstance(legacy_win_2.services.dialogs, DialogService)
-        assert legacy_win_2.services.dialogs.native is False
-        override_only_ctx.cleanups[-1]()
-        assert (
-            QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs) is False
-        )
-        assert legacy_win_2.configure_calls == 2
-        assert legacy_win_2.services.dialogs.native is True
+        lg2 = _LegacyServiceWindow()
+        ov_ctx = _OverrideOnlyCtx(lg2)
+        E2EBridgePlugin().register_ui(ov_ctx)
+        assert ov_ctx.override_calls == 0 and lg2.configure_calls == 1
+        _assert_mock_dialogs(lg2)
+        ov_ctx.cleanups[-1]()
+        _assert_no_native(False)
+        assert lg2.configure_calls == 2 and lg2.services.dialogs.native
     finally:
         QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs, saved_attr)
 
@@ -1148,20 +1151,15 @@ def main() -> None:
     fake_win = QMainWindow()
     fake_win.controller = fake_ctrl
 
-    bad_sensor_code = None
-    try:
-        dispatch_action(
+    _expect_err(
+        ServerBridgeError,
+        "BAD_REQUEST",
+        lambda: dispatch_action(
             "attach_external_sensor",
             fake_win,
-            {
-                "interface": "udp_json",
-                "channel": "udp://127.0.0.1:0",
-                "sensor_id": "   ",
-            },
-        )
-    except ServerBridgeError as exc:
-        bad_sensor_code = exc.code
-    assert bad_sensor_code == "BAD_REQUEST", f"expected BAD_REQUEST, got {bad_sensor_code!r}"
+            {"interface": "udp_json", "channel": "udp://127.0.0.1:0", "sensor_id": "   "},
+        ),
+    )
     assert fake_ctrl.transport_registry.open_calls == 0
 
     attach_res = dispatch_action(
@@ -1225,12 +1223,12 @@ def main() -> None:
         ("get_plugin_host_info", {}),
         ("invoke_plugin_mcp_tool", {"server_name": "srv", "tool_name": "t"}),
     ):
-        err_code = None
-        try:
-            dispatch_action(method_name, empty_win, method_params)
-        except ServerBridgeError as exc:
-            err_code = exc.code
-        assert err_code == "NOT_READY", f"expected NOT_READY for {method_name}, got {err_code!r}"
+        _expect_err(
+            ServerBridgeError,
+            "NOT_READY",
+            lambda m=method_name, p=method_params: dispatch_action(m, empty_win, p),
+            method_name,
+        )
 
     class _Reg:
         def __init__(self, items):
@@ -1394,23 +1392,20 @@ def main() -> None:
         {"server_name": "extra_ro", "tool_name": ""},
         {"server_name": "extra_ro", "tool_name": "a_tool", "arguments": ["bad"]},
     ):
-        err_code = None
-        try:
-            dispatch_action("invoke_plugin_mcp_tool", plugin_win, bad_params)
-        except ServerBridgeError as exc:
-            err_code = exc.code
-        assert err_code == "BAD_REQUEST", f"expected BAD_REQUEST for {bad_params}, got {err_code!r}"
-
-    nf_code = None
-    try:
-        dispatch_action(
-            "invoke_plugin_mcp_tool",
-            plugin_win,
-            {"server_name": "missing", "tool_name": "a_tool"},
+        _expect_err(
+            ServerBridgeError,
+            "BAD_REQUEST",
+            lambda p=bad_params: dispatch_action("invoke_plugin_mcp_tool", plugin_win, p),
+            str(bad_params),
         )
-    except ServerBridgeError as exc:
-        nf_code = exc.code
-    assert nf_code == "NOT_FOUND", f"expected NOT_FOUND, got {nf_code!r}"
+
+    _expect_err(
+        ServerBridgeError,
+        "NOT_FOUND",
+        lambda: dispatch_action(
+            "invoke_plugin_mcp_tool", plugin_win, {"server_name": "missing", "tool_name": "a_tool"}
+        ),
+    )
 
     tool_res = dispatch_action(
         "invoke_plugin_mcp_tool",
