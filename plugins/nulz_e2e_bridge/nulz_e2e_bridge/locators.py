@@ -93,6 +93,11 @@ def _widget_ui_id(widget: QObject) -> str:
 
 def _widget_text(widget: QWidget) -> str:
     if isinstance(widget, (QAbstractButton, QLabel, QLineEdit)):
+        full_text_fn = getattr(widget, "fullText", None)
+        if callable(full_text_fn):
+            raw = full_text_fn()
+            if isinstance(raw, str):
+                return raw
         return widget.text()
     if isinstance(widget, (QPlainTextEdit, QTextEdit)):
         return widget.toPlainText()

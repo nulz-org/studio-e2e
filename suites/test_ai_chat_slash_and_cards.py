@@ -284,14 +284,22 @@ def _session_metadata_files(session: StudioSession) -> list[Path]:
 
 
 def _read_session_metadata(session: StudioSession, *, title: str | None = None) -> dict[str, Any]:
-    docs = [json.loads(p.read_text(encoding="utf-8")) for p in _session_metadata_files(session)]
+    docs: list[dict[str, Any]] = []
+    for path in _session_metadata_files(session):
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(parsed, dict):
+            docs.append(parsed)
     if title is not None:
         for doc in docs:
             if doc.get("title") == title:
                 return doc
         raise AssertionError(f"No session metadata with title {title!r}: {docs!r}")
+    if not docs:
+        return {}
     docs.sort(key=lambda d: float(d.get("updated_at") or 0.0), reverse=True)
-    assert docs, "Expected at least one session.json"
     return docs[0]
 
 
@@ -848,6 +856,18 @@ def test_scroll_latest_work_steps_and_multi_question_cards(
     client.wait_for(qa_card_loc)
     _wait_for_feed_marker(session, "RPM, AFR, OilTemp")
 
+    first_session_box: list[str] = []
+
+    def _has_first_session_id() -> bool:
+        sid = str(_read_session_metadata(session).get("id") or "")
+        if sid:
+            first_session_box[:] = [sid]
+            return True
+        return False
+
+    _wait_until(_has_first_session_id, description="first session id persisted")
+    first_session_id = first_session_box[0]
+
     client.click({"ui_id": "dock.agent_chat.new_session_btn"})
     _wait_until(
         lambda: (
@@ -855,9 +875,7 @@ def test_scroll_latest_work_steps_and_multi_question_cards(
         ),
         description="switched to second session",
     )
-    combo_info = client.get_widget_info({"ui_id": "dock.agent_chat.session_combo"})
-    other_idx = 1 - int(combo_info["current_index"])
-    client.select_combo({"ui_id": "dock.agent_chat.session_combo"}, index=other_idx)
+    client.select_combo({"ui_id": "dock.agent_chat.session_combo"}, data=first_session_id)
     client.wait_for(qa_card_loc)
     _wait_for_feed_marker(session, "RPM, AFR, OilTemp")
 

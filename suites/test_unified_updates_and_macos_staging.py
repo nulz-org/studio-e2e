@@ -245,7 +245,10 @@ def _wait_for_settings_predicate(
     last_doc: dict[str, Any] = {}
     while True:
         if settings_path.is_file():
-            parsed = json.loads(settings_path.read_text(encoding="utf-8"))
+            try:
+                parsed = json.loads(settings_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                parsed = None
             if isinstance(parsed, dict):
                 last_doc = parsed
                 if predicate(last_doc):
