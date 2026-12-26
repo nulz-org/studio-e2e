@@ -10,6 +10,14 @@ on:
         required: false
         type: string
         default: "master"
+      macos_runner:
+        description: "GitHub-hosted macOS arm64 runner label for macos-e2e"
+        required: false
+        type: choice
+        default: "macos-26"
+        options:
+          - macos-26
+          - macos-15
 
 permissions:
   contents: read
@@ -24,6 +32,7 @@ jobs:
     uses: ./.github/workflows/_e2e-matrix.yml
     with:
       studio_ref: ${{ inputs.studio_ref || 'master' }}
+      macos_runner: ${{ inputs.macos_runner || 'macos-26' }}
       summary_title: "E2E Nightly Summary (source)"
 
   resolve-latest-release:
@@ -52,6 +61,7 @@ jobs:
       run_linux: false
       run_visual_docker: false
       run_macos: true
+      macos_runner: ${{ inputs.macos_runner || 'macos-26' }}
       run_windows: true
       run_plugin_suites: true
       summary_title: "E2E Nightly Summary (packaged ${{ needs.resolve-latest-release.outputs.tag }})"

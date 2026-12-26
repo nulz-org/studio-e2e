@@ -28,6 +28,11 @@ on:
         required: false
         type: boolean
         default: true
+      macos_runner:
+        description: "GitHub-hosted macOS arm64 runner label (macos-26 or macos-15)"
+        required: false
+        type: string
+        default: "macos-26"
       run_windows:
         description: "Run Windows E2E suite"
         required: false
@@ -269,7 +274,7 @@ jobs:
   macos-e2e:
     name: macOS E2E
     if: ${{ inputs.run_macos }}
-    runs-on: macos-26
+    runs-on: ${{ (inputs.macos_runner == 'macos-15' || inputs.macos_runner == 'macos-26') && inputs.macos_runner || 'macos-26' }}
     timeout-minutes: 45
     steps:
       - name: Checkout studio-e2e
