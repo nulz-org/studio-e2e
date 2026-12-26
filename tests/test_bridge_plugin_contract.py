@@ -100,3 +100,47 @@ def test_bridge_plugin_contract_and_toolkit_free_core_load(
     )
     assert data["unloaded"] is True
     assert data["pyside6_imported"] is False
+
+
+def test_bridge_widget_text_prefers_full_text_on_elided_button(
+    studio_dir: Path,
+    studio_python: Path,
+) -> None:
+    plugin_root = BRIDGE_PLUGIN_DIR / "nulz_e2e_bridge"
+    script = """
+import json
+from PySide6.QtWidgets import QApplication, QPushButton
+from nulz_e2e_bridge.locators import widget_info
+
+app = QApplication.instance() or QApplication([])
+
+class _ElidedStubButton(QPushButton):
+    def fullText(self) -> str:
+        return "Diff (6)"
+
+btn = _ElidedStubButton("Diff (…")
+plain = QPushButton("Plain Label")
+print(json.dumps({
+    "elided": widget_info(btn)["text"],
+    "plain": widget_info(plain)["text"],
+}))
+"""
+    env = dict(os.environ)
+    existing_py = env.get("PYTHONPATH", "")
+    py_parts = [p for p in existing_py.split(os.pathsep) if p] if existing_py else []
+    env["PYTHONPATH"] = os.pathsep.join([str(plugin_root), str(studio_dir), *py_parts])
+    env["QT_QPA_PLATFORM"] = "offscreen"
+
+    proc = subprocess.run(
+        [str(studio_python), "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Elided button text subprocess failed (code={proc.returncode}):\n"
+        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+    data = json.loads(proc.stdout.strip())
+    assert data == {"elided": "Diff (6)", "plain": "Plain Label"}

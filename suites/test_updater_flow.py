@@ -302,7 +302,10 @@ def test_updater_rejects_bad_sha256_then_retries_and_supports_skip_version(
         deadline = time.monotonic() + 10.0
         persisted_version = ""
         while True:
-            doc = json.loads(settings_file.read_text(encoding="utf-8"))
+            try:
+                doc = json.loads(settings_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                doc = {}
             persisted_version = str(doc.get("skipped_version") or "")
             if persisted_version == "2.1.0":
                 break
