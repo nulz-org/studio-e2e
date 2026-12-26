@@ -6,7 +6,6 @@ import json
 import os
 import struct
 import subprocess
-import sys
 import time
 import zipfile
 from pathlib import Path
@@ -37,10 +36,14 @@ from tests.test_virtual_lab_unit import (
 )
 
 
-def _require_studio_checkout(studio_dir: Path) -> None:
+def _require_studio_python(studio_dir: Path, studio_python: Path) -> Path:
     if not (studio_dir / "nulz").is_dir():
         msg = f"nulz studio checkout not available at {studio_dir}"
         pytest.skip(msg)  # ty: ignore[invalid-argument-type, too-many-positional-arguments]
+    if not studio_python.is_file():
+        msg = f"nulz studio Python interpreter not available at {studio_python}"
+        pytest.skip(msg)  # ty: ignore[invalid-argument-type, too-many-positional-arguments]
+    return studio_python
 
 
 def test_virtual_ecu_extended_obd2_uds_and_drop_data_clients(
@@ -117,9 +120,10 @@ def test_virtual_ecu_extended_obd2_uds_and_drop_data_clients(
 
 def test_e2e_flash_provider_env_options(
     studio_dir: Path,
+    studio_python: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _require_studio_checkout(studio_dir)
+    py_exe = _require_studio_python(studio_dir, studio_python)
     sdk_src = studio_dir / "packages" / "nulz-studio-sdk" / "src"
     ecu_pack_dir = str(
         Path(__file__).resolve().parents[1] / "lab" / "plugins" / "nulz_e2e_ecu_pack"
@@ -203,7 +207,7 @@ print(json.dumps({"ok": True}))
     env["_TEST_SDK_SRC"] = str(sdk_src) if sdk_src.is_dir() else ""
     env["_TEST_ECU_PACK_DIR"] = ecu_pack_dir
     proc = subprocess.run(
-        [sys.executable, "-c", script],
+        [str(py_exe), "-c", script],
         env=env,
         capture_output=True,
         text=True,
@@ -272,9 +276,10 @@ def test_new_catalog_updater_builders_and_services_mock_features(tmp_path: Path)
 
 def test_services_mock_etag_delay_timeout_and_remote_refresh(
     studio_dir: Path,
+    studio_python: Path,
     tmp_path: Path,
 ) -> None:
-    _require_studio_checkout(studio_dir)
+    py_exe = _require_studio_python(studio_dir, studio_python)
     sdk_src = studio_dir / "packages" / "nulz-studio-sdk" / "src"
     multi_upd = build_multi_release_updater_scenario(
         tmp_path / "multi_upd",
@@ -373,7 +378,7 @@ print(json.dumps({{"ok": True}}))
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     proc = subprocess.run(
-        [sys.executable, "-c", script],
+        [str(py_exe), "-c", script],
         env=env,
         capture_output=True,
         text=True,
@@ -628,9 +633,10 @@ def test_mock_cli_new_triggers_and_engines(
 
 def test_e2e_live_tuning_unmap_clears_primary_and_mirror_bytes(
     studio_dir: Path,
+    studio_python: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _require_studio_checkout(studio_dir)
+    py_exe = _require_studio_python(studio_dir, studio_python)
     sdk_src = studio_dir / "packages" / "nulz-studio-sdk" / "src"
     repo_root = Path(__file__).resolve().parents[1]
     ecu_pack_dir = repo_root / "lab" / "plugins" / "nulz_e2e_ecu_pack"
@@ -783,7 +789,7 @@ print(json.dumps({"ok": True}))
     env["_TEST_SDK_SRC"] = str(sdk_src) if sdk_src.is_dir() else ""
     env["_TEST_ECU_PACK_DIR"] = str(ecu_pack_dir)
     proc = subprocess.run(
-        [sys.executable, "-c", script],
+        [str(py_exe), "-c", script],
         env=env,
         capture_output=True,
         text=True,

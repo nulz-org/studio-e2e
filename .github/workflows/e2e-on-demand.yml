@@ -28,6 +28,14 @@ on:
         required: false
         type: boolean
         default: true
+      macos_runner:
+        description: "GitHub-hosted macOS arm64 runner label for macos-e2e"
+        required: false
+        type: choice
+        default: "macos-26"
+        options:
+          - macos-26
+          - macos-15
       run_windows:
         description: "Run Windows E2E suite"
         required: false
@@ -66,6 +74,7 @@ jobs:
       run_linux: ${{ inputs.run_linux }}
       run_visual_docker: ${{ inputs.run_visual_docker }}
       run_macos: ${{ inputs.run_macos }}
+      macos_runner: ${{ inputs.macos_runner }}
       run_windows: ${{ inputs.run_windows }}
       run_plugin_suites: ${{ inputs.run_plugin_suites }}
       vq_ref: ${{ inputs.vq_ref || 'master' }}
