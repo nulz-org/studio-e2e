@@ -648,15 +648,40 @@ def test_sessions_auto_title_user_lock_bad_import_delete_and_cold_restart(
         _send_chat_prompt(session1, marker)
         _wait_for_turn_matching(session1, log1, marker)
 
-        # Auto-Title Session updates default title
-        _open_session_menu_action(session1, "Auto-Title Session", async_dispatch=False)
+        # Wait for the post-turn automatic background title before exercising manual Auto-Title.
         _wait_until(
             lambda: (
                 client1.get_widget_info({"ui_id": "dock.agent_chat.session_combo"})["current_text"]
                 != "New Session"
+                and _read_session_metadata(session1).get("title_source") == "auto_model"
             ),
             timeout=15.0,
-            description="auto-title updated session title",
+            description="initial background auto-title completed",
+        )
+
+        # Explicitly verify "Auto-Title Session" replaces an existing manual title and completes
+        # before locking the final manual title.
+        temp_title = "Pre Auto-Title Temp"
+        _open_session_menu_action(session1, "Rename Session...", async_dispatch=True)
+        client1.wait_for_modal(class_name="QInputDialog")
+        client1.type_text(
+            temp_title,
+            locator={"class_name": "QLineEdit", "scope": "modal"},
+            clear=True,
+        )
+        client1.dialog_action("accept")
+        client1.wait_for_no_modal()
+        assert _read_session_metadata(session1, title=temp_title)["title_source"] == "user"
+
+        _open_session_menu_action(session1, "Auto-Title Session", async_dispatch=False)
+        _wait_until(
+            lambda: (
+                client1.get_widget_info({"ui_id": "dock.agent_chat.session_combo"})["current_text"]
+                not in {"New Session", temp_title}
+                and _read_session_metadata(session1).get("title_source") == "auto_model"
+            ),
+            timeout=15.0,
+            description="explicit Auto-Title Session replaced temporary title",
         )
 
         # Manual rename sets title_source="user", locking automatic background titling
