@@ -33,7 +33,6 @@ _VQ_PLUGIN_ID = "nulz.vq"
 _ECU_PACK_PLUGIN_DIR = REPO_ROOT / "lab" / "plugins" / "nulz_e2e_ecu_pack"
 _LTCF_CONFIG_ADDR = 0x000DBF00
 _LTCF_FP = 0x374D464B
-_ME3B_3D_TABLE_ID = "0x0F4FC:VVEL Idle Model - Duration [stored count]"
 _ME3B_3D_ADDR = 0x0F4FC
 _ME3B_EXPECTED_CHECKSUM_KEYS: frozenset[str] = frozenset(
     {
@@ -925,22 +924,39 @@ def test_vq_1me3b_sh7059_edit_recalc_export_live(
     assert cs["layout_key"] == "sh7059_1me3b"
     assert {str(d["key"]) for d in cs["domains"]} >= _ME3B_EXPECTED_CHECKSUM_KEYS
 
+    tables_res = _parse_mcp_json(
+        mcp.call_tool("list_rom_tables", {"search": f"0x{_ME3B_3D_ADDR:05X}"})
+    )
+    me3b_3d_matches = [
+        str(row["id"])
+        for row in tables_res.get("tables", ())
+        if isinstance(row, dict) and int(str(row.get("address", "0x0")), 16) == _ME3B_3D_ADDR
+    ]
+    assert me3b_3d_matches, f"Expected 1ME3B table at 0x{_ME3B_3D_ADDR:05X}, got {tables_res!r}"
+    me3b_3d_table_id = me3b_3d_matches[0]
+
+    before_tbl = _parse_mcp_json(mcp.call_tool("read_rom_table", {"table_id": me3b_3d_table_id}))
+    orig_raw = struct.unpack_from(">H", me3b_bytes, _ME3B_3D_ADDR)[0]
+    orig_phys = float(before_tbl["values"][0][0])
+    target_phys = orig_phys - 1.0 if orig_raw > 0x8000 else orig_phys + 1.0
+
     rev0 = int(info["revision"])
-    orig_val = struct.unpack_from(">H", me3b_bytes, _ME3B_3D_ADDR)[0]
-    target_val = (orig_val + 17) & 0xFFFF
     edit_res = _parse_mcp_json(
         mcp.call_tool(
             "edit_rom_cells",
             {
-                "table_id": _ME3B_3D_TABLE_ID,
+                "table_id": me3b_3d_table_id,
                 "op": "set_cells",
                 "expected_revision": rev0,
                 "rationale": "E2E VQ 1ME3B SH7059 edit",
-                "updates": [{"row": 0, "col": 0, "value": target_val}],
+                "updates": [{"row": 0, "col": 0, "value": target_phys}],
             },
         )
     )
     assert int(edit_res["revision"]) > rev0
+
+    after_tbl = _parse_mcp_json(mcp.call_tool("read_rom_table", {"table_id": me3b_3d_table_id}))
+    assert float(after_tbl["values"][0][0]) == pytest.approx(target_phys, abs=0.06)
 
     export_res = _parse_mcp_json(
         mcp.call_tool(
@@ -959,8 +975,14 @@ def test_vq_1me3b_sh7059_edit_recalc_export_live(
 
     exported = export_path.read_bytes()
     assert len(exported) == SH7059_ROM_SIZE
-    assert struct.unpack_from(">H", exported, _ME3B_3D_ADDR)[0] == target_val
-    assert struct.unpack_from(">H", exported, _ME3B_3D_ADDR)[0] != orig_val
+    assert struct.unpack_from(">H", exported, _ME3B_3D_ADDR)[0] != orig_raw
+
+    reopen_res = _parse_mcp_json(
+        mcp.call_tool("open_rom_session", {"action": "open", "path": str(export_path)})
+    )
+    assert reopen_res["rom_id"] == "1ME3B"
+    reopened_tbl = _parse_mcp_json(mcp.call_tool("read_rom_table", {"table_id": me3b_3d_table_id}))
+    assert float(reopened_tbl["values"][0][0]) == pytest.approx(target_phys, abs=0.06)
 
     me3b_cs = verify_vq_rom_checksums(exported, "1ME3B")
     assert me3b_cs.valid is True, f"Exported 1ME3B checksums invalid: {me3b_cs.mismatches!r}"
