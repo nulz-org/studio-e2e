@@ -1156,6 +1156,23 @@ def test_virtual_hitachi_watch_v3_and_ncs_0x2c() -> None:
     assert core.handle_control("set_fault", {"reject_0x2c_with_nrc22": True}) is not None
     assert ecm(def_e0) == b"\x7f\x2c\x22"
 
+    # Nissan NCS 0xAC dynamic LID define + 0x21 read (2B and 4B forms) + RAM mutation.
+    ac_addrs = (0xFFFF1000, 0xFFFF1001, 0xFFFF1002, 0xFFFF1004, 0xFFFF1005)
+    def_ac = b"\xac\x81" + b"".join(b"\x83" + struct.pack(">I", a) for a in ac_addrs)
+    assert ecm(b"\x10\x81") == b"\x50\x81"
+    assert ecm(def_ac) == b"\x7f\xac\x22"
+    assert ecm(b"\x10\xc0") == b"\x50\xc0"
+    assert ecm(b"\xac\x81") == b"\x7f\xac\x12"
+    assert ecm(b"\xac\x81\x82\xff\xff\x10\x00") == b"\x7f\xac\x12"
+    too_many = b"\xac\x81" + (b"\x83\xff\xff\x10\x00" * 63)
+    assert ecm(too_many) == b"\x7f\xac\x31"
+    assert ecm(def_ac) == b"\xec\x81"
+    assert ecm(b"\x21\x81") == b"\x61\x81\x12\x34\x56\xab\xcd"
+    assert ecm(b"\x21\x81\x01\x01") == b"\x61\x81\x12\x34\x56\xab\xcd"
+    core.handle_control("set_ram_bytes", {"addr": 0xFFFF1000, "data_hex": "99"})
+    core.handle_control("set_ram_bytes", {"addr": 0xFFFF1004, "data_hex": "1234"})
+    assert ecm(b"\x21\x81\x01\x01") == b"\x61\x81\x99\x34\x56\x12\x34"
+
 
 def test_virtual_hitachi_eeprom_10fa_kernel_and_wdt_reboot() -> None:
     from plugin_suites.vq.virtual_hitachi_ecu import VirtualHitachiVqCore

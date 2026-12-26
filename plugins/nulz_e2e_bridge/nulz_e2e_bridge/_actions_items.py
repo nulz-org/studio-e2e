@@ -94,6 +94,7 @@ def _click_item_rect(
     *,
     do_double_click: bool,
     do_click: bool,
+    do_right_click: bool = False,
 ) -> bool:
     if not rect.isValid():
         return False
@@ -101,6 +102,9 @@ def _click_item_rect(
     pos = {"x": center.x(), "y": center.y()}
     if do_double_click:
         input_synth.double_click(viewport, pos=pos, resolve_child=False)
+        return True
+    if do_right_click:
+        input_synth.right_click(viewport, pos=pos, resolve_child=False)
         return True
     if do_click:
         input_synth.click(viewport, pos=pos, resolve_child=False)
@@ -140,6 +144,7 @@ def _prepare_qlist_item(
     item = optional_qt(widget.item(row))
     item_text = item.text() if item is not None else ""
     do_double_click = bool(params.get("double_click", False))
+    do_right_click = bool(params.get("right_click", False))
     do_click = bool(params.get("click", False))
 
     def _dispatch() -> None:
@@ -155,6 +160,7 @@ def _prepare_qlist_item(
             widget.visualItemRect(cur_item),
             do_double_click=do_double_click,
             do_click=do_click,
+            do_right_click=do_right_click,
         )
         if do_double_click and not clicked:
             widget.itemDoubleClicked.emit(cur_item)
@@ -226,6 +232,7 @@ def _prepare_qtree_item(
     user_data = raw_data if isinstance(raw_data, (str, int, float, bool)) else None
     do_expand = bool(params.get("expand", True))
     do_double_click = bool(params.get("double_click", False))
+    do_right_click = bool(params.get("right_click", False))
     do_click = bool(params.get("click", False))
 
     def _dispatch() -> None:
@@ -246,6 +253,7 @@ def _prepare_qtree_item(
             widget.visualItemRect(cur_target),
             do_double_click=do_double_click,
             do_click=do_click,
+            do_right_click=do_right_click,
         )
         if do_double_click and not clicked:
             widget.itemDoubleClicked.emit(cur_target, query.col)
@@ -289,6 +297,7 @@ def _prepare_qtable_row(
     item = widget.item(row, col)
     item_text = item.text() if item is not None else ""
     do_double_click = bool(params.get("double_click", False))
+    do_right_click = bool(params.get("right_click", False))
     do_click = bool(params.get("click", False))
 
     def _dispatch() -> None:
@@ -305,6 +314,7 @@ def _prepare_qtable_row(
             widget.visualItemRect(cur_item),
             do_double_click=do_double_click,
             do_click=do_click,
+            do_right_click=do_right_click,
         )
 
     return {"row": row, "index": row, "text": item_text}, _dispatch

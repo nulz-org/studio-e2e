@@ -438,6 +438,7 @@ class BridgeClient:
         user_data: object = None,
         column: int = 0,
         click: bool = True,
+        right_click: bool = False,
         double_click: bool = False,
         expand: bool = True,
         async_dispatch: bool = False,
@@ -453,6 +454,8 @@ class BridgeClient:
             "double_click": bool(double_click),
             "expand": bool(expand),
         }
+        if right_click:
+            params["right_click"] = True
         if text is not None:
             params["text"] = text
         if text_contains is not None:

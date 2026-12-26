@@ -2,7 +2,7 @@
 
 Provides VQ CAN v3 broadcast telemetry (``0x6F0..0x6F9``), all 16 stock Nissan CAN IDs,
 ``vq.ramtune_v1`` (``0x6FF``/``0x6FE``), ``vq.watch_v3`` (``0x6FF``/``0x6F9``), Nissan NCS
-(``0x10``/``0x21``/``0x22``/``0x23``/``0x2C``/``0x30``/``0x3B``), Hitachi low-ROM bootloader
+(``0x10``/``0x21``/``0x22``/``0x23``/``0x2C``/``0x30``/``0x3B``/``0xAC``), Hitachi bootloader
 and opt-in ``10 FA`` ST M95320 EEPROM RAM-kernel (``0x7E0``/``0x7E8``), ABS/Meter/BCM/IPDM
 diagnostics, TCM CAN (``0x7E1``/``0x7E9``), and TCM K-Line KWP2000 (``0x18``/``0xF1``).
 """
@@ -409,7 +409,7 @@ class VirtualHitachiVqCore:
             resp = self._handle_ecm_app_session(pdu[1])
         elif sid == 0x3E:
             return self._tester_present(pdu)
-        elif sid == 0x21 and len(pdu) == 2:
+        elif sid == 0x21 and len(pdu) in (2, 4):
             resp = self._handle_ecm_21(pdu[1])
         elif sid == 0x22 and len(pdu) == 3:
             resp = self._handle_ecm_22((pdu[1] << 8) | pdu[2])
@@ -423,6 +423,8 @@ class VirtualHitachiVqCore:
             resp = self._handle_ecm_30(pdu)
         elif sid == 0x3B:
             resp = self._handle_ecm_3b(pdu)
+        elif sid == 0xAC:
+            resp = self._handle_ecm_ac(pdu)
         elif sid in (0x17, 0x18):
             resp = self._read_dtcs(st.ecm_dtcs, pdu, 3 if sid == 0x17 else 4)
         elif sid == 0x14 and len(pdu) in (3, 4):
@@ -495,7 +497,7 @@ class VirtualHitachiVqCore:
         return build_ecm_did_payload(self.state, part, active_cal, did)
 
     def _handle_ecm_21(self, lid: int) -> bytes:
-        if NCS_DYNAMIC_LID_MIN <= lid <= NCS_DYNAMIC_LID_MAX:
+        if NCS_DYNAMIC_LID_MIN <= lid <= NCS_DYNAMIC_LID_MAX or self.ncs_dyn_lid.has_lid(lid):
             raw = self.ncs_dyn_lid.read_lid(lid, self.state.ram_mem, self._did_payload)
             return bytes((0x61, lid)) + raw if raw is not None else self._nrc(0x21, 0x12)
         part, active_cal = self._active_ecu_part_and_cal_id()
@@ -512,6 +514,11 @@ class VirtualHitachiVqCore:
         if self.state.ecm_session not in (0xC0, 0xFB) or self.state.reject_0x2c_with_nrc22:
             return self._nrc(0x2C, 0x22)
         return self.ncs_dyn_lid.handle_0x2c(pdu)
+
+    def _handle_ecm_ac(self, pdu: bytes) -> bytes:
+        if self.state.ecm_session not in (0xC0, 0xFB):
+            return self._nrc(0xAC, 0x22)
+        return self.ncs_dyn_lid.handle_0xac(pdu)
 
     def _handle_ecm_30(self, pdu: bytes) -> bytes:
         if self.state.ecm_session not in (0xC0, 0xFB):

@@ -191,6 +191,7 @@ def widget_info(widget: QWidget) -> dict[str, Any]:
         "enabled": bool(widget.isEnabled()),
         "text": _widget_text(widget),
         "title": _widget_title(widget),
+        "tooltip": widget.toolTip(),
         "checked": checked,
         "checkable": checkable,
         "current_text": current_text,
