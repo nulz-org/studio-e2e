@@ -810,3 +810,630 @@ def test_virtual_hitachi_ecu_dynamic_rom_id_patch_and_bootloader_controls() -> N
             assert server.core.state.in_bootloader is True
     finally:
         server.stop()
+
+
+def test_virtual_hitachi_ramtune_v1_jk08a_and_1me3b() -> None:
+    from plugin_suites.vq.virtual_hitachi_ecu import (
+        VQ_CTRL_TX_CAN_ID,
+        VQ_RAMTUNE_RX_CAN_ID,
+        VirtualHitachiVqCore,
+    )
+    from plugin_suites.vq.virtual_hitachi_ramtune import (
+        COMMIT_MODE_PING_PONG,
+        COMMIT_MODE_STAGING,
+        COMMIT_MODE_VERIFY_ONLY,
+        MAP_FLAG_COPY_FLASH,
+        OP_HELLO,
+        OP_MAP_COMMIT,
+        OP_MAP_PREP,
+        OP_READ,
+        OP_SCALAR_REVERT,
+        OP_SCALAR_SET,
+        OP_STREAM_COMMIT,
+        OP_STREAM_DATA,
+        OP_STREAM_SET,
+        OP_UNLOCK,
+        OP_UNMAP,
+        OP_WRITE_SMALL,
+        READ_REGION_MS_LIMITERS,
+        READ_REGION_POOL,
+        READ_REGION_REDIRECT_TABLE,
+        READ_REGION_SCALARS,
+        SCALAR_REVERT_ALL,
+        SLOT_NONE,
+        ST_ERR_ARG,
+        ST_ERR_CRC,
+        ST_ERR_LOCKED,
+        ST_ERR_UNAVAILABLE,
+        ST_OK,
+        STREAM_MODE_INACTIVE_POOL,
+        STREAM_MODE_STAGING,
+        UNLOCK_MODE_LOCK_KEEP_RAM,
+        UNLOCK_MODE_UNLOCK,
+        crc16_ccitt_false,
+        crc16_ccitt_false_update,
+        derive_ramtune_session_key,
+        encode_ramtune_request,
+    )
+
+    core = VirtualHitachiVqCore(cal_id="JK08A")
+
+    def xchg(req: bytes) -> tuple[int, int, bytes]:
+        replies = core.handle_can_frame(VQ_CTRL_TX_CAN_ID, req)
+        assert len(replies) == 1 and replies[0][0] == VQ_RAMTUNE_RX_CAN_ID
+        raw = replies[0][1]
+        assert len(raw) == 8 and (raw[0] & 0x80) != 0
+        assert crc16_ccitt_false(raw[:6]) == int.from_bytes(raw[6:8], "big")
+        return raw[0] & 0x7F, raw[1], raw[2:6]
+
+    def stream_write(
+        pool_off: int, data: bytes, *, stream_mode: int, commit_mode: int, slot: int
+    ) -> int:
+        assert (
+            xchg(
+                encode_ramtune_request(
+                    OP_STREAM_SET, struct.pack(">HHB", pool_off, len(data), stream_mode)
+                )
+            )[1]
+            == ST_OK
+        )
+        crc = 0xFFFF
+        for seq, pos in enumerate(range(0, len(data), 4)):
+            chunk = data[pos : pos + 4]
+            crc = crc16_ccitt_false_update(crc, chunk)
+            op, st, d4 = xchg(
+                encode_ramtune_request(OP_STREAM_DATA, bytes((seq,)) + chunk.ljust(4, b"\x00"))
+            )
+            assert op == OP_STREAM_DATA and st == ST_OK and d4[0] == seq
+        return xchg(
+            encode_ramtune_request(OP_STREAM_COMMIT, struct.pack(">HBBx", crc, slot, commit_mode))
+        )[1]
+
+    # HELLO pages 0..2, bad page, bad CRC, locked write, wrong key.
+    assert xchg(encode_ramtune_request(OP_HELLO, b"\x00\x00\x00\x00\x00"))[1:] == (
+        ST_OK,
+        struct.pack(">BHB", 1, 3008, 0x80),
+    )
+    fp = struct.unpack(">I", xchg(encode_ramtune_request(OP_HELLO, b"\x01\x00\x00\x00\x00"))[2])[0]
+    assert fp == 0x374D464B
+    assert struct.unpack(
+        ">BBH", xchg(encode_ramtune_request(OP_HELLO, b"\x02\x00\x00\x00\x00"))[2]
+    ) == (16, 7, 0x0007)
+    assert xchg(encode_ramtune_request(OP_HELLO, b"\x03\x00\x00\x00\x00"))[1] == ST_ERR_ARG
+    bad = bytearray(encode_ramtune_request(OP_HELLO))
+    bad[-1] ^= 0xFF
+    assert xchg(bytes(bad))[1] == ST_ERR_CRC
+    assert (
+        xchg(
+            encode_ramtune_request(OP_MAP_PREP, bytes((0, 0x00, 0xA2, 0x9A, MAP_FLAG_COPY_FLASH)))
+        )[1]
+        == ST_ERR_LOCKED
+    )
+    key = derive_ramtune_session_key(fp)
+    assert (
+        xchg(encode_ramtune_request(OP_UNLOCK, struct.pack(">IB", key ^ 1, UNLOCK_MODE_UNLOCK)))[1]
+        == ST_ERR_LOCKED
+    )
+    assert (
+        xchg(encode_ramtune_request(OP_UNLOCK, struct.pack(">IB", key, UNLOCK_MODE_UNLOCK)))[1]
+        == ST_OK
+    )
+
+    # Map slot 0, write_small 1B/2B, staging stream, ping-pong swap, verify-only stream, readback.
+    assert (
+        xchg(
+            encode_ramtune_request(OP_MAP_PREP, bytes((0, 0x00, 0xA2, 0x9A, MAP_FLAG_COPY_FLASH)))
+        )[1]
+        == ST_OK
+    )
+    assert xchg(encode_ramtune_request(OP_MAP_COMMIT, struct.pack(">BHH", 0, 0, 16)))[1] == ST_OK
+    assert xchg(
+        encode_ramtune_request(OP_WRITE_SMALL, struct.pack(">HBBB", (0 << 1) | 0, 3, 0x77, 0))
+    )[1:] == (ST_OK, b"\x03\x00\x00\x00")
+    assert xchg(
+        encode_ramtune_request(OP_WRITE_SMALL, struct.pack(">HBBB", (2 << 1) | 1, 4, 0x12, 0x34))
+    )[1:] == (ST_OK, b"\x04\x00\x00\x00")
+    assert (
+        xchg(encode_ramtune_request(OP_READ, struct.pack(">BHBB", READ_REGION_POOL, 0, 4, 0)))[2][
+            :4
+        ]
+        == b"\x77" + bytes([core.state.rom[0xA29B]]) + b"\x12\x34"
+    )
+    assert xchg(
+        encode_ramtune_request(OP_READ, struct.pack(">BHBB", READ_REGION_REDIRECT_TABLE, 0, 4, 0))
+    )[2] == struct.pack(">I", 0xA29A)
+    assert (
+        stream_write(
+            4,
+            b"\xde\xad\xbe\xef\x01",
+            stream_mode=STREAM_MODE_STAGING,
+            commit_mode=COMMIT_MODE_STAGING,
+            slot=0,
+        )
+        == ST_OK
+    )
+    assert (
+        xchg(encode_ramtune_request(OP_READ, struct.pack(">BHBB", READ_REGION_POOL, 4, 4, 0)))[2]
+        == b"\xde\xad\xbe\xef"
+    )
+    replacement = bytes(range(0x20, 0x30))
+    assert (
+        stream_write(
+            0x40,
+            replacement,
+            stream_mode=STREAM_MODE_INACTIVE_POOL,
+            commit_mode=COMMIT_MODE_PING_PONG,
+            slot=0,
+        )
+        == ST_OK
+    )
+    assert (
+        xchg(encode_ramtune_request(OP_READ, struct.pack(">BHBB", READ_REGION_POOL, 0x40, 4, 0)))[2]
+        == replacement[:4]
+    )
+    assert (
+        stream_write(
+            0x80,
+            b"\xaa\xbb\xcc\xdd",
+            stream_mode=STREAM_MODE_INACTIVE_POOL,
+            commit_mode=COMMIT_MODE_VERIFY_ONLY,
+            slot=SLOT_NONE,
+        )
+        == ST_OK
+    )
+
+    # Direct scalar + reject_zero + MSCF limiter shadow + revert.
+    assert (
+        xchg(encode_ramtune_request(OP_SCALAR_SET, struct.pack(">BBHB", 0, 0, 0, 0x80 | 1)))[1]
+        == ST_ERR_ARG
+    )
+    assert (
+        xchg(encode_ramtune_request(OP_SCALAR_SET, struct.pack(">BBHB", 0, 0, 0x4321, 0x80 | 2)))[1]
+        == ST_OK
+    )
+    assert (
+        xchg(encode_ramtune_request(OP_READ, struct.pack(">BHBB", READ_REGION_SCALARS, 0, 2, 0)))[
+            2
+        ][:2]
+        == b"\x43\x21"
+    )
+    assert (
+        xchg(encode_ramtune_request(OP_SCALAR_SET, struct.pack(">BBHB", 8, 8, 7500, 0x80 | 3)))[1]
+        == ST_OK
+    )
+    assert xchg(
+        encode_ramtune_request(OP_READ, struct.pack(">BHBB", READ_REGION_MS_LIMITERS, 24, 2, 0))
+    )[2][:2] == struct.pack(">H", 7500)
+    assert core.ramtune.throttle_runtime_mirror == struct.pack(">H", 7500)
+    assert (
+        xchg(encode_ramtune_request(OP_SCALAR_REVERT, bytes((SCALAR_REVERT_ALL, 0, 0, 0, 0))))[1]
+        == ST_OK
+    )
+    assert xchg(
+        encode_ramtune_request(OP_READ, struct.pack(">BHBB", READ_REGION_MS_LIMITERS, 24, 2, 0))
+    )[2][:2] == struct.pack(">H", 6800)
+
+    # LOCK_KEEP_RAM preserves active slot while rejecting mutations; simulate_ecu_reset wipes RAM.
+    assert (
+        xchg(encode_ramtune_request(OP_UNLOCK, struct.pack(">IB", key, UNLOCK_MODE_LOCK_KEEP_RAM)))[
+            1
+        ]
+        == ST_OK
+    )
+    snap = core.snapshot()
+    assert (
+        snap["ramtune_locked"] is True
+        and snap["ramtune_active_slots"] == 1
+        and snap["ramtune_pool_bytes_used"] == 16
+        and snap["ramtune_ops"] > 0
+    )
+    assert xchg(encode_ramtune_request(OP_UNMAP, b"\x00\x00\x00\x00\x00"))[1] == ST_ERR_LOCKED
+    res = core.handle_control("simulate_ecu_reset", {})
+    assert res is not None and res["reboot_count"] == 1
+    assert (
+        core.snapshot()["ramtune_active_slots"] == 0
+        and core.snapshot()["ramtune_pool_bytes_used"] == 0
+    )
+
+    # MSCF unavailable check + 1ME3B profile (scalar 9 curve limiter).
+    assert core.handle_control("set_ramtune_state", {"mscf_present": False}) is not None
+    assert (
+        xchg(encode_ramtune_request(OP_UNLOCK, struct.pack(">IB", key, UNLOCK_MODE_UNLOCK)))[1]
+        == ST_OK
+    )
+    assert (
+        xchg(encode_ramtune_request(OP_SCALAR_SET, struct.pack(">BBHB", 7, 0, 7100, 0x80 | 1)))[1]
+        == ST_ERR_UNAVAILABLE
+    )
+
+    me3b = VirtualHitachiVqCore(cal_id="1ME3B")
+    me3b_fp = struct.unpack(
+        ">I",
+        me3b.handle_can_frame(
+            VQ_CTRL_TX_CAN_ID, encode_ramtune_request(OP_HELLO, b"\x01\x00\x00\x00\x00")
+        )[0][1][2:6],
+    )[0]
+    assert me3b_fp == 0x314D4533
+    me3b_key = derive_ramtune_session_key(me3b_fp)
+    assert (
+        me3b.handle_can_frame(
+            VQ_CTRL_TX_CAN_ID,
+            encode_ramtune_request(OP_UNLOCK, struct.pack(">IB", me3b_key, UNLOCK_MODE_UNLOCK)),
+        )[0][1][1]
+        == ST_OK
+    )
+    assert (
+        me3b.handle_can_frame(
+            VQ_CTRL_TX_CAN_ID,
+            encode_ramtune_request(OP_SCALAR_SET, struct.pack(">BBHB", 9, 4, 6900, 0x80 | 5)),
+        )[0][1][1]
+        == ST_OK
+    )
+    assert me3b.handle_can_frame(
+        VQ_CTRL_TX_CAN_ID,
+        encode_ramtune_request(OP_READ, struct.pack(">BHBB", READ_REGION_MS_LIMITERS, 8, 2, 0)),
+    )[0][1][2:4] == struct.pack(">H", 6900)
+
+
+def test_virtual_hitachi_watch_v3_and_ncs_0x2c() -> None:
+    from plugin_suites.vq.virtual_hitachi_ecu import (
+        VQ_CTRL_TX_CAN_ID,
+        VQ_WATCH_RX_CAN_ID,
+        VirtualHitachiVqCore,
+    )
+    from plugin_suites.vq.virtual_hitachi_watch import (
+        WATCH_OPCODE_CLEAR,
+        WATCH_OPCODE_COMMIT,
+        WATCH_OPCODE_SLOT,
+        encode_watch_control_frame,
+    )
+
+    core = VirtualHitachiVqCore(cal_id="JK08A")
+    assert (
+        core.handle_control("set_ram_bytes", {"addr": 0xFFFF1000, "data_hex": "123456"}) is not None
+    )
+    assert (
+        core.handle_control("set_ram_bytes", {"addr": 0xFFFF1004, "data_hex": "ABCD"}) is not None
+    )
+
+    # Bad CRC bumps cmd_status error counter in 0x6F8.
+    bad_watch = bytearray(encode_watch_control_frame(WATCH_OPCODE_CLEAR))
+    bad_watch[-1] ^= 0x01
+    core.handle_can_frame(VQ_CTRL_TX_CAN_ID, bytes(bad_watch))
+    f6f8 = dict(core.broadcast_frames())[VQ_TELEMETRY_BASE_CAN_ID + 8]
+    assert f6f8[7] == 0x11
+
+    # Stage 2 groups (gen=7) and commit; check 0x6F8 watch_state echo and 0x6F9 payloads.
+    core.handle_can_frame(
+        VQ_CTRL_TX_CAN_ID,
+        encode_watch_control_frame(
+            WATCH_OPCODE_SLOT, (7, (0 << 6) | (0 << 3) | 2, 0xFF, 0x10, 0x00)
+        ),
+    )
+    core.handle_can_frame(
+        VQ_CTRL_TX_CAN_ID,
+        encode_watch_control_frame(
+            WATCH_OPCODE_SLOT, (7, (0 << 6) | (1 << 3) | 1, 0xFF, 0x10, 0x02)
+        ),
+    )
+    core.handle_can_frame(
+        VQ_CTRL_TX_CAN_ID,
+        encode_watch_control_frame(
+            WATCH_OPCODE_SLOT, (7, (1 << 6) | (0 << 3) | 2, 0xFF, 0x10, 0x04)
+        ),
+    )
+    core.handle_can_frame(
+        VQ_CTRL_TX_CAN_ID,
+        encode_watch_control_frame(WATCH_OPCODE_COMMIT, (7, (0 << 4) | 2, (2 << 4) | 1, 0, 0)),
+    )
+    bcast = core.broadcast_frames()
+    watch_frames = [data for cid, data in bcast if cid == VQ_WATCH_RX_CAN_ID]
+    f6f8 = dict(bcast)[VQ_TELEMETRY_BASE_CAN_ID + 8]
+    assert f6f8[6] == ((1 << 6) | 7) and f6f8[7] == 0x00
+    assert watch_frames == [
+        bytes((0x07, 0x12, 0x34, 0x56, 0, 0, 0, 0)),
+        bytes((0x47, 0xAB, 0xCD, 0, 0, 0, 0, 0)),
+    ]
+    core.handle_can_frame(VQ_CTRL_TX_CAN_ID, encode_watch_control_frame(WATCH_OPCODE_CLEAR))
+    assert core.snapshot()["watch_active"] is False
+
+    # Nissan NCS 0x2C dynamic LID chaining 0xE0 -> 0xE1 + 0x21 reads + 0x23 RAM read + clear.
+    def ecm(pdu: bytes) -> bytes | None:
+        return core._dispatch_ecm_pdu(pdu)
+
+    assert ecm(b"\x10\xc0") == b"\x50\xc0"
+    def_e0 = b"\x2c\xe0\x03\x01\x03\xff\xff\x10\x00"
+    assert ecm(def_e0) == b"\x6c\xe0"
+    assert ecm(b"\x21\xe0") == b"\x61\xe0\x12\x34\x56"
+    def_e1 = b"\x2c\xe1\x01\x01\x03\xe0\x01\x02\x04\x02\x12\x01\x01"
+    assert ecm(def_e1) == b"\x6c\xe1"
+    expected_rpm = struct.pack(">H", round(core.state.rpm / 12.5))
+    assert ecm(b"\x21\xe1") == b"\x61\xe1\x12\x34\x56" + expected_rpm
+    assert ecm(b"\x2c\xe1\x04") == b"\x6c\xe1"
+    assert ecm(b"\x21\xe1") == b"\x7f\x21\x12"
+    assert ecm(b"\x10\xfb") == b"\x50\xfb"
+    assert ecm(b"\x23\xff\xff\x10\x00\x00\x03") == b"\x63\x12\x34\x56"
+    assert core.handle_control("set_fault", {"reject_0x2c_with_nrc22": True}) is not None
+    assert ecm(def_e0) == b"\x7f\x2c\x22"
+
+
+def test_virtual_hitachi_eeprom_10fa_kernel_and_wdt_reboot() -> None:
+    from plugin_suites.vq.virtual_hitachi_ecu import VirtualHitachiVqCore
+    from plugin_suites.vq.virtual_hitachi_eep import (
+        EEP_CMD_ARM_WRITE,
+        EEP_CMD_COMMIT_PAGE,
+        EEP_CMD_CRC16_MEM,
+        EEP_CMD_CRC16_RANGE,
+        EEP_CMD_PING,
+        EEP_CMD_READ_CHUNK,
+        EEP_CMD_READ_MEM,
+        EEP_CMD_READ_SR,
+        EEP_CMD_REBOOT,
+        EEP_CMD_STAGE_PAGE,
+        RAM_KERNEL_BASE,
+        build_ram_kernel_image,
+        compute_commit_crc16,
+    )
+    from plugin_suites.vq.vq_rom_fixture import crc16_ccitt_reflected
+
+    server = VirtualHitachiServer(broadcast_hz=0.0, cal_id="JK08A", enable_10fa=True)
+    server.start()
+    try:
+        host, port = server.address
+        with VirtualEcuControlClient(host, port) as ctrl, VirtualEcuCanLink(host, port) as can:
+
+            def ecm(pdu: bytes) -> bytes:
+                return _isotp_exchange(can, ECM_TX_CAN_ID, ECM_RX_CAN_ID, pdu)
+
+            # 0x23 EEPROM mirror with async NRC 0x23 poll.
+            ctrl.set_fault(eeprom_nrc23_polls=1)
+            assert ecm(b"\x10\xfb") == b"\x50\xfb"
+            assert ecm(b"\x23\xff\xfe\x00\x00\x00\x04") == b"\x7f\x23\x23"
+            eep0 = ecm(b"\x23\xff\xfe\x00\x00\x00\x04")
+            assert eep0[:1] == b"\x63" and len(eep0) == 5
+
+            # Invalid RIPEMD-160 rejected on 31 82 01.
+            body = bytearray(0x120)
+            struct.pack_into(">I", body, 0xFC, 0xFFFF8900)
+            kernel = build_ram_kernel_image(body)
+            assert ecm(b"\x10\xfa") == b"\x50\xfa"
+            seed = ecm(b"\x27\xfa")
+            assert seed[:2] == b"\x67\xfa"
+            assert ecm(b"\x27\xfb" + derive_key_27(seed[2:6])) == b"\x67\xfb"
+            bad_k = bytearray(kernel)
+            bad_k[-1] ^= 0xFF
+            for off in range(0, len(bad_k), 0xF0):
+                chunk = bytes(bad_k[off : off + 0xF0])
+                addr = RAM_KERNEL_BASE + off
+                hdr = bytes(
+                    (0x34, 0x80, (addr >> 16) & 0xFF, (addr >> 8) & 0xFF, addr & 0xFF, len(chunk))
+                )
+                assert ecm(append_crc16_f0b8(hdr + chunk)) == b"\x74\x02"
+            assert ecm(b"\x31\x82\x00") == b"\x71\x82\x01"
+            assert ecm(b"\x31\x82\x01") == b"\x71\x82\x08"
+
+            # Valid kernel upload -> launch -> 0xA0..0xA9 -> WDT reboot (0xA7).
+            for off in range(0, len(kernel), 0xF0):
+                chunk = kernel[off : off + 0xF0]
+                addr = RAM_KERNEL_BASE + off
+                hdr = bytes(
+                    (0x34, 0x80, (addr >> 16) & 0xFF, (addr >> 8) & 0xFF, addr & 0xFF, len(chunk))
+                )
+                assert ecm(append_crc16_f0b8(hdr + chunk)) == b"\x74\x02"
+            assert ecm(b"\x31\x82\x00") == b"\x71\x82\x01"
+            assert ecm(b"\x31\x82\x01") == b"\x71\x82\x02"
+            assert ctrl.get_stats()["eep_kernel_active"] is True
+            assert ecm(bytes((EEP_CMD_PING,))) == b"\xe0\x00EEP\x11\x06"
+            assert ecm(bytes((EEP_CMD_READ_SR,)))[:3] == b"\xe1\x00\x00"
+            assert ecm(struct.pack(">BBH", EEP_CMD_READ_CHUNK, 4, 0)) == b"\xe2\x04" + eep0[1:]
+            want_eep_crc = crc16_ccitt_reflected(server.core.state.eeprom)
+            assert ecm(struct.pack(">BHH", EEP_CMD_CRC16_RANGE, 0, 4096)) == struct.pack(
+                ">BBH", 0xE3, 0, want_eep_crc
+            )
+
+            new_page = bytes((0xC0 + i) & 0xFF for i in range(32))
+            assert ecm(bytes((EEP_CMD_ARM_WRITE, 1)) + b"WREN\x5a") == b"\xe4\x00\x01"
+            for off in range(0, 32, 4):
+                assert ecm(bytes((EEP_CMD_STAGE_PAGE, off, 4)) + new_page[off : off + 4]) == bytes(
+                    (0xE5, 0, off, 4)
+                )
+            pcrc = compute_commit_crc16(0x0040, new_page)
+            assert (
+                ecm(struct.pack(">BBHH", EEP_CMD_COMMIT_PAGE, 32, 0x0040, pcrc))
+                == b"\xe6\x00\x00\x40\x20\x00"
+            )
+            got_slice = bytes.fromhex(
+                ctrl.command("read_eeprom_slice", addr=0x0040, size=32)["data_hex"]
+            )
+            assert got_slice == new_page
+
+            rom_chunk = ecm(bytes((EEP_CMD_READ_MEM, 0x00, 0x82, 0x00, 0x00, 0x40)))
+            assert rom_chunk[:2] == b"\xe8\x00" and rom_chunk[2:] == bytes(
+                server.core.state.rom[0x8200:0x8240]
+            )
+            want_rom_crc = crc16_ccitt_reflected(server.core.state.rom[0x8200:0x8240])
+            assert ecm(
+                bytes((EEP_CMD_CRC16_MEM, 0x00, 0x82, 0x00, 0x00, 0x00, 0x40))
+            ) == struct.pack(">BBH", 0xE9, 0, want_rom_crc)
+
+            before_reboots = ctrl.get_stats()["reboot_count"]
+            assert ecm(bytes((EEP_CMD_REBOOT, 0x5A, 0xA5))) == b"\xe7\x00"
+            after = ctrl.get_stats()
+            assert after["eep_kernel_active"] is False and after["bootloader_mode"] is False
+            assert after["reboot_count"] == before_reboots + 1 and after["eep_commits"] == 1
+    finally:
+        server.stop()
+
+    # Verify default VirtualHitachiVqCore keeps 10 FA disabled for backward compatibility.
+    default_core = VirtualHitachiVqCore()
+    assert default_core._dispatch_ecm_pdu(b"\x10\xfa") == b"\x7f\x10\x11"
+
+
+def test_virtual_hitachi_stock_can_16_ids_and_ncs_extended() -> None:
+    from plugin_suites.vq.virtual_hitachi_ecu import VQ_STOCK_CAN_IDS, VirtualHitachiVqCore
+
+    core = VirtualHitachiVqCore(cal_id="JK08A")
+    core.handle_control(
+        "set_vq_state",
+        {
+            "rpm": 3200.0,
+            "vehicle_speed_kmh": 72.0,
+            "wheel_speed_fl_kmh": 70.0,
+            "wheel_speed_fr_kmh": 71.0,
+            "wheel_speed_rl_kmh": 74.0,
+            "wheel_speed_rr_kmh": 75.0,
+            "steering_angle_deg": -24.5,
+            "lateral_g": 0.42,
+            "yaw_rate_deg_s": 12.6,
+            "tcm_output_speed": 1800,
+            "tcm_turbine_speed": 2400,
+            "tcm_target_gear": 4,
+            "tcm_gear": 3,
+            "brake_switch": True,
+            "mil_on_551": True,
+            "ascd_button": 8,
+            "stft_b1": 4.0,
+            "stft_b2": -3.0,
+            "ltft_b1": 2.0,
+            "ltft_b2": -1.0,
+            "exhaust_cvtc_b1": 12.0,
+            "exhaust_cvtc_b2": 11.5,
+            "exhaust_cvtc_target": 12.5,
+            "exhaust_vtc_duty_b1": 50.0,
+            "exhaust_vtc_duty_b2": 25.0,
+        },
+    )
+    stock = dict(core.emit_stock_can_frames())
+    assert set(stock.keys()) == set(VQ_STOCK_CAN_IDS) and len(stock) == 16
+    assert struct.unpack_from("<h", stock[0x002], 0)[0] == -245
+    assert struct.unpack_from(">HH", stock[0x176], 0) == (1800, 2400)
+    assert stock[0x174][3] == 0x43
+    assert struct.unpack_from(">HH", stock[0x284], 0) == (14000, 14200)
+    assert struct.unpack_from(">HH", stock[0x285], 0) == (14800, 15000)
+    lat_raw, yaw_raw = struct.unpack_from(">HH", stock[0x2A0], 1)
+    assert 163.84 - lat_raw * 0.005 == pytest.approx(0.42, abs=0.01)
+    assert 6553.6 - yaw_raw * 0.2 == pytest.approx(12.6, abs=0.25)
+    assert (stock[0x354][6] & 0x10) == 0x10
+    assert (stock[0x551][3] & 0x20) == 0x20
+    assert stock[0x239][3] == 8
+
+    # NCS 0x22 standard DIDs + UDS info DIDs + 0x30 Active Tests + 0x3B Work Support.
+    assert core._dispatch_ecm_pdu(b"\x30\x05\x07\x01") == b"\x7f\x30\x22"
+    assert core._dispatch_ecm_pdu(b"\x3b\x00") == b"\x7f\x3b\x22"
+    assert core._dispatch_ecm_pdu(b"\x10\xc0") == b"\x50\xc0"
+    for did in (
+        0x1101,
+        0x1102,
+        0x1103,
+        0x1106,
+        0x110A,
+        0x1123,
+        0x1124,
+        0x1125,
+        0x1126,
+        0x1164,
+        0x1165,
+        0x1166,
+        0x1201,
+        0x1209,
+        0x122F,
+        0x1230,
+        0xF181,
+        0xF187,
+        0xF190,
+        0xF191,
+        0xF195,
+    ):
+        resp = core._dispatch_ecm_pdu(struct.pack(">BH", 0x22, did))
+        assert resp is not None and resp[:3] == struct.pack(">BH", 0x62, did)
+    assert core._dispatch_ecm_pdu(b"\x30\x05\x07\x01") == b"\x70\x05\x07\x01"
+    assert core._dispatch_ecm_pdu(b"\x3b\x00") == b"\x7b\x00\xf0\x00\x00\x00"
+    assert core._dispatch_ecm_pdu(b"\x3b\x02\x10\x55") == b"\x7b\x02\x10\x55"
+    snap = core.snapshot()
+    assert snap["active_tests_count"] == 1 and snap["work_support_count"] == 1
+
+    # Server broadcast_stock_can_frames emits all 16 IDs to subscribers.
+    srv = VirtualHitachiServer(broadcast_hz=0.0, core=core)
+    srv.start()
+    try:
+        with VirtualEcuCanLink(*srv.address) as can:
+            emitted = srv.broadcast_stock_can_frames()
+            assert {cid for cid, _d in emitted} == set(VQ_STOCK_CAN_IDS)
+            seen: set[int] = set()
+            for _ in range(32):
+                item = can.recv_frame(timeout_s=0.3)
+                if item is not None:
+                    seen.add(item[0])
+                if seen == set(VQ_STOCK_CAN_IDS):
+                    break
+            assert seen == set(VQ_STOCK_CAN_IDS)
+    finally:
+        srv.stop()
+
+
+def test_virtual_hitachi_extra_diag_modules_abs_meter_bcm_ipdm() -> None:
+    from plugin_suites.vq.virtual_hitachi_ecu import (
+        ABS_RX_CAN_ID,
+        ABS_TX_CAN_ID,
+        BCM_RX_CAN_ID,
+        BCM_TX_CAN_ID,
+        IPDM_RX_CAN_ID,
+        IPDM_TX_CAN_ID,
+        METER_RX_CAN_ID,
+        METER_TX_CAN_ID,
+    )
+
+    server = VirtualHitachiServer(broadcast_hz=0.0, cal_id="JK08A")
+    server.start()
+    try:
+        host, port = server.address
+        modules = (
+            ("abs", ABS_TX_CAN_ID, ABS_RX_CAN_ID, 0x5101, b"47660JK00A"),
+            ("meter", METER_TX_CAN_ID, METER_RX_CAN_ID, 0xD000, b"24810JK00A"),
+            ("bcm", BCM_TX_CAN_ID, BCM_RX_CAN_ID, 0xA192, b"284B1JK00A"),
+            ("ipdm", IPDM_TX_CAN_ID, IPDM_RX_CAN_ID, 0xA553, b"284B7JK00A"),
+        )
+        with VirtualEcuControlClient(host, port) as ctrl, VirtualEcuCanLink(host, port) as can:
+            for name, tx_id, rx_id, dtc, part in modules:
+                ctrl.command(
+                    "set_module_dtcs",
+                    module=f"nissan.vq.{name}",
+                    dtcs=[[dtc, 0x60]],
+                    freeze_frame={"1": "AABBCC"},
+                )
+                assert _isotp_exchange(can, tx_id, rx_id, b"\x10\xc0") == b"\x50\xc0"
+                assert _isotp_exchange(can, tx_id, rx_id, b"\x21\x10") == b"\x61\x10" + part
+                assert _isotp_exchange(can, tx_id, rx_id, b"\x17\xff\x00") == struct.pack(
+                    ">BBHB", 0x57, 1, dtc, 0x60
+                )
+                assert _isotp_exchange(can, tx_id, rx_id, b"\x18\x00\xff\x00") == struct.pack(
+                    ">BBHB", 0x58, 1, dtc, 0x60
+                )
+                assert (
+                    _isotp_exchange(can, tx_id, rx_id, b"\x12\x00\x01")
+                    == b"\x52\x00\x01\xaa\xbb\xcc"
+                )
+                assert ctrl.get_stats()["module_dtc_counts"][name] == 1
+                assert _isotp_exchange(can, tx_id, rx_id, b"\x14\xff\x00") == b"\x54\xff\x00"
+                assert _isotp_exchange(can, tx_id, rx_id, b"\x17\xff\x00") == b"\x57\x00"
+                assert ctrl.get_stats()["module_dtc_counts"][name] == 0
+    finally:
+        server.stop()
+
+
+def test_nissan_xml_checksum_fixtures_std_alt_alt2() -> None:
+    from plugin_suites.vq.vq_rom_fixture import (
+        build_nissan_xml_checksum_fixture,
+        recalculate_nissan_xml_checksums,
+        verify_nissan_xml_checksums,
+    )
+
+    for variant, expect_domains in (("nissan-std", 2), ("nissan-alt", 2), ("nissan-alt2", 4)):
+        rom, entries = build_nissan_xml_checksum_fixture(variant)
+        assert verify_nissan_xml_checksums(rom, entries).valid is True
+        assert len(verify_nissan_xml_checksums(rom, entries).domains) == expect_domains
+        mutated = bytearray(rom)
+        mutated[0x20500] ^= 0x3C
+        assert verify_nissan_xml_checksums(mutated, entries).valid is False
+        repaired = recalculate_nissan_xml_checksums(mutated, entries)
+        assert verify_nissan_xml_checksums(repaired, entries).valid is True

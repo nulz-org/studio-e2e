@@ -123,7 +123,7 @@ def _apply_telemetry_cmd(state: VirtualEcuState, msg: dict[str, Any]) -> dict[st
     return {"ok": True, "cmd": "set_telemetry"}
 
 
-def _apply_fault_cmd(state: VirtualEcuState, msg: dict[str, Any]) -> dict[str, Any]:
+def _apply_nrc_fault_fields(state: VirtualEcuState, msg: dict[str, Any]) -> None:
     if msg.get("clear_nrc78"):
         state.nrc78_remaining.clear()
     if "nrc78_sid" in msg and msg["nrc78_sid"] is not None:
@@ -133,11 +133,25 @@ def _apply_fault_cmd(state: VirtualEcuState, msg: dict[str, Any]) -> dict[str, A
             state.nrc78_remaining.pop(sid, None)
         else:
             state.nrc78_remaining[sid] = count
+    if msg.get("clear_nrc_overrides"):
+        state.uds_nrc_overrides.clear()
+    if "nrc_override_sid" in msg and msg["nrc_override_sid"] is not None:
+        ov_sid = int(msg["nrc_override_sid"]) & 0xFF
+        raw_nrc = msg.get("nrc_override_code")
+        if raw_nrc is None:
+            state.uds_nrc_overrides.pop(ov_sid, None)
+        else:
+            state.uds_nrc_overrides[ov_sid] = int(raw_nrc) & 0xFF
+
+
+def _apply_fault_cmd(state: VirtualEcuState, msg: dict[str, Any]) -> dict[str, Any]:
+    _apply_nrc_fault_fields(state, msg)
     if "fail_transfer_block" in msg:
         raw_blk = msg["fail_transfer_block"]
         state.fail_transfer_block = None if raw_blk is None else int(raw_blk) & 0xFF
-    if "ecu_corrupted" in msg and msg["ecu_corrupted"] is not None:
-        state.ecu_corrupted = bool(msg["ecu_corrupted"])
+    for flag in ("ecu_corrupted", "in_bootloader", "fail_multi_pid"):
+        if flag in msg and msg[flag] is not None:
+            setattr(state, flag, bool(msg[flag]))
     return {"ok": True, "cmd": "set_fault"}
 
 
@@ -157,6 +171,20 @@ def _apply_identity_cmd(state: VirtualEcuState, msg: dict[str, Any]) -> dict[str
     return {"ok": True, "cmd": "set_identity"}
 
 
+def _apply_uds_snapshots(state: VirtualEcuState, raw_snaps: object) -> None:
+    if not isinstance(raw_snaps, dict):
+        raise ValueError("snapshots must be an object mapping DTC code to snapshot values")
+    parsed: dict[int, tuple[float, float]] = {}
+    for raw_key, raw_val in raw_snaps.items():
+        dtc_key = (int(raw_key, 0) if isinstance(raw_key, str) else int(raw_key)) & 0xFFFFFF
+        if not isinstance(raw_val, dict):
+            raise ValueError(f"snapshot for DTC 0x{dtc_key:06X} must be an object")
+        rpm = float(raw_val.get("rpm", state.obd_freeze_frame_rpm))
+        coolant_c = float(raw_val.get("coolant_c", state.obd_freeze_frame_coolant_c))
+        parsed[dtc_key] = (rpm, coolant_c)
+    state.uds_dtc_snapshots = parsed
+
+
 def _apply_dtcs_cmd(state: VirtualEcuState, msg: dict[str, Any]) -> dict[str, Any]:
     if "confirmed" in msg and msg["confirmed"] is not None:
         state.obd_confirmed_dtcs = [int(x) & 0xFFFF for x in msg["confirmed"]]
@@ -166,12 +194,72 @@ def _apply_dtcs_cmd(state: VirtualEcuState, msg: dict[str, Any]) -> dict[str, An
         state.obd_permanent_dtcs = [int(x) & 0xFFFF for x in msg["permanent"]]
     if "uds" in msg and msg["uds"] is not None:
         state.uds_dtcs = [(int(pair[0]) & 0xFFFFFF, int(pair[1]) & 0xFF) for pair in msg["uds"]]
+    if "uds_snapshots" in msg and msg["uds_snapshots"] is not None:
+        _apply_uds_snapshots(state, msg["uds_snapshots"])
     if "ssm_active" in msg and msg["ssm_active"] is not None:
         state.ssm_dtc_active = bool(msg["ssm_active"])
     if "freeze_frame_dtc" in msg:
         ff = msg["freeze_frame_dtc"]
         state.obd_freeze_frame_dtc = None if ff is None else int(ff) & 0xFFFF
     return {"ok": True, "cmd": "set_dtcs"}
+
+
+def _apply_permanent_dtcs_cmd(state: VirtualEcuState, msg: dict[str, Any]) -> dict[str, Any]:
+    raw_dtcs = msg.get("dtcs")
+    if not isinstance(raw_dtcs, list):
+        raise ValueError("set_permanent_dtcs requires a 'dtcs' list")
+    state.obd_permanent_dtcs = [int(code) & 0xFFFF for code in raw_dtcs]
+    return {"ok": True, "cmd": "set_permanent_dtcs", "permanent": list(state.obd_permanent_dtcs)}
+
+
+def _apply_uds_dtcs_cmd(state: VirtualEcuState, msg: dict[str, Any]) -> dict[str, Any]:
+    raw_dtcs = msg.get("dtcs")
+    if not isinstance(raw_dtcs, list):
+        raise ValueError("set_uds_dtcs requires a 'dtcs' list")
+    entries: list[tuple[int, int]] = []
+    for pair in raw_dtcs:
+        if isinstance(pair, dict):
+            code = int(pair["dtc"]) & 0xFFFFFF
+            status = int(pair.get("status", 0x09)) & 0xFF
+            entries.append((code, status))
+            if "rpm" in pair or "coolant_c" in pair:
+                state.uds_dtc_snapshots[code] = (
+                    float(pair.get("rpm", state.obd_freeze_frame_rpm)),
+                    float(pair.get("coolant_c", state.obd_freeze_frame_coolant_c)),
+                )
+        else:
+            entries.append((int(pair[0]) & 0xFFFFFF, int(pair[1]) & 0xFF))
+    state.uds_dtcs = entries
+    if "snapshots" in msg and msg["snapshots"] is not None:
+        _apply_uds_snapshots(state, msg["snapshots"])
+    return {"ok": True, "cmd": "set_uds_dtcs", "uds": [[c, s] for c, s in state.uds_dtcs]}
+
+
+def _apply_nrc_override_cmd(state: VirtualEcuState, msg: dict[str, Any]) -> dict[str, Any]:
+    if "sid" not in msg or msg["sid"] is None:
+        raise ValueError("set_nrc_override requires 'sid'")
+    sid = int(msg["sid"]) & 0xFF
+    raw_nrc = msg.get("nrc")
+    if raw_nrc is None:
+        state.uds_nrc_overrides.pop(sid, None)
+    else:
+        state.uds_nrc_overrides[sid] = int(raw_nrc) & 0xFF
+    return {
+        "ok": True,
+        "cmd": "set_nrc_override",
+        "sid": sid,
+        "nrc": state.uds_nrc_overrides.get(sid),
+    }
+
+
+def _apply_nrc78_cmd(state: VirtualEcuState, msg: dict[str, Any]) -> dict[str, Any]:
+    sid = int(msg.get("sid", 0x22)) & 0xFF
+    count = max(0, int(msg.get("count", 0)))
+    if count == 0:
+        state.nrc78_remaining.pop(sid, None)
+    else:
+        state.nrc78_remaining[sid] = count
+    return {"ok": True, "cmd": "set_nrc78", "sid": sid, "count": count}
 
 
 class VirtualEcuCore:
@@ -208,6 +296,11 @@ class VirtualEcuCore:
                 self.state.nrc78_remaining.pop(sid, None)
             self.state.stats["nrc78_emitted"] += 1
             responses.append(bytes((0x7F, sid, 0x78)))
+
+        override_nrc = self.state.uds_nrc_overrides.get(sid)
+        if override_nrc is not None:
+            responses.append(bytes((0x7F, sid, override_nrc & 0xFF)))
+            return responses
 
         real_resp: bytes | None = None
         if sid in _OBD2_SIDS:
@@ -301,6 +394,10 @@ class VirtualEcuCore:
             "set_telemetry": _apply_telemetry_cmd,
             "set_fault": _apply_fault_cmd,
             "set_dtcs": _apply_dtcs_cmd,
+            "set_permanent_dtcs": _apply_permanent_dtcs_cmd,
+            "set_uds_dtcs": _apply_uds_dtcs_cmd,
+            "set_nrc_override": _apply_nrc_override_cmd,
+            "set_nrc78": _apply_nrc78_cmd,
             "set_identity": _apply_identity_cmd,
         }
         handler = handlers.get(cmd)
@@ -312,10 +409,13 @@ class VirtualEcuCore:
             "stats": dict(self.state.stats),
             "tx_log": list(self.state.tx_log),
             "ecu_corrupted": self.state.ecu_corrupted,
+            "in_bootloader": self.state.in_bootloader,
+            "fail_multi_pid": self.state.fail_multi_pid,
             "vbat_v": self.state.vbat_v,
             "session": self.state.diagnostic_session,
             "security_unlocked": self.state.security_unlocked,
             "nrc78_remaining": {str(k): v for k, v in self.state.nrc78_remaining.items()},
+            "uds_nrc_overrides": {str(k): v for k, v in self.state.uds_nrc_overrides.items()},
             "fail_transfer_block": self.state.fail_transfer_block,
             "live_ram_patches": {
                 f"0x{k:04X}": v for k, v in sorted(self.state.live_ram_patches.items())
@@ -334,6 +434,10 @@ class VirtualEcuCore:
                 "pending": list(self.state.obd_pending_dtcs),
                 "permanent": list(self.state.obd_permanent_dtcs),
                 "uds": [[code, status] for code, status in self.state.uds_dtcs],
+                "uds_snapshots": {
+                    f"0x{code:06X}": {"rpm": vals[0], "coolant_c": vals[1]}
+                    for code, vals in sorted(self.state.uds_dtc_snapshots.items())
+                },
                 "ssm_active": self.state.ssm_dtc_active,
             },
         }

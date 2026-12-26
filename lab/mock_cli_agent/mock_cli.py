@@ -6,14 +6,12 @@ from __future__ import annotations
 import json
 import os
 import queue
-import re
 import sys
 import threading
 import time
 import tomllib
 from collections import deque
 from contextlib import contextmanager
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -23,6 +21,29 @@ if __package__ in (None, ""):
         sys.path.insert(0, _REPO_ROOT)
 
 from lab.mock_cli_agent import mcp_http
+from lab.mock_cli_agent._triggers import (
+    CAN_TX_DANGEROUS_TRIGGER,
+    CODEX_PERMISSION_TRIGGER,
+    DASHBOARD_MCP_NAME,
+    ECHO_AGREEMENTS_TRIGGER,
+    ERROR_TURN_TRIGGER,
+    NEAR_LIMIT_TRIGGER,
+    PERMISSION_TRIGGER,
+    QUESTION_MULTI_TRIGGER,
+    QUESTION_TRIGGER,
+    READ_ATTACHMENT_TRIGGER,
+    RECOVERABLE_THREAD_ERR_TRIGGER,
+    SLOW_TURN_TRIGGER,
+    TRACE_LOG_ENV,
+    WIDE_TABLE_DEEPLINKS_TRIGGER,
+    WORK_STEPS_TRIGGER,
+    TurnCtx,
+    extract_agreements,
+    is_auto_title_prompt,
+    parse_slow_turn_seconds,
+    recoverable_marker_path,
+    user_prompt_text,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping, Sequence
@@ -57,27 +78,27 @@ else:
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
-TRACE_LOG_ENV = "NULZ_E2E_MOCK_CLI_LOG"
-DASHBOARD_MCP_NAME = "nulz"
-QUESTION_TRIGGER = "E2E_ASK_QUESTION"
-PERMISSION_TRIGGER = "E2E_TOOL_PERMISSION"
-SLOW_TURN_TRIGGER = "E2E_SLOW_TURN"
-_SLOW_TURN_RE = re.compile(r"\bE2E_SLOW_TURN(?:=([0-9]+(?:\.[0-9]+)?))?\b")
-_AUTO_TITLE_MARKERS = (
-    "Generate a concise 2-5 word",
-    "Current session title:",
-    "You produce short 2-5 word",
+_TurnCtx = TurnCtx
+_user_prompt_text = user_prompt_text
+_is_auto_title_prompt = is_auto_title_prompt
+_parse_slow_turn_seconds = parse_slow_turn_seconds
+_extract_agreements = extract_agreements
+_recoverable_marker_path = recoverable_marker_path
+_TRIGGER_EXPORTS = (
+    CAN_TX_DANGEROUS_TRIGGER,
+    CODEX_PERMISSION_TRIGGER,
+    ECHO_AGREEMENTS_TRIGGER,
+    ERROR_TURN_TRIGGER,
+    NEAR_LIMIT_TRIGGER,
+    PERMISSION_TRIGGER,
+    QUESTION_MULTI_TRIGGER,
+    QUESTION_TRIGGER,
+    READ_ATTACHMENT_TRIGGER,
+    RECOVERABLE_THREAD_ERR_TRIGGER,
+    SLOW_TURN_TRIGGER,
+    WIDE_TABLE_DEEPLINKS_TRIGGER,
+    WORK_STEPS_TRIGGER,
 )
-_Q_OPTS = (
-    {"label": "Option Alpha", "description": "Conservative baseline"},
-    {"label": "Option Beta", "description": "Balanced response"},
-)
-_QUESTION_SPEC: dict[str, Any] = {
-    "title": "E2E Question",
-    "questions": [
-        {"header": "choice", "question": "Select calibration strategy", "options": list(_Q_OPTS)}
-    ],
-}
 
 
 def _emit_json(payload: Mapping[str, Any]) -> None:
@@ -130,28 +151,6 @@ def _read_json_message(raw_line: str) -> dict[str, Any] | None:
     except ValueError:
         return None
     return parsed if isinstance(parsed, dict) else None
-
-
-def _user_prompt_text(prompt: str) -> str:
-    marker = "</workbench_context>"
-    idx = prompt.rfind(marker)
-    return prompt[idx + len(marker) :].strip() if idx >= 0 else prompt
-
-
-def _is_auto_title_prompt(prompt: str, *, mcp_url: str = "") -> bool:
-    if mcp_url:
-        return False
-    stripped = prompt.lstrip()
-    return any(stripped.startswith(marker) for marker in _AUTO_TITLE_MARKERS)
-
-
-def _parse_slow_turn_seconds(prompt: str, *, mcp_url: str = "") -> float | None:
-    if _is_auto_title_prompt(prompt, mcp_url=mcp_url):
-        return None
-    match = _SLOW_TURN_RE.search(_user_prompt_text(prompt))
-    if match is None:
-        return None
-    return max(0.1, min(10.0, float(match.group(1) or 2.5)))
 
 
 def _append_trace_log(record: Mapping[str, Any]) -> None:
@@ -242,123 +241,23 @@ class _TurnIO:
             self._pending.extend(deferred)
 
 
-@dataclass
-class _TurnCtx:
-    """Per-turn state for MCP directives, interactive triggers, replies, and trace logs."""
-
-    engine: str
-    argv: Sequence[str]
-    mcp_url: str
-    bearer_token: str
-    prompt: str
-    prefix: str
-    mcp_calls: list[dict[str, Any]] = field(init=False)
-    question_answer: str = ""
-    permission_decision: str = ""
-
-    def __post_init__(self) -> None:
-        self.mcp_calls = mcp_http.execute_mcp_directives(
-            self.prompt, mcp_url=self.mcp_url, bearer_token=self.bearer_token
-        )
-
-    def _run_question(self) -> None:
-        user_text = _user_prompt_text(self.prompt)
-        if (
-            QUESTION_TRIGGER not in user_text
-            or _is_auto_title_prompt(self.prompt, mcp_url=self.mcp_url)
-            or not self.mcp_url
-            or not self.bearer_token
-        ):
-            return
-        args = dict(_QUESTION_SPEC)
-        try:
-            resp = mcp_http.call_mcp_tool(
-                self.mcp_url,
-                self.bearer_token,
-                "ask_user_question",
-                args,
-                timeout_s=60.0,
-            )
-        except Exception as exc:  # noqa: BLE001
-            self.mcp_calls.append(
-                {"tool": "ask_user_question", "arguments": args, "ok": False, "error": str(exc)}
-            )
-            self.question_answer = json.dumps({"error": str(exc)}, separators=(",", ":"))
-            return
-        self.mcp_calls.append(
-            {
-                "tool": "ask_user_question",
-                "arguments": args,
-                "ok": "error" not in resp,
-                "response": resp,
-            }
-        )
-        content = resp.get("result", {}).get("content", [])
-        text = (
-            content[0].get("text")
-            if isinstance(content, list) and content and isinstance(content[0], dict)
-            else None
-        )
-        self.question_answer = (
-            text.strip()
-            if isinstance(text, str) and text.strip()
-            else json.dumps(resp, ensure_ascii=False, separators=(",", ":"))
-        )
-
-    def run_triggers(
-        self,
-        io: _TurnIO,
-        *,
-        request_permission: Callable[[], str],
-        on_cancel: Callable[[dict[str, Any]], bool],
-        on_slow_start: Callable[[], None] | None = None,
-    ) -> bool:
-        """Execute prompt triggers; return True when the turn was cancelled/interrupted."""
-        self._run_question()
-        user_text = _user_prompt_text(self.prompt)
-        if PERMISSION_TRIGGER in user_text and not _is_auto_title_prompt(
-            self.prompt, mcp_url=self.mcp_url
-        ):
-            self.permission_decision = request_permission()
-            if self.permission_decision == "interrupted":
-                self.record(cancelled=True)
-                return True
-        slow_s = _parse_slow_turn_seconds(self.prompt, mcp_url=self.mcp_url)
-        if slow_s is not None:
-            if on_slow_start is not None:
-                on_slow_start()
-            if io.wait_slow_turn(slow_s, on_cancel):
-                self.record(cancelled=True)
-                return True
-        return False
-
-    def format_reply(self) -> str:
-        user_text = _user_prompt_text(self.prompt).strip()
-        first_line = user_text.splitlines()[0][:120] if user_text else "empty"
-        reply = f"{self.prefix}: {first_line}"
-        if self.question_answer:
-            reply = f"{reply}\nQUESTION_ANSWER={self.question_answer}"
-        if self.permission_decision:
-            reply = f"{reply}\nPERMISSION_DECISION={self.permission_decision}"
-        if self.mcp_calls:
-            encoded = json.dumps(self.mcp_calls, ensure_ascii=False, separators=(",", ":"))
-            reply = f"{reply}\nMCP_RESULTS={encoded}"
-        return reply
-
-    def record(self, *, reply: str = "", cancelled: bool = False) -> None:
-        trace: dict[str, Any] = {
-            "engine": self.engine,
-            "argv": list(self.argv),
-            "mcp_url": self.mcp_url,
-            "prompt": self.prompt,
-            "mcp_calls": self.mcp_calls,
-        }
-        trace["cancelled" if cancelled else "reply"] = True if cancelled else reply
-        if self.question_answer:
-            trace["question_answer"] = self.question_answer
-        if self.permission_decision and self.permission_decision != "interrupted":
-            trace["permission_decision"] = self.permission_decision
-        _append_trace_log(trace)
+def _make_turn_ctx(  # noqa: PLR0913, PLR0917
+    engine: str,
+    argv: Sequence[str],
+    mcp_url: str,
+    bearer_token: str,
+    prompt: str,
+    prefix: str,
+) -> TurnCtx:
+    return TurnCtx(
+        engine=engine,
+        argv=argv,
+        mcp_url=mcp_url,
+        bearer_token=bearer_token,
+        prompt=prompt,
+        prefix=prefix,
+        record_fn=_append_trace_log,
+    )
 
 
 def _load_claude_mcp(argv: Sequence[str]) -> tuple[str, str]:
@@ -477,7 +376,8 @@ def _emit_claude_delta(sid: str, kind: str, field_name: str, text: str) -> None:
 
 def _run_claude(argv: Sequence[str]) -> int:
     mcp_url, bearer_token = _load_claude_mcp(argv)
-    sid = _arg_value(argv, "--resume") or "claude-session-1"
+    resumed_sid = _arg_value(argv, "--resume")
+    sid = resumed_sid or "claude-session-1"
     io = _TurnIO()
     while True:
         msg, eof = io.next_message()
@@ -491,7 +391,7 @@ def _run_claude(argv: Sequence[str]) -> int:
             continue
         raw_msg = msg.get("message")
         prompt = _extract_text_content(raw_msg.get("content") if isinstance(raw_msg, dict) else "")
-        ctx = _TurnCtx("claude", argv, mcp_url, bearer_token, prompt, "MOCK_CLAUDE_OK")
+        ctx = _make_turn_ctx("claude", argv, mcp_url, bearer_token, prompt, "MOCK_CLAUDE_OK")
         if ctx.run_triggers(
             io,
             request_permission=lambda: _request_claude_permission(io),
@@ -499,12 +399,30 @@ def _run_claude(argv: Sequence[str]) -> int:
             on_slow_start=lambda: _emit_claude_delta(
                 sid, "thinking_delta", "thinking", "Working..."
             ),
+            on_thinking=lambda text: _emit_claude_delta(sid, "thinking_delta", "thinking", text),
+            is_resumed=bool(resumed_sid),
+            thread_id=resumed_sid,
         ):
+            return 0
+        if ctx.error_message:
+            _emit_json(
+                {
+                    "type": "result",
+                    "subtype": "error",
+                    "is_error": True,
+                    "session_id": sid,
+                    "result": ctx.error_message,
+                }
+            )
             return 0
         full_text = ctx.format_reply()
         ctx.record(reply=full_text)
         _emit_claude_delta(sid, "text_delta", "text", full_text)
-        usage = {"input_tokens": 120, "output_tokens": 45, "context_window": 200000}
+        usage = (
+            {"input_tokens": 180000, "output_tokens": 1000, "context_window": 200000}
+            if ctx.near_limit
+            else {"input_tokens": 120, "output_tokens": 45, "context_window": 200000}
+        )
         _emit_json(
             {
                 "type": "result",
@@ -563,11 +481,14 @@ _CODEX_MODELS = [
 ]
 
 
-def _codex_turn_done(thread_id: str, turn_id: str, status: str) -> None:
-    turn = {"id": turn_id, "status": status}
-    _rpc_notify(
-        "turn/completed", {"threadId": thread_id, "turnId": turn_id, "status": status, "turn": turn}
-    )
+def _codex_turn_done(thread_id: str, turn_id: str, status: str, *, error: str = "") -> None:
+    turn: dict[str, Any] = {"id": turn_id, "status": status}
+    params: dict[str, Any] = {"threadId": thread_id, "turnId": turn_id, "status": status}
+    if error:
+        turn["error"] = error
+        params["error"] = error
+    params["turn"] = turn
+    _rpc_notify("turn/completed", params)
 
 
 def _handle_codex_turn_start(
@@ -583,22 +504,34 @@ def _handle_codex_turn_start(
     _rpc_result(req_id, {"turn": {"id": turn_id, "status": "inProgress"}})
     mcp_url, bearer_token = _load_codex_mcp()
     prompt = _extract_text_content(params.get("input"))
-    ctx = _TurnCtx("codex", argv, mcp_url, bearer_token, prompt, "MOCK_CODEX_OK")
+    ctx = _make_turn_ctx("codex", argv, mcp_url, bearer_token, prompt, "MOCK_CODEX_OK")
     if ctx.run_triggers(
         io,
         request_permission=lambda: _request_codex_permission(
             io, thread_id=thread_id, turn_id=turn_id
         ),
         on_cancel=_codex_on_interrupt,
+        on_thinking=lambda text: _rpc_notify(
+            "item/reasoning/delta", {"threadId": thread_id, "turnId": turn_id, "delta": text}
+        ),
+        is_resumed=bool(state.get("resumed_thread", False)),
+        thread_id=thread_id,
     ):
         _codex_turn_done(thread_id, turn_id, "interrupted")
+        return
+    if ctx.error_message:
+        _codex_turn_done(thread_id, turn_id, "failed", error=ctx.error_message)
         return
     full_text = ctx.format_reply()
     ctx.record(reply=full_text)
     _rpc_notify(
         "item/agentMessage/delta", {"threadId": thread_id, "turnId": turn_id, "delta": full_text}
     )
-    last = {"inputTokens": 120, "outputTokens": 45, "totalTokens": 165}
+    last = (
+        {"inputTokens": 115000, "outputTokens": 1000, "totalTokens": 116000}
+        if ctx.near_limit
+        else {"inputTokens": 120, "outputTokens": 45, "totalTokens": 165}
+    )
     usage = {"last": last, "modelContextWindow": 128000}
     _rpc_notify(
         "thread/tokenUsage/updated", {"threadId": thread_id, "turnId": turn_id, "tokenUsage": usage}
@@ -622,6 +555,7 @@ def _dispatch_codex(
         _rpc_result(req_id, static[method])
     elif method in {"thread/start", "thread/resume"}:
         default_tid = "codex-thread-1"
+        state["resumed_thread"] = method == "thread/resume"
         state["thread_id"] = (
             default_tid if method == "thread/start" else str(params.get("threadId") or default_tid)
         )
@@ -638,7 +572,11 @@ def _dispatch_codex(
 
 
 def _run_codex(argv: Sequence[str]) -> int:
-    state: dict[str, Any] = {"thread_id": "codex-thread-1", "turn_counter": 0}
+    state: dict[str, Any] = {
+        "thread_id": "codex-thread-1",
+        "turn_counter": 0,
+        "resumed_thread": False,
+    }
     io = _TurnIO()
     while True:
         msg, eof = io.next_message()
@@ -690,17 +628,18 @@ def _request_acp_permission(io: _TurnIO, *, session_id: str) -> str:
     )
 
 
-def _handle_acp_prompt(
+def _handle_acp_prompt(  # noqa: PLR0913
     argv: Sequence[str],
     req_id: object,
     params: Mapping[str, Any],
     *,
     sessions_mcp: Mapping[str, tuple[str, str]],
+    resumed_sessions: set[str],
     io: _TurnIO,
 ) -> None:
     sid = str(params.get("sessionId") or "")
     mcp_url, bearer_token = sessions_mcp.get(sid, ("", ""))
-    ctx = _TurnCtx(
+    ctx = _make_turn_ctx(
         "acp",
         argv,
         mcp_url,
@@ -712,27 +651,73 @@ def _handle_acp_prompt(
         io,
         request_permission=lambda: _request_acp_permission(io, session_id=sid),
         on_cancel=lambda m: m.get("method") == "session/cancel",
+        on_thinking=lambda text: _rpc_notify(
+            "session/update",
+            {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": text},
+                },
+            },
+        ),
+        is_resumed=(sid in resumed_sessions),
+        thread_id=sid,
     ):
         _rpc_result(req_id, {"stopReason": "cancelled"})
+        return
+    if ctx.error_message:
+        _rpc_error(req_id, -32001 if ctx.recoverable_error else -32000, ctx.error_message)
         return
     full_text = ctx.format_reply()
     ctx.record(reply=full_text)
     chunk = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": full_text}}
     _rpc_notify("session/update", {"sessionId": sid, "update": chunk})
-    u = {
-        "sessionUpdate": "usage_update",
-        "used": 165,
-        "size": 128000,
-        "inputTokens": 120,
-        "outputTokens": 45,
-    }
+    u = (
+        {
+            "sessionUpdate": "usage_update",
+            "used": 116000,
+            "size": 128000,
+            "inputTokens": 115000,
+            "outputTokens": 1000,
+        }
+        if ctx.near_limit
+        else {
+            "sessionUpdate": "usage_update",
+            "used": 165,
+            "size": 128000,
+            "inputTokens": 120,
+            "outputTokens": 45,
+        }
+    )
     _rpc_notify("session/update", {"sessionId": sid, "update": u})
     _rpc_result(req_id, {"stopReason": "end_turn"})
 
 
+def _dispatch_acp_session_open(  # noqa: PLR0913
+    method: str,
+    req_id: object,
+    params: Mapping[str, Any],
+    *,
+    sessions_mcp: dict[str, tuple[str, str]],
+    resumed_sessions: set[str],
+    state: dict[str, int],
+) -> None:
+    if method == "session/new":
+        state["session_counter"] += 1
+        sid = f"acp-session-{state['session_counter']}"
+        resumed_sessions.discard(sid)
+    else:
+        sid = str(params.get("sessionId") or "acp-session-1")
+        resumed_sessions.add(sid)
+    sessions_mcp[sid] = _extract_acp_mcp(params.get("mcpServers"))
+    _rpc_result(req_id, {"sessionId": sid, "configOptions": _ACP_CONFIG_OPTIONS})
+
+
 def _run_acp(argv: Sequence[str]) -> int:
     sessions_mcp: dict[str, tuple[str, str]] = {}
-    session_counter = 0
+    resumed_sessions: set[str] = set()
+    state = {"session_counter": 0}
     io = _TurnIO()
     while True:
         msg, eof = io.next_message()
@@ -749,20 +734,39 @@ def _run_acp(argv: Sequence[str]) -> int:
                 req_id,
                 {"protocolVersion": 1, "agentInfo": {"name": "acp-mock", "version": "1.0.0"}},
             )
-        elif method in {"session/new", "session/load"}:
-            session_counter += method == "session/new"
-            default_sid = f"acp-session-{session_counter}"
-            sid = (
-                default_sid
-                if method == "session/new"
-                else str(params.get("sessionId") or "acp-session-1")
+        elif method == "cursor/list_available_models":
+            _rpc_result(
+                req_id,
+                {
+                    "models": [
+                        {
+                            "id": "cursor-mock-1",
+                            "displayName": "Cursor Mock 1",
+                            "contextWindow": 128000,
+                        }
+                    ]
+                },
             )
-            sessions_mcp[sid] = _extract_acp_mcp(params.get("mcpServers"))
-            _rpc_result(req_id, {"sessionId": sid, "configOptions": _ACP_CONFIG_OPTIONS})
+        elif method in {"session/new", "session/load"}:
+            _dispatch_acp_session_open(
+                method,
+                req_id,
+                params,
+                sessions_mcp=sessions_mcp,
+                resumed_sessions=resumed_sessions,
+                state=state,
+            )
         elif method == "session/set_config_option":
             _rpc_result(req_id, {})
         elif method == "session/prompt":
-            _handle_acp_prompt(argv, req_id, params, sessions_mcp=sessions_mcp, io=io)
+            _handle_acp_prompt(
+                argv,
+                req_id,
+                params,
+                sessions_mcp=sessions_mcp,
+                resumed_sessions=resumed_sessions,
+                io=io,
+            )
         elif req_id is not None:
             _rpc_error(req_id, -32601, f"Unsupported mock ACP method: {method}")
 

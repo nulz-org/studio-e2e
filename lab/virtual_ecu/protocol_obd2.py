@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .protocol_state import DEFAULT_CAL_ID, DEFAULT_CVN, DEFAULT_VIN, VirtualEcuState
+from .protocol_state import DEFAULT_CVN, VirtualEcuState
 
 _SUPPORTED_MODE01_PIDS: frozenset[int] = frozenset(
     {0x04, 0x05, 0x0C, 0x0D, 0x0E, 0x0F, 0x11, 0x20, 0x40, 0x42}
@@ -45,6 +45,8 @@ def _encode_mode01_pid(state: VirtualEcuState, pid: int) -> bytes | None:
 def _handle_mode01(state: VirtualEcuState, req: bytes) -> bytes:
     pids = req[1:7]
     if not pids:
+        return b"\x7f\x01\x13"
+    if state.fail_multi_pid and len(pids) > 1:
         return b"\x7f\x01\x13"
     body = bytearray(b"\x41")
     matched = 0
@@ -95,14 +97,14 @@ def _handle_mode04(state: VirtualEcuState) -> bytes:
     return b"\x44"
 
 
-def _handle_mode09(req: bytes) -> bytes:
+def _handle_mode09(state: VirtualEcuState, req: bytes) -> bytes:
     if len(req) < 2:
         return b"\x7f\x09\x13"
     pid = req[1]
     if pid == 0x02:
-        return b"\x49\x02\x01" + DEFAULT_VIN.encode("ascii")
+        return b"\x49\x02\x01" + state.vin.encode("ascii")
     if pid == 0x04:
-        return b"\x49\x04\x01" + DEFAULT_CAL_ID.encode("ascii")
+        return b"\x49\x04\x01" + state.cal_id.encode("ascii")
     if pid == 0x06:
         return b"\x49\x06\x01" + DEFAULT_CVN
     return b"\x7f\x09\x12"
@@ -118,7 +120,7 @@ def handle_obd2_request(state: VirtualEcuState, req: bytes) -> bytes:
         0x03: lambda: _encode_dtc_list(0x43, state.obd_confirmed_dtcs),
         0x04: lambda: _handle_mode04(state),
         0x07: lambda: _encode_dtc_list(0x47, state.obd_pending_dtcs),
-        0x09: lambda: _handle_mode09(req),
+        0x09: lambda: _handle_mode09(state, req),
         0x0A: lambda: _encode_dtc_list(0x4A, state.obd_permanent_dtcs),
     }
     handler = handlers.get(mode)

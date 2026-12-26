@@ -526,41 +526,24 @@ def recalculate_vq_rom_checksums(rom: bytes | bytearray, cal_id: str = "JK08A") 
 
 
 def _populate_jk08a_tables(rom: bytearray) -> None:
-    # 0x08FDC: 2D uint16 Accelerator Pedal High-State Hysteresis (activate > release)
     struct.pack_into(">HH", rom, 0x08FDC, 0x0320, 0x0280)
-
-    # 0x0A29A: 16x16 uint8 Map 1 - Fuel Compensation - Main (centered around 128 = 100%)
     for row in range(16):
         for col in range(16):
             rom[0x0A29A + row * 16 + col] = 128 + ((row + col) % 9) - 4
-
-    # 0x0B43A: 16x16 uint8 Intake CVTC Target - Main ((raw - 128) * 0.5 degCA)
-    for row in range(16):
-        for col in range(16):
             rom[0x0B43A + row * 16 + col] = 128 + min(60, row * 2 + col * 2)
-
-    # 0x0E98E: 16x16 uint16 Requested Torque Conversion by QH0 (+ mirror at 0x175C8)
     torque_buf = bytearray(512)
-    for row in range(16):
-        for col in range(16):
-            raw = 32768 + row * 120 + col * 180
-            struct.pack_into(">H", torque_buf, (row * 16 + col) * 2, raw)
+    for idx in range(256):
+        row, col = divmod(idx, 16)
+        struct.pack_into(">H", torque_buf, idx * 2, 32768 + row * 120 + col * 180)
     rom[0x0E98E : 0x0E98E + 512] = torque_buf
     rom[0x175C8 : 0x175C8 + 512] = torque_buf
-
-    # Monotonic ROM axes for the populated JK08A tables (and mirrors).
     load_u8 = bytes(16 + i * 12 for i in range(16))
     rpm_u8 = bytes(12 + i * 8 for i in range(16))
-    rom[0x11CF0 : 0x11CF0 + 16] = rpm_u8
-    rom[0x11D0C : 0x11D0C + 16] = rpm_u8
-    rom[0x18716 : 0x18716 + 16] = rpm_u8
-    rom[0x11D4C : 0x11D4C + 16] = load_u8
-    rom[0x12F1E : 0x12F1E + 16] = load_u8
-    rom[0x12F3E : 0x12F3E + 16] = rpm_u8
-
-    qh0_u16 = bytearray(32)
-    for i in range(16):
-        struct.pack_into(">H", qh0_u16, i * 2, 1000 + i * 2500)
+    for off in (0x11CF0, 0x11D0C, 0x18716, 0x12F3E):
+        rom[off : off + 16] = rpm_u8
+    for off in (0x11D4C, 0x12F1E):
+        rom[off : off + 16] = load_u8
+    qh0_u16 = struct.pack(">16H", *(1000 + i * 2500 for i in range(16)))
     rom[0x14114 : 0x14114 + 32] = qh0_u16
     rom[0x18AC6 : 0x18AC6 + 32] = qh0_u16
 
@@ -577,23 +560,15 @@ def build_vq_synthetic_rom(
     layout = _resolve_layout(cal_id)
     rom = bytearray(b"\xff" * layout.rom_size)
 
-    # Boot flags passing low-ROM 0x261C gate.
-    rom[0x8000] = 0xF0
-    rom[0x8080] = 0xF0
-
-    # Security key and 0x27 parameter slots.
+    rom[0x8000], rom[0x8080] = 0xF0, 0xF0
     struct.pack_into(">I", rom, FEISTEL_KEY_OFFSET, key32 & 0xFFFFFFFF)
     struct.pack_into(">H", rom, SEC27_FA_SLOT_OFFSET, c_fa & 0xFFFF)
     struct.pack_into(">H", rom, SEC27_NERS_SLOT_OFFSETS[0], c_ners & 0xFFFF)
     for off in SEC27_NERS_SLOT_OFFSETS[1:]:
         struct.pack_into(">H", rom, off, 0xFFFF)
-
-    # 24-byte 21 F1 record at 0x6F18..0x6F2F (`a` stored at 0x6F2E).
     f1_rec = bytearray(DEFAULT_F1_RECORD)
     struct.pack_into(">H", f1_rec, 22, a_6f2e & 0xFFFF)
     rom[F1_RECORD_OFFSET : F1_RECORD_OFFSET + len(f1_rec)] = f1_rec
-
-    # Embedded ECU/internal calibration ID at 0x8204 (`JK08A` / `1ME3B` starts at 0x8205).
     rom[EMBEDDED_ROM_ID_START : EMBEDDED_ROM_ID_START + len(layout.ecu_id)] = layout.ecu_id
 
     if cal_id.strip().upper() == "JK08A":
@@ -648,6 +623,130 @@ def build_tcm_mpc555_synthetic_rom(part_id: bytes = b"31036JK00A") -> bytes:
     return bytes(rom)
 
 
+@dataclass(frozen=True)
+class XmlChecksumEntrySpec:
+    """RomRaider-compatible XML ``<checksum>`` entry for ``NissanXmlChecksumProvider``."""
+
+    type: str
+    start: int
+    end: int
+    sum_loc: int
+    xor_loc: int
+    skip_loc: int | None = None
+
+
+def _normalize_xml_end(start: int, end: int, width: int, img_len: int) -> int:
+    if (end - start) > 0 and (end - start) % width == 0 and end <= img_len:
+        return end
+    if (end - start + 1) % width == 0 and (end + 1) <= img_len:
+        return end + 1
+    if width == 4 and (end - start + 2) % 4 == 0 and (end + 2) <= img_len:
+        return end + 2
+    raise ValueError(f"invalid XML checksum range [{start:#x}, {end:#x}] for length {img_len:#x}")
+
+
+def _nissan_xml_entries(variant: str, rom_size: int) -> tuple[XmlChecksumEntrySpec, ...]:
+    key = variant.strip().lower()
+    if key in ("nissan-std", "std"):
+        return (XmlChecksumEntrySpec("std", 0x000000, rom_size - 1, 0x0096DC, 0x0096D4),)
+    if key in ("nissan-alt", "alt"):
+        return (XmlChecksumEntrySpec("alt", 0x02040C, 0x02259A, 0x020404, 0x020408),)
+    if key in ("nissan-alt2", "alt2"):
+        skip = 0x10000 if rom_size == 0x80000 else 0x20000
+        return (XmlChecksumEntrySpec("alt2", 0x008204, rom_size, 0x0096DC, 0x0096D4, skip),)
+    raise ValueError(f"unsupported Nissan XML checksum variant {variant!r}")
+
+
+def _nissan_xml_excl(cs: XmlChecksumEntrySpec, end_excl: int, rom_size: int) -> frozenset[int]:
+    excl = {cs.sum_loc, cs.xor_loc}
+    if cs.skip_loc is not None:
+        excl.add(cs.skip_loc)
+    sum16_b = 0x10000 if rom_size == 0x80000 else 0x20000
+    if cs.type in ("alt2", "nissan-alt2") and cs.start in (0x8200, 0x8204):
+        excl.update(a for a in (0x8200, sum16_b) if cs.start <= a < end_excl)
+    return frozenset(excl)
+
+
+def _run_nissan_xml_pass(
+    data: bytes | bytearray,
+    entries: tuple[XmlChecksumEntrySpec, ...],
+    *,
+    write: bool,
+) -> tuple[bytes, tuple[ChecksumDomainResult, ...]]:
+    buf = bytearray(data) if write else bytearray()
+    target = buf if write else data
+    img_len = len(target)
+    domains: list[ChecksumDomainResult] = []
+    add_sum16 = False
+    sum16_b = 0x10000 if img_len == 0x80000 else 0x20000
+    for idx, cs in enumerate(entries):
+        key = f"{cs.type}_{idx}" if len(entries) > 1 else cs.type
+        end_excl = _normalize_xml_end(cs.start, cs.end, 4, img_len)
+        excl = _nissan_xml_excl(cs, end_excl, img_len)
+        calc_xor, calc_sum = _calc_runtime32(target, cs.start, end_excl, excl)
+        if write:
+            struct.pack_into(">I", buf, cs.sum_loc, calc_sum)
+            struct.pack_into(">I", buf, cs.xor_loc, calc_xor)
+        else:
+            s_val = struct.unpack_from(">I", target, cs.sum_loc)[0]
+            x_val = struct.unpack_from(">I", target, cs.xor_loc)[0]
+            domains.append(ChecksumDomainResult(f"{key}_sum", cs.sum_loc, s_val, calc_sum))
+            domains.append(ChecksumDomainResult(f"{key}_xor", cs.xor_loc, x_val, calc_xor))
+        if (
+            cs.type in ("alt2", "nissan-alt2")
+            and cs.start in (0x8200, 0x8204)
+            and end_excl == img_len
+        ):
+            add_sum16 = True
+    if add_sum16 and sum16_b + 2 <= img_len:
+        for dkey, fld, st, en in (
+            ("sum16_a", 0x8200, 0x8202, sum16_b),
+            ("sum16_b", sum16_b, sum16_b + 2, img_len),
+        ):
+            calc = _calc_sum16(target, st, en)
+            if write:
+                struct.pack_into(">H", buf, fld, calc)
+            else:
+                domains.append(
+                    ChecksumDomainResult(dkey, fld, struct.unpack_from(">H", target, fld)[0], calc)
+                )
+    return (bytes(buf) if write else bytes(data)), tuple(domains)
+
+
+def recalculate_nissan_xml_checksums(
+    rom: bytes | bytearray,
+    entries: tuple[XmlChecksumEntrySpec, ...],
+) -> bytes:
+    """Recalculate ``nissan-std``, ``nissan-alt``, or ``nissan-alt2`` XML checksum fields."""
+    return _run_nissan_xml_pass(rom, entries, write=True)[0]
+
+
+def verify_nissan_xml_checksums(
+    rom: bytes | bytearray,
+    entries: tuple[XmlChecksumEntrySpec, ...],
+) -> ChecksumVerificationResult:
+    """Verify ``nissan-std``, ``nissan-alt``, or ``nissan-alt2`` XML checksum fields."""
+    return ChecksumVerificationResult(
+        "nissan_xml", _run_nissan_xml_pass(rom, entries, write=False)[1]
+    )
+
+
+def build_nissan_xml_checksum_fixture(
+    variant: str = "nissan-std",
+    *,
+    rom_size: int = SH7058_ROM_SIZE,
+    seed_pattern: int = 0x5A,
+) -> tuple[bytes, tuple[XmlChecksumEntrySpec, ...]]:
+    """Build synthetic ROM + XML entries for ``nissan-std``, ``nissan-alt``, or ``nissan-alt2``."""
+    entries = _nissan_xml_entries(variant, rom_size)
+    rom = bytearray(b"\xff" * rom_size)
+    for off in range(0x08300, min(rom_size, 0x09600), 4):
+        struct.pack_into(">I", rom, off, ((off * 2654435761) ^ (seed_pattern << 24)) & 0xFFFFFFFF)
+    for off in range(0x20410, min(rom_size, 0x22580), 4):
+        struct.pack_into(">I", rom, off, ((off * 2246822519) ^ (seed_pattern << 16)) & 0xFFFFFFFF)
+    return recalculate_nissan_xml_checksums(rom, entries), entries
+
+
 __all__ = [
     "CAL_END",
     "CAL_START",
@@ -675,7 +774,9 @@ __all__ = [
     "Runtime32Domain",
     "Sum16Domain",
     "VqChecksumLayout",
+    "XmlChecksumEntrySpec",
     "append_crc16_f0b8",
+    "build_nissan_xml_checksum_fixture",
     "build_tcm_mpc555_synthetic_rom",
     "build_vq_synthetic_rom",
     "crc16_ccitt_reflected",
@@ -687,9 +788,11 @@ __all__ = [
     "feistel_encrypt",
     "has_valid_boot_header_flags",
     "has_valid_tail_magic",
+    "recalculate_nissan_xml_checksums",
     "recalculate_vq_rom_checksums",
     "verify_crc16_f0b8",
     "verify_dual_sum16",
+    "verify_nissan_xml_checksums",
     "verify_tcm_mpc555_checksums",
     "verify_vq_rom_checksums",
 ]

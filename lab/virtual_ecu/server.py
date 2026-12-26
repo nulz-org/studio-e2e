@@ -23,6 +23,7 @@ class _ClientConn:
     send_lock: threading.Lock = field(default_factory=threading.Lock)
     listen_only: bool = False
     subscribed_can: bool = False
+    used_data: bool = False
     closed: bool = False
 
     def send(self, payload: dict[str, Any]) -> bool:
@@ -211,6 +212,8 @@ class VirtualEcuServer:
             "ping": lambda: {"ok": True, "cmd": "ping"},
             "get_stats": lambda: {"ok": True, **self.core.snapshot()},
             "inject_frame": lambda: self._cmd_inject_frame(msg),
+            "drop_data_clients": lambda: self._cmd_drop_data_clients(cmd),
+            "disconnect_clients": lambda: self._cmd_drop_data_clients(cmd),
             "reset": self._cmd_reset,
         }
         with self._lock:
@@ -237,11 +240,21 @@ class VirtualEcuServer:
         self._broadcast_can_frame(payload)
         return {"ok": True, "cmd": "inject_frame"}
 
+    def _cmd_drop_data_clients(self, cmd: str) -> dict[str, Any]:
+        with self._clients_lock:
+            to_drop = [c for c in self._clients if c.used_data or c.subscribed_can]
+            for client in to_drop:
+                self._clients.remove(client)
+        for client in to_drop:
+            client.close()
+        return {"ok": True, "cmd": cmd, "dropped": len(to_drop)}
+
     def _cmd_reset(self) -> dict[str, Any]:
         self.core.reset()
         return {"ok": True, "cmd": "reset"}
 
     def _handle_can_tx(self, client: _ClientConn, msg: dict[str, Any]) -> None:
+        client.used_data = True
         if client.listen_only:
             with self._lock:
                 stats = getattr(getattr(self.core, "state", None), "stats", None)
@@ -271,6 +284,7 @@ class VirtualEcuServer:
             self._broadcast_can_frame(_frame_message(rx_id, rx_data, is_extended_id=is_ext))
 
     def _handle_kline_tx(self, client: _ClientConn, msg: dict[str, Any]) -> None:
+        client.used_data = True
         try:
             raw = bytes.fromhex(str(msg.get("data_hex", "")))
             with self._lock:
@@ -299,6 +313,7 @@ class VirtualEcuServer:
     def _handle_can_subscribe(client: _ClientConn, msg: dict[str, Any]) -> None:
         client.listen_only = bool(msg.get("listen_only", False))
         client.subscribed_can = True
+        client.used_data = True
         client.send({"type": "subscribed", "listen_only": client.listen_only})
 
     def _handle_vbat_read(self, client: _ClientConn) -> None:

@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import time
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from nulz.plugins.flashers.uds_flash import UdsFlashConfig, UdsFlashProvider
-from nulz_studio_sdk import FlashAbortedError, FlashCapabilities, FlashResult
+from nulz_studio_sdk import FlashAbortedError, FlashCapabilities, FlashEcuIdentity, FlashResult
+from nulz_studio_sdk.rom_supersession import RomSupersession
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
 E2E_ROM_ID = "E2E_SYNTH_8K"
+E2E_KNOWN_PREV_ROM_ID = "E2E_KNOWN_PREV_8K"
 E2E_ROM_SIZE = 0x2000
 E2E_SEED_KEY_XOR = 0xA5
 E2E_EEPROM_BASE_ADDRESS = 0x00100000
@@ -20,10 +25,56 @@ E2E_EEPROM_SIZE = 256
 E2E_EEPROM_READ_CHUNK = 64
 E2E_EEPROM_PAGE_SIZE = 32
 
+PROTECTED_PREFIX_ENV = "NULZ_E2E_FLASH_PROTECTED_PREFIX"
+FLASH_DELAY_MS_ENV = "NULZ_E2E_FLASH_DELAY_MS"
+IN_BOOTLOADER_ENV = "NULZ_E2E_FLASH_IN_BOOTLOADER"
+
+E2E_KNOWN_SUPERSESSIONS: dict[str, RomSupersession] = {
+    E2E_KNOWN_PREV_ROM_ID: RomSupersession(
+        source=E2E_KNOWN_PREV_ROM_ID,
+        target=E2E_ROM_ID,
+        kind="factory-update",
+        mcu="UDS",
+        flash_size=E2E_ROM_SIZE,
+        requires_full_write=True,
+        notes="Known synthetic supersession for E2E cross-flash testing.",
+    )
+}
+
 _UDS_SID_ECU_RESET = 0x11
+_UDS_SID_READ_DID = 0x22
 _UDS_SID_READ_MEM = 0x23
 _UDS_SID_WRITE_MEM = 0x3D
+_UDS_DID_ACTIVE_SESSION = 0xF186
 _UDS_ALFID_4ADDR_1LEN = 0x14
+
+
+def _env_int(name: str, default: int = 0) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return default
+
+
+def _env_bool(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _sleep_delay(
+    delay_ms: int,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+) -> None:
+    if delay_ms <= 0:
+        return
+    deadline = time.monotonic() + (delay_ms / 1000.0)
+    while (remaining := deadline - time.monotonic()) > 0.0:
+        if cancel_check is not None:
+            _check_cancel(cancel_check)
+        time.sleep(min(0.02, remaining))
 
 
 def _e2e_seed_key(seed: bytes) -> bytes:
@@ -65,6 +116,7 @@ class E2EUdsFlashProvider(UdsFlashProvider):
     supported_ecus: tuple[str, ...] = (E2E_ROM_ID,)
 
     def __init__(self) -> None:
+        self.supersessions: dict[str, RomSupersession] = dict(E2E_KNOWN_SUPERSESSIONS)
         super().__init__(
             config=UdsFlashConfig(
                 tx_id=0x7E0,
@@ -84,6 +136,16 @@ class E2EUdsFlashProvider(UdsFlashProvider):
         )
 
     def capabilities(self) -> FlashCapabilities:
+        prot_prefix = _env_int(PROTECTED_PREFIX_ENV, 0)
+        erase_blocks: tuple[tuple[int, int], ...] = ()
+        cal_range: tuple[int, int] | None = None
+        prot_label = ""
+        if 0 < prot_prefix < E2E_ROM_SIZE:
+            split = E2E_ROM_SIZE // 2
+            erase_blocks = ((0, split), (split, E2E_ROM_SIZE))
+            cal_end = split if prot_prefix < split else E2E_ROM_SIZE
+            cal_range = (prot_prefix, cal_end)
+            prot_label = "Bootloader"
         return FlashCapabilities(
             supports_read=True,
             supports_verify=True,
@@ -95,11 +157,82 @@ class E2EUdsFlashProvider(UdsFlashProvider):
             supported_transports=("e2e-virtual-can", "j2534", "sm2", "gs_usb", "python-can"),
             expected_rom_sizes=(E2E_ROM_SIZE,),
             block_size=0x1000,
+            erase_blocks=erase_blocks,
+            protected_prefix_bytes=prot_prefix if 0 < prot_prefix < E2E_ROM_SIZE else 0,
+            cal_region_range=cal_range,
+            protected_region_label=prot_label,
             supports_eeprom=True,
             eeprom_size=E2E_EEPROM_SIZE,
             eeprom_description="256 B VirtualECU Serial EEPROM",
             supports_reboot=True,
             notes="Target-qualified VirtualECU UDS 0x27/0x34/0x36/0x37 flasher.",
+        )
+
+    def _wrap_delay_progress(
+        self,
+        on_progress: Callable[[int, int], None] | None,
+    ) -> Callable[[int, int], None] | None:
+        delay_ms = _env_int(FLASH_DELAY_MS_ENV, 0)
+        if delay_ms <= 0:
+            return on_progress
+
+        def _wrapped(done: int, total: int) -> None:
+            if on_progress is not None:
+                on_progress(done, total)
+            _sleep_delay(delay_ms)
+
+        return _wrapped
+
+    def identify_ecu(
+        self,
+        connection: Any,  # noqa: ANN401
+    ) -> FlashEcuIdentity:
+        ident = super().identify_ecu(connection)
+        in_boot = _env_bool(IN_BOOTLOADER_ENV)
+        if not in_boot:
+            client = self._client(connection)
+            try:
+                resp = client.request(
+                    bytes((_UDS_SID_READ_DID,)) + _UDS_DID_ACTIVE_SESSION.to_bytes(2, "big"),
+                    timeout_s=self.config.timeout_s,
+                )
+            except Exception:  # noqa: BLE001
+                resp = b""
+            if (
+                len(resp) >= 4
+                and resp[0] == (_UDS_SID_READ_DID + 0x40)
+                and int.from_bytes(resp[1:3], "big") == _UDS_DID_ACTIVE_SESSION
+                and resp[3] == 0x02
+            ):
+                in_boot = True
+        if in_boot and not ident.in_bootloader:
+            ident = replace(ident, in_bootloader=True)
+            self.last_ecu_identity = ident
+        return ident
+
+    def read_rom(
+        self,
+        connection: Any,  # noqa: ANN401
+        *,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> bytes:
+        return super().read_rom(connection, on_progress=self._wrap_delay_progress(on_progress))
+
+    def write_blocks(
+        self,
+        connection: Any,  # noqa: ANN401
+        image: bytes,
+        blocks: Sequence[int],
+        *,
+        confirmed: bool = False,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> FlashResult:
+        return super().write_blocks(
+            connection,
+            image,
+            blocks,
+            confirmed=confirmed,
+            on_progress=self._wrap_delay_progress(on_progress),
         )
 
     def _read_eeprom_chunks(
@@ -112,8 +245,10 @@ class E2EUdsFlashProvider(UdsFlashProvider):
         label: str = "Reading EEPROM",
     ) -> bytes:
         buf = bytearray()
+        delay_ms = _env_int(FLASH_DELAY_MS_ENV, 0)
         for off in range(0, E2E_EEPROM_SIZE, E2E_EEPROM_READ_CHUNK):
             _check_cancel(cancel_check)
+            _sleep_delay(delay_ms, cancel_check=cancel_check)
             size = min(E2E_EEPROM_READ_CHUNK, E2E_EEPROM_SIZE - off)
             addr = E2E_EEPROM_BASE_ADDRESS + off
             req = (
@@ -204,8 +339,10 @@ class E2EUdsFlashProvider(UdsFlashProvider):
     ) -> tuple[int, int]:
         pages_written = 0
         bytes_written = 0
+        delay_ms = _env_int(FLASH_DELAY_MS_ENV, 0)
         for off in range(0, E2E_EEPROM_SIZE, E2E_EEPROM_PAGE_SIZE):
             _check_cancel(cancel_check)
+            _sleep_delay(delay_ms, cancel_check=cancel_check)
             end = min(E2E_EEPROM_SIZE, off + E2E_EEPROM_PAGE_SIZE)
             page = payload[off:end]
             if only_changed_pages and page == current[off:end]:

@@ -1,0 +1,689 @@
+"""Pure-stdlib helpers for ``vq.watch_v3``, ``nissan.ncs_0x2c``, stock CAN, and chassis ECUs."""
+
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from lab.virtual_ecu.isotp import IsoTpEcuLink
+
+from .virtual_hitachi_ramtune import crc16_ccitt_false
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+WATCH_OPCODE_CLEAR = 0x10
+WATCH_OPCODE_SLOT = 0x11
+WATCH_OPCODE_COMMIT = 0x12
+WATCH_FRAME_OFFSET = 0x09
+
+NCS_DYNAMIC_LID_MIN = 0xE0
+NCS_DYNAMIC_LID_MAX = 0xEF
+NCS_DYNAMIC_LID_MAX_BYTES = 62
+
+VQ_STOCK_CAN_IDS: tuple[int, ...] = (
+    0x002,
+    0x160,
+    0x174,
+    0x176,
+    0x177,
+    0x180,
+    0x182,
+    0x239,
+    0x280,
+    0x284,
+    0x285,
+    0x2A0,
+    0x2B4,
+    0x354,
+    0x421,
+    0x551,
+)
+
+EXTRA_DIAG_MODULES: dict[str, tuple[int, int, bytes]] = {
+    "abs": (0x740, 0x760, b"47660JK00A"),
+    "meter": (0x743, 0x763, b"24810JK00A"),
+    "bcm": (0x745, 0x765, b"284B1JK00A"),
+    "ipdm": (0x74D, 0x76D, b"284B7JK00A"),
+}
+
+_SELECTOR_TO_GEAR: dict[int, int] = {0x80: 1, 0x88: 2, 0x90: 3, 0x98: 4, 0xA0: 5}
+MODULE_ALIASES: dict[str, str] = {
+    "abs": "abs",
+    "nissan.vq.abs": "abs",
+    "meter": "meter",
+    "nissan.vq.meter": "meter",
+    "bcm": "bcm",
+    "nissan.vq.bcm": "bcm",
+    "ipdm": "ipdm",
+    "nissan.vq.ipdm": "ipdm",
+    "ecm": "ecm",
+    "nissan.vq.ecm": "ecm",
+    "tcm_can": "tcm_can",
+    "nissan.vq.tcm_can": "tcm_can",
+    "tcm_kline": "tcm_kline",
+    "nissan.vq.tcm_kline": "tcm_kline",
+}
+_FLOAT_FIELDS: frozenset[str] = frozenset(
+    {
+        "rpm",
+        "vbat_v",
+        "coolant_c",
+        "iat_c",
+        "vehicle_speed_kmh",
+        "maf_total_gs",
+        "bfs_ms",
+        "load_pct",
+        "throttle_pct",
+        "final_timing_deg",
+        "afr_b1",
+        "afr_b2",
+        "knock_retard_deg",
+        "steering_angle_deg",
+        "lateral_g",
+        "yaw_rate_deg_s",
+        "wheel_speed_fl_kmh",
+        "wheel_speed_fr_kmh",
+        "wheel_speed_rl_kmh",
+        "wheel_speed_rr_kmh",
+        "stft_b1",
+        "stft_b2",
+        "ltft_b1",
+        "ltft_b2",
+        "exhaust_cvtc_b1",
+        "exhaust_cvtc_b2",
+        "exhaust_cvtc_target",
+        "exhaust_vtc_duty_b1",
+        "exhaust_vtc_duty_b2",
+    }
+)
+_INT_FIELDS: frozenset[str] = frozenset(
+    {
+        "alpha_n_flow",
+        "request_flow",
+        "active_map_index",
+        "knock_count",
+        "launch_phase",
+        "gear_raw",
+        "steering_rate_raw",
+        "can_limited_request",
+        "can_parallel_torque",
+        "tcm_word_a",
+        "tcm_word_b",
+        "tcm_target_gear",
+        "tcm_gear",
+        "tcm_status",
+        "tcm_output_speed",
+        "tcm_turbine_speed",
+        "tcm_gear_phase",
+        "tcm_reduction",
+        "tcm_shift_raw",
+        "can_actual_torque",
+        "can_request",
+        "throttle_monitor_182",
+        "ascd_button",
+        "brake_pressure_raw",
+        "vdc_status_raw",
+        "dashboard_state",
+    }
+)
+_BOOL_FIELDS: frozenset[str] = frozenset(
+    {"knock_high_det", "brake_switch", "tcm_shift_flag", "mil_on_551"}
+)
+
+
+def clamp(value: float, low: int, high: int) -> int:
+    return max(low, min(high, round(value)))
+
+
+def _clamp(value: float, low: int, high: int) -> int:
+    return clamp(value, low, high)
+
+
+def normalize_dtcs(items: object) -> list[tuple[int, int]]:
+    if not isinstance(items, (list, tuple)):
+        raise ValueError("DTC list must be a list or tuple")
+    out: list[tuple[int, int]] = []
+    for item in items:
+        if isinstance(item, int) and not isinstance(item, bool):
+            out.append((item & 0xFFFF, 0x60))
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            out.append((int(item[0]) & 0xFFFF, int(item[1]) & 0xFF))
+        else:
+            raise ValueError(f"invalid DTC entry: {item!r}")
+    return out
+
+
+def encode_kwp_dtcs(dtcs: list[tuple[int, int]]) -> bytes:
+    buf = bytearray((len(dtcs) & 0xFF,))
+    for code, status in dtcs:
+        buf.extend(((code >> 8) & 0xFF, code & 0xFF, status & 0xFF))
+    return bytes(buf)
+
+
+def encode_kwp_frame(payload: bytes, *, target: int, source: int) -> bytes:
+    n = len(payload)
+    hdr = (
+        bytes((0x80 | n, target & 0xFF, source & 0xFF))
+        if n <= 63
+        else bytes((0x80, target & 0xFF, source & 0xFF, n & 0xFF))
+    )
+    body = hdr + payload
+    return body + bytes((sum(body) & 0xFF,))
+
+
+def decode_kwp_frame(raw: bytes) -> tuple[int | None, int | None, bytes] | None:
+    if len(raw) < 3:
+        return None
+    fmt, mode = raw[0], raw[0] & 0xC0
+    idx = 3 if mode in (0x80, 0xC0) else 1
+    if mode not in (0x00, 0x80, 0xC0) or len(raw) < idx + 2:
+        return None
+    target, source = (raw[1], raw[2]) if idx == 3 else (None, None)
+    length = fmt & 0x3F
+    if length == 0:
+        length = raw[idx]
+        idx += 1
+    end = idx + length
+    if length > 0 and len(raw) == end + 1 and raw[end] == (sum(raw[:end]) & 0xFF):
+        return (target, source, bytes(raw[idx:end]))
+    return None
+
+
+def apply_vq_state_patch(st: Any, msg: dict[str, Any]) -> None:
+    for key in _FLOAT_FIELDS:
+        if msg.get(key) is not None:
+            setattr(st, key, float(msg[key]))
+    for key in _INT_FIELDS:
+        if msg.get(key) is not None:
+            setattr(st, key, int(msg[key]))
+    for key in _BOOL_FIELDS:
+        if key in msg and msg[key] is not None:
+            setattr(st, key, bool(msg[key]))
+    if msg.get("selected_map") is not None:
+        selected = int(msg["selected_map"])
+        if not (1 <= selected <= 5):
+            raise ValueError(f"selected_map must be in 1..5, got {selected}")
+        st.active_map_index = selected - 1
+
+
+def _pack_12bit_pair(a: int, b: int) -> tuple[int, int, int]:
+    hi = max(0, min(0xFFF, int(a)))
+    lo = max(0, min(0xFFF, int(b)))
+    return ((hi >> 4) & 0xFF, ((hi & 0x0F) << 4) | ((lo >> 8) & 0x0F), lo & 0xFF)
+
+
+def encode_watch_control_frame(opcode: int, args: tuple[int, ...] = ()) -> bytes:
+    """Encode an 8-byte ``0x6FF`` Dynamic Watch control frame with CRC-16/CCITT-FALSE."""
+    padded = (*args, 0, 0, 0, 0, 0)[:5]
+    body = bytes((opcode & 0xFF, *(a & 0xFF for a in padded)))
+    return body + crc16_ccitt_false(body).to_bytes(2, "big")
+
+
+@dataclass
+class VirtualWatchV3:
+    """Stateful ``vq.watch_v3`` controller for ``0x6FF`` -> ``0x6F8`` echo + ``0x6F9`` stream."""
+
+    generation: int = 0
+    group_count: int = 0
+    divider_pow2: int = 0
+    cmd_status: int = 0
+    _err_count: int = 0
+    _staged_slots: dict[tuple[int, int], tuple[int, int, int]] = field(default_factory=dict)
+    _active_groups: list[list[tuple[int, int]]] = field(default_factory=list)
+
+    @property
+    def active(self) -> bool:
+        return self.generation > 0 and bool(self._active_groups)
+
+    @property
+    def watch_state_byte(self) -> int:
+        if not self.active:
+            return 0
+        return (((self.group_count - 1) & 0x03) << 6) | (self.generation & 0x3F)
+
+    def clear(self) -> None:
+        self.generation = 0
+        self.group_count = 0
+        self.divider_pow2 = 0
+        self._staged_slots.clear()
+        self._active_groups.clear()
+
+    def _record_error(self, code: int) -> None:
+        self._err_count = (self._err_count + 1) & 0x0F
+        self.cmd_status = (self._err_count << 4) | (code & 0x0F)
+
+    def handle_control_frame(self, data: bytes) -> bool:
+        """Process one 8-byte ``0x6FF`` watch opcode (``0x10..0x12``)."""
+        if len(data) != 8:
+            self._record_error(1)
+            return False
+        want_crc = int.from_bytes(data[6:8], "big")
+        if crc16_ccitt_false(data[:6]) != want_crc:
+            self._record_error(1)
+            return False
+        opcode = data[0]
+        if opcode == WATCH_OPCODE_CLEAR:
+            self.clear()
+            self.cmd_status = 0
+            return True
+        if opcode == WATCH_OPCODE_SLOT:
+            return self._handle_slot(data[1:6])
+        if opcode == WATCH_OPCODE_COMMIT:
+            return self._handle_commit(data[1:6])
+        self._record_error(2)
+        return False
+
+    def _handle_slot(self, args: bytes) -> bool:
+        gen, desc = args[0] & 0x3F, args[1]
+        grp = (desc >> 6) & 0x03
+        slot = (desc >> 3) & 0x07
+        width = desc & 0x07
+        addr24 = (args[2] << 16) | (args[3] << 8) | args[4]
+        addr = 0xFF000000 | addr24
+        if not (1 <= gen <= 63) or width not in (1, 2, 4) or slot >= 7:
+            self._record_error(4)
+            return False
+        self._staged_slots[(grp, slot)] = (gen, addr, width)
+        self.cmd_status = 0
+        return True
+
+    def _handle_commit(self, args: bytes) -> bool:
+        gen, rate_grp, n0_n1, n2_n3, _pad = args
+        gen &= 0x3F
+        div_pow2 = (rate_grp >> 4) & 0x03
+        grp_count = rate_grp & 0x0F
+        counts = ((n0_n1 >> 4) & 0x0F, n0_n1 & 0x0F, (n2_n3 >> 4) & 0x0F, n2_n3 & 0x0F)
+        if not (1 <= gen <= 63) or not (1 <= grp_count <= 4):
+            self._record_error(4)
+            return False
+        groups: list[list[tuple[int, int]]] = []
+        for grp_idx in range(grp_count):
+            cnt = counts[grp_idx]
+            if not (1 <= cnt <= 7):
+                self._record_error(4)
+                return False
+            entries: list[tuple[int, int]] = []
+            total = 0
+            for slot_idx in range(cnt):
+                item = self._staged_slots.get((grp_idx, slot_idx))
+                if item is None or item[0] != gen:
+                    self._record_error(6)
+                    return False
+                entries.append((item[1], item[2]))
+                total += item[2]
+            if total > 7:
+                self._record_error(5)
+                return False
+            groups.append(entries)
+        self.generation = gen
+        self.group_count = grp_count
+        self.divider_pow2 = div_pow2
+        self._active_groups = groups
+        self._staged_slots.clear()
+        self.cmd_status = 0
+        return True
+
+    def emit_watch_frames(
+        self,
+        base_can_id: int,
+        ram_mem: dict[int, int],
+    ) -> list[tuple[int, bytes]]:
+        """Encode one 8-byte ``base + 0x09`` frame per active watch group."""
+        if not self.active:
+            return []
+        out: list[tuple[int, bytes]] = []
+        can_id = base_can_id + WATCH_FRAME_OFFSET
+        for grp_idx, entries in enumerate(self._active_groups):
+            payload = bytearray(8)
+            payload[0] = ((grp_idx & 0x03) << 6) | (self.generation & 0x3F)
+            pos = 1
+            for addr, width in entries:
+                for off in range(width):
+                    payload[pos] = ram_mem.get(addr + off, 0) & 0xFF
+                    pos += 1
+            out.append((can_id, bytes(payload)))
+        return out
+
+
+@dataclass
+class VirtualNcsDynamicLid:
+    """Stateful Nissan NCS ``0x2C`` Dynamic LID table (``0xE0..0xEF``, max 62 B)."""
+
+    _defs: dict[int, list[tuple[str, int, int]]] = field(default_factory=dict)
+
+    def clear(self) -> None:
+        self._defs.clear()
+
+    def handle_0x2c(self, pdu: bytes) -> bytes:
+        """Handle a ``0x2C`` PDU and return either ``0x6C <lid>`` or NRC ``0x7F 0x2C <nrc>``."""
+        if len(pdu) < 3 or not (NCS_DYNAMIC_LID_MIN <= pdu[1] <= NCS_DYNAMIC_LID_MAX):
+            return b"\x7f\x2c\x12"
+        lid = pdu[1]
+        if len(pdu) == 3 and pdu[2] == 0x04:
+            self._defs.pop(lid, None)
+            return bytes((0x6C, lid))
+        entries, err = self._parse_0x2c_entries(pdu[2:])
+        if err is not None:
+            return err
+        self._defs[lid] = entries
+        return bytes((0x6C, lid))
+
+    def _parse_0x2c_entries(self, body: bytes) -> tuple[list[tuple[str, int, int]], bytes | None]:
+        entries: list[tuple[str, int, int]] = []
+        pos = 0
+        err: bytes | None = None
+        while pos < len(body) and err is None:
+            mode = body[pos]
+            if mode == 0x01 and pos + 5 <= len(body):
+                prev = self._defs.get(body[pos + 3])
+                if prev is None:
+                    err = b"\x7f\x2c\x22"
+                else:
+                    entries.extend(prev)
+                    pos += 5
+            elif mode == 0x02 and pos + 6 <= len(body):
+                size, did = body[pos + 2], (body[pos + 3] << 8) | body[pos + 4]
+                if ((did >> 8) & 0xFF) not in (0x11, 0x12, 0x13, 0x15) or size <= 0:
+                    err = b"\x7f\x2c\x31"
+                else:
+                    entries.append(("did", did, size))
+                    pos += 6
+            elif mode == 0x03 and pos + 7 <= len(body):
+                size, addr = body[pos + 2], struct.unpack_from(">I", body, pos + 3)[0]
+                if size <= 0:
+                    err = b"\x7f\x2c\x31"
+                else:
+                    entries.append(("ram", addr, size))
+                    pos += 7
+            else:
+                err = b"\x7f\x2c\x12"
+        if err is None and (
+            not entries or sum(sz for _k, _r, sz in entries) > NCS_DYNAMIC_LID_MAX_BYTES
+        ):
+            err = b"\x7f\x2c\x31"
+        return entries, err
+
+    def read_lid(
+        self,
+        lid: int,
+        ram_mem: dict[int, int],
+        read_did_bytes: Callable[[int], bytes | None],
+    ) -> bytes | None:
+        """Assemble the raw payload for ``21 <lid>`` across ``0xE0..0xEF``."""
+        entries = self._defs.get(lid)
+        if entries is None:
+            return None
+        buf = bytearray()
+        for kind, ref, size in entries:
+            if kind == "ram":
+                buf.extend(ram_mem.get(ref + off, 0) & 0xFF for off in range(size))
+            else:
+                raw = read_did_bytes(ref)
+                if raw is None:
+                    return None
+                buf.extend(raw[:size].ljust(size, b"\x00"))
+        return bytes(buf)
+
+
+@dataclass
+class VirtualDiagModule:
+    """ISO-TP KWP2000 diagnostic module for ABS, Meter, BCM, or IPDM."""
+
+    name: str
+    tx_id: int
+    rx_id: int
+    part_number: bytes
+    session: int = 0x81
+    dtcs: list[tuple[int, int]] = field(default_factory=list)
+    freeze_frame: dict[int, bytes] = field(default_factory=dict)
+    link: IsoTpEcuLink = field(default_factory=IsoTpEcuLink)
+
+    def reset(self) -> None:
+        self.session = 0x81
+        self.dtcs.clear()
+        self.freeze_frame.clear()
+        self.link.reset()
+
+    def handle_pdu(self, pdu: bytes, on_clear: Callable[[], None]) -> bytes | None:
+        if not pdu:
+            return None
+        sid = pdu[0]
+        resp: bytes | None = None
+        if sid == 0x10 and len(pdu) == 2 and pdu[1] in (0x81, 0xC0, 0xFB):
+            self.session = pdu[1]
+            resp = bytes((0x50, pdu[1]))
+        elif sid == 0x3E:
+            return (
+                None
+                if len(pdu) >= 2 and pdu[1] == 0x02
+                else bytes((0x7E, pdu[1] if len(pdu) >= 2 else 0x01))
+            )
+        elif sid == 0x21 and pdu == b"\x21\x10":
+            resp = b"\x61\x10" + self.part_number
+        elif sid in (0x17, 0x18) and (len(pdu) == 3 if sid == 0x17 else len(pdu) >= 4):
+            buf = bytearray((len(self.dtcs) & 0xFF,))
+            for code, status in self.dtcs:
+                buf.extend(((code >> 8) & 0xFF, code & 0xFF, status & 0xFF))
+            resp = bytes((sid + 0x40,)) + bytes(buf)
+        elif sid == 0x12 and len(pdu) >= 3:
+            ff_no, pid = pdu[1], pdu[2]
+            data = self.freeze_frame.get(pid)
+            if data is None and self.dtcs:
+                data = struct.pack(">HBB", self.dtcs[0][0], 0x40, 0x80)
+            resp = b"\x7f\x12\x22" if data is None else bytes((0x52, ff_no, pid)) + data
+        elif sid == 0x14 and len(pdu) in (3, 4):
+            self.dtcs.clear()
+            self.freeze_frame.clear()
+            on_clear()
+            resp = b"\x54" + pdu[1:]
+        return bytes((0x7F, sid, 0x11)) if resp is None else resp
+
+
+def encode_stock_can_frames(st: Any) -> list[tuple[int, bytes]]:
+    """Emit all 16 standard ``VQ_STOCK_CAN_IDS`` frames matching ``vq-telemetry-def.json``."""
+    pack = struct.pack
+    rpm_raw = _clamp(st.rpm * 8.0, 0, 0xFFFE)
+    vss_raw = _clamp(st.vehicle_speed_kmh * 100.0, 0, 0xFFFE)
+    ws_fl = st.vehicle_speed_kmh if st.wheel_speed_fl_kmh is None else st.wheel_speed_fl_kmh
+    ws_fr = st.vehicle_speed_kmh if st.wheel_speed_fr_kmh is None else st.wheel_speed_fr_kmh
+    ws_rl = st.vehicle_speed_kmh if st.wheel_speed_rl_kmh is None else st.wheel_speed_rl_kmh
+    ws_rr = st.vehicle_speed_kmh if st.wheel_speed_rr_kmh is None else st.wheel_speed_rr_kmh
+    app_raw = _clamp(st.throttle_pct * 8.0, 0, 1023)
+    gear = _SELECTOR_TO_GEAR.get(st.gear_raw, 1) if st.tcm_gear is None else int(st.tcm_gear)
+    tgt_gear = gear if st.tcm_target_gear is None else int(st.tcm_target_gear)
+    mil_active = bool(st.ecm_dtcs) if st.mil_on_551 is None else bool(st.mil_on_551)
+    mil_byte = 0x20 if mil_active else 0x00
+
+    p160_0, p160_1, p160_2 = _pack_12bit_pair(st.can_limited_request, st.can_parallel_torque)
+    p174_0, p174_1, p174_2 = _pack_12bit_pair(st.tcm_word_a, st.tcm_word_b)
+    p180_2, p180_3, p180_4 = _pack_12bit_pair(st.can_actual_torque, st.can_request)
+
+    lat_raw = _clamp((163.84 - st.lateral_g) / 0.005, 0, 0xFFFF)
+    yaw_raw = _clamp((6553.6 - st.yaw_rate_deg_s) / 0.2, 0, 0xFFFF)
+    steer_raw = _clamp(st.steering_angle_deg / 0.1, -32768, 32767)
+    brake_b6 = 0x10 if st.brake_switch else 0x00
+    shift_b5 = ((1 if st.tcm_shift_flag else 0) << 7) | ((st.tcm_shift_raw & 0x0F) << 3)
+
+    return [
+        (0x002, pack("<hB5x", steer_raw, st.steering_rate_raw & 0xFF)),
+        (0x160, bytes((p160_0, p160_1, p160_2, 0, 0, 0, 0, 0))),
+        (
+            0x174,
+            bytes(
+                (
+                    p174_0,
+                    p174_1,
+                    p174_2,
+                    ((tgt_gear & 0x0F) << 4) | (gear & 0x0F),
+                    (st.tcm_status & 0x07) << 5,
+                    0,
+                    0,
+                    0,
+                )
+            ),
+        ),
+        (
+            0x176,
+            pack(
+                ">HH4x",
+                _clamp(st.tcm_output_speed, 0, 0xFFFF),
+                _clamp(st.tcm_turbine_speed, 0, 0xFFFF),
+            ),
+        ),
+        (
+            0x177,
+            bytes((0, 0, st.tcm_gear_phase & 0x07, 0, st.tcm_reduction & 0xFF, shift_b5, 0, 0)),
+        ),
+        (
+            0x180,
+            pack(">H", rpm_raw)
+            + bytes((p180_2, p180_3, p180_4))
+            + pack(">HB", (app_raw << 6) & 0xFFFF, 0),
+        ),
+        (0x182, bytes((0, 0, 0, 0, st.throttle_monitor_182 & 0xFF, 0, 0, 0))),
+        (0x239, bytes((0, 0, 0, st.ascd_button & 0xFF, 0, 0, 0, 0))),
+        (0x280, pack(">IHH", 0, vss_raw, 0)),
+        (
+            0x284,
+            pack(
+                ">HHHH",
+                _clamp(ws_fl * 200.0, 0, 0xFFFE),
+                _clamp(ws_fr * 200.0, 0, 0xFFFE),
+                vss_raw,
+                0,
+            ),
+        ),
+        (
+            0x285,
+            pack(">HHHH", _clamp(ws_rl * 200.0, 0, 0xFFFE), _clamp(ws_rr * 200.0, 0, 0xFFFE), 0, 0),
+        ),
+        (0x2A0, pack(">BHH3x", 0, lat_raw, yaw_raw)),
+        (0x2B4, pack(">H6x", _clamp(st.brake_pressure_raw, 0, 0xFFFF))),
+        (0x354, bytes((0, 0, 0, 0, 0, st.vdc_status_raw & 0xFF, brake_b6, 0))),
+        (0x421, bytes((st.gear_raw & 0xFF, 0, 0, 0, 0, 0, 0, 0))),
+        (
+            0x551,
+            bytes(
+                (
+                    _clamp(st.coolant_c + 40.0, 0, 0xFF),
+                    0,
+                    0,
+                    mil_byte,
+                    0,
+                    st.dashboard_state & 0xFF,
+                    0,
+                    0,
+                )
+            ),
+        ),
+    ]
+
+
+def encode_vq_v3_frames(
+    st: Any,
+    watch: VirtualWatchV3,
+    *,
+    base_can_id: int,
+    protocol_version: int,
+    schema_crc16: int,
+) -> list[tuple[int, bytes]]:
+    """Encode ``0x6F0..0x6F8``, 16 stock Nissan CAN frames, and active ``0x6F9`` watch frames."""
+    st.seq8 = (st.seq8 + 1) & 0xFF
+    b, pack = base_can_id, struct.pack
+    stft_zero, cvtc_in, cvtc_ex = 25600, 148, 128
+    frames: list[tuple[int, bytes]] = [
+        (
+            b,
+            pack(
+                ">BHBBbh",
+                st.seq8,
+                clamp(st.bfs_ms * 2048.0, 0, 0xFFFF),
+                clamp(st.load_pct / 0.78125, 0, 0xFF),
+                clamp(110.0 - st.final_timing_deg, 0, 0xFF),
+                clamp(st.final_timing_deg, -128, 127),
+                clamp(st.knock_retard_deg * 256.0, -32768, 32767),
+            ),
+        ),
+        (
+            b + 1,
+            pack(
+                ">HHBBBB",
+                clamp(st.maf_total_gs * 100.0, 0, 0xFFFF),
+                clamp(st.throttle_pct / 0.030773387235753676, 0, 0xFFFF),
+                clamp(st.throttle_pct / 0.39215686274509803, 0, 0xFF),
+                0,
+                clamp(st.knock_count, 0, 0xFF),
+                0x03 if st.knock_count > 0 else 0,
+            ),
+        ),
+        (
+            b + 2,
+            pack(
+                ">HHHBB",
+                280,
+                280,
+                clamp(st.request_flow, 0, 0xFFFF),
+                0x40 if st.knock_high_det else 0,
+                clamp(st.launch_phase, 0, 0xFF),
+            ),
+        ),
+        (
+            b + 3,
+            pack(
+                ">HHHBB",
+                clamp(st.afr_b1 * 500.0, 0, 0xFFFF),
+                clamp(st.afr_b2 * 500.0, 0, 0xFFFF),
+                16384,
+                clamp(st.alpha_n_flow, 0, 0xFF),
+                clamp(st.active_map_index, 0, 4),
+            ),
+        ),
+        (b + 4, pack(">hhhh", 120, 118, 122, 119)),
+        (b + 5, bytes((cvtc_in, cvtc_in, cvtc_in, 0x40, 0x40, cvtc_ex, cvtc_ex, cvtc_ex))),
+        (b + 6, pack(">HHhh", 210, 210, stft_zero, stft_zero)),
+        (
+            b + 7,
+            pack(
+                ">BBBBhh",
+                clamp(st.iat_c + 50.0, 0, 0xFF),
+                clamp(st.coolant_c + 54.0, 0, 0xFF),
+                clamp(st.vbat_v / 0.08, 0, 0xFF),
+                0,
+                stft_zero,
+                stft_zero,
+            ),
+        ),
+        (
+            b + 8,
+            pack(
+                ">BH3xBB",
+                protocol_version,
+                schema_crc16,
+                watch.watch_state_byte,
+                watch.cmd_status & 0xFF,
+            ),
+        ),
+    ]
+    frames.extend(encode_stock_can_frames(st))
+    frames.extend(watch.emit_watch_frames(b, st.ram_mem))
+    return frames
+
+
+__all__ = [
+    "EXTRA_DIAG_MODULES",
+    "NCS_DYNAMIC_LID_MAX",
+    "NCS_DYNAMIC_LID_MAX_BYTES",
+    "NCS_DYNAMIC_LID_MIN",
+    "VQ_STOCK_CAN_IDS",
+    "WATCH_FRAME_OFFSET",
+    "WATCH_OPCODE_CLEAR",
+    "WATCH_OPCODE_COMMIT",
+    "WATCH_OPCODE_SLOT",
+    "VirtualDiagModule",
+    "VirtualNcsDynamicLid",
+    "VirtualWatchV3",
+    "encode_stock_can_frames",
+    "encode_watch_control_frame",
+]

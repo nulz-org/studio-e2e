@@ -131,6 +131,29 @@ class VirtualEcuControlClient:
     def set_dtcs(self, **params: Any) -> dict[str, Any]:  # noqa: ANN401
         return self.command("set_dtcs", **params)
 
+    def set_permanent_dtcs(self, dtcs: Sequence[int]) -> dict[str, Any]:
+        return self.command("set_permanent_dtcs", dtcs=[int(code) for code in dtcs])
+
+    def set_uds_dtcs(
+        self,
+        dtcs: Sequence[tuple[int, int] | list[int] | dict[str, Any]],
+        *,
+        snapshots: dict[str, dict[str, float]] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"dtcs": list(dtcs)}
+        if snapshots is not None:
+            payload["snapshots"] = dict(snapshots)
+        return self.command("set_uds_dtcs", **payload)
+
+    def set_nrc_override(self, sid: int, nrc: int | None) -> dict[str, Any]:
+        return self.command("set_nrc_override", sid=int(sid), nrc=None if nrc is None else int(nrc))
+
+    def set_nrc78(self, count: int, *, sid: int = 0x22) -> dict[str, Any]:
+        return self.command("set_nrc78", sid=int(sid), count=int(count))
+
+    def drop_data_clients(self) -> dict[str, Any]:
+        return self.command("drop_data_clients")
+
     def set_identity(self, **values: str) -> dict[str, Any]:
         return self.command("set_identity", **values)
 

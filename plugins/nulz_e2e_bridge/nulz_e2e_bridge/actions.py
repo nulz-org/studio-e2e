@@ -27,6 +27,13 @@ from ._actions_inspect import (
 )
 from ._actions_items import handle_click_tab, handle_select_combo, handle_select_list_item
 from ._actions_plugins import handle_get_plugin_host_info, handle_invoke_plugin_mcp_tool
+from ._actions_scroll import (
+    handle_activate_link,
+    handle_get_text_selection,
+    handle_scroll_widget,
+    handle_set_text_selection,
+    handle_wheel,
+)
 from ._actions_sensors import handle_attach_external_sensor, handle_detach_external_sensor
 from .locators import BridgeError, _is_alive, find_action_with_origin, resolve_widget, widget_info
 
@@ -43,6 +50,7 @@ _ASYNC_METHODS = frozenset(
         "dialog_action",
         "drag_drop_mime",
         "trigger_action",
+        "activate_link",
         "close_window",
     }
 )
@@ -332,4 +340,9 @@ ACTIONS: dict[str, ActionHandler] = {
     "detach_external_sensor": handle_detach_external_sensor,
     "get_plugin_host_info": handle_get_plugin_host_info,
     "invoke_plugin_mcp_tool": handle_invoke_plugin_mcp_tool,
+    "scroll_widget": handle_scroll_widget,
+    "wheel": handle_wheel,
+    "set_text_selection": handle_set_text_selection,
+    "get_text_selection": handle_get_text_selection,
+    "activate_link": handle_activate_link,
 }

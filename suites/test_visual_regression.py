@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from harness.bridge_client import BridgeError
 from visual.comparator import (
     CompareThresholds,
     MaskRect,
@@ -47,12 +48,23 @@ pytestmark = [pytest.mark.e2e, pytest.mark.visual]
 
 _WINDOW_ROOT_LOCATOR: dict[str, str] = {"ui_id": "shell.window"}
 _CANVAS_LOCATOR: dict[str, str] = {"ui_id": "workspace.canvas"}
+_SETTINGS_DIALOG_LOCATOR: dict[str, str] = {"ui_id": "dialog.settings"}
 _CHROME_BAR_UI_IDS: tuple[str, ...] = ("tabs.bar", "status.bar", "shell.toolbar.main")
 _REPLAY_SEEK_TOLERANCE_S = 0.15
 _MIN_EDGE_DENSITY = 0.005
 _FULL_WINDOW_SIZE_TOLERANCE_FRAC = 0.05
 _STRICT_WINDOW_SIZE_TOLERANCE_PX = 2
 _WINDOW_CAPTURE_TOLERANCE_PX = 2
+_NARROW_VIEWPORT_SIZE: tuple[int, int] = (1024, 720)
+_LOOP_IN_S = 4.0
+_LOOP_OUT_S = 11.0
+_SHOWCASE_NOTE_MARKDOWN = (
+    "### WOT Pull Notes\n"
+    "- Steady idle before 3.0 s\n"
+    "- Clean pull from 4.0 s to 11.0 s\n"
+    "- [x] Verify AFR target\n"
+    "- [ ] Compare spark curve"
+)
 _XDPYINFO_DIMENSIONS_RE = re.compile(r"dimensions:\s+(\d+)x(\d+)\s+pixels")
 
 
@@ -167,6 +179,393 @@ def _ensure_channels_dock_open(client: BridgeClient) -> None:
     client.process_events(rounds=4, delay_ms=600)
 
 
+def _ensure_channels_dock_closed(client: BridgeClient) -> None:
+    state = client.get_state()
+    channels_state = state.get("dock_states", {}).get("channels")
+    if isinstance(channels_state, dict) and bool(channels_state.get("visible")):
+        client.click({"ui_id": "dock.rail_tab.channels"})
+        client.wait_for_state(
+            lambda s: not bool(s.get("dock_states", {}).get("channels", {}).get("visible")),
+            description="channels dock closed",
+        )
+    client.clear_focus()
+    client.process_events(rounds=3, delay_ms=200)
+
+
+def _find_action_in_tree(node: Any, ui_id: str) -> dict[str, Any] | None:
+    if isinstance(node, dict):
+        actions = node.get("actions")
+        if isinstance(actions, list):
+            for action in actions:
+                if isinstance(action, dict) and action.get("ui_id") == ui_id:
+                    return action
+        for value in node.values():
+            found = _find_action_in_tree(value, ui_id)
+            if found is not None:
+                return found
+    elif isinstance(node, list):
+        for item in node:
+            found = _find_action_in_tree(item, ui_id)
+            if found is not None:
+                return found
+    return None
+
+
+def _wait_for_action_checked(
+    client: BridgeClient,
+    ui_id: str,
+    *,
+    checked: bool = True,
+    timeout_s: float = 5.0,
+) -> None:
+    deadline = time.monotonic() + timeout_s
+    while True:
+        action = _find_action_in_tree(client.dump_tree(include_actions=True), ui_id)
+        if action is not None and bool(action.get("checked")) is checked:
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"Timed out after {timeout_s:.1f}s waiting for action {ui_id!r} "
+                f"checked={checked!r}; last_action={action!r}"
+            )
+        time.sleep(0.05)
+
+
+def _select_tab_if_present(mcp: Any, tab_id: str) -> None:
+    state = _parse_mcp_json(mcp.call_tool("get_dashboard_state", {"section": "workspace"}))
+    workspace = state.get("workspace")
+    tabs = workspace.get("tabs") if isinstance(workspace, dict) else None
+    if isinstance(tabs, list) and any(isinstance(t, dict) and t.get("id") == tab_id for t in tabs):
+        _parse_mcp_json(mcp.call_tool("manage_tabs", {"action": "select", "tab_id": tab_id}))
+
+
+def _reset_docks_cleanly(client: BridgeClient) -> None:
+    client.trigger_action(ui_id="menu.view.reset_docks")
+    client.wait_for_state(
+        lambda s: (
+            s.get("dock_states", {}).get("channels", {}).get("side") == "left"
+            and not bool(s.get("dock_states", {}).get("channels", {}).get("pinned"))
+            and not bool(s.get("dock_states", {}).get("channels", {}).get("visible"))
+            and (
+                "agent_chat" not in s.get("dock_states", {})
+                or (
+                    s.get("dock_states", {}).get("agent_chat", {}).get("side") == "left"
+                    and not bool(s.get("dock_states", {}).get("agent_chat", {}).get("pinned"))
+                    and not bool(s.get("dock_states", {}).get("agent_chat", {}).get("visible"))
+                )
+            )
+        ),
+        description="docks reset to defaults",
+    )
+    client.clear_focus()
+    client.process_events(rounds=3, delay_ms=200)
+
+
+def _dismiss_all_toasts(client: BridgeClient, *, max_clicks: int = 12) -> None:
+    for _ in range(max_clicks):
+        res = client.query({"ui_id": "toast.close", "visible_only": True}, limit=1)
+        matches = res.get("matches")
+        if not isinstance(matches, list) or not matches:
+            break
+        try:
+            client.click({"ui_id": "toast.close", "visible_only": True, "index": 0})
+        except BridgeError:
+            # Toast auto-expired between query() and click().
+            continue
+        client.process_events(rounds=1, delay_ms=20)
+    client.clear_focus()
+    client.process_events(rounds=2, delay_ms=50)
+
+
+def _set_health_row_expanded(client: BridgeClient, *, expanded: bool) -> None:
+    info = client.get_widget_info({"ui_id": "status.health_row", "visible_only": False})
+    if bool(info.get("visible")) is not expanded:
+        client.click({"ui_id": "status.health_toggle"})
+    deadline = time.monotonic() + 5.0
+    while True:
+        cur = client.get_widget_info({"ui_id": "status.health_row", "visible_only": False})
+        if expanded:
+            geom_h = int(cur.get("geometry", {}).get("h", 0))
+            if bool(cur.get("visible")) and bool(str(cur.get("text", "")).strip()) and geom_h > 0:
+                break
+        elif not bool(cur.get("visible")):
+            break
+        if time.monotonic() >= deadline:
+            state_label = "expand with populated text" if expanded else "collapse"
+            raise TimeoutError(
+                f"Timed out waiting for status.health_row to {state_label}; last={cur!r}"
+            )
+        time.sleep(0.05)
+    client.clear_focus()
+    client.process_events(rounds=4, delay_ms=250)
+
+
+def _build_showcase_widget_ops() -> list[dict[str, Any]]:
+    return [
+        {
+            "action": "add",
+            "type": "plot",
+            "title": "Telemetry & Loop",
+            "ids": ["engine_rpm", "throttle_pct", "afr"],
+            "x": 0,
+            "y": 0,
+            "w": 16,
+            "h": 11,
+            "options": {
+                "yMode": "dual",
+                "windowSeconds": 15.0,
+                "panes": [["engine_rpm", "throttle_pct"], ["afr"]],
+            },
+        },
+        {
+            "action": "add",
+            "type": "note",
+            "title": "Session Notes",
+            "ids": [],
+            "x": 16,
+            "y": 0,
+            "w": 12,
+            "h": 11,
+            "options": {"markdown": _SHOWCASE_NOTE_MARKDOWN},
+        },
+        {
+            "action": "add",
+            "type": "bars",
+            "title": "Trim & Supply Bars",
+            "ids": ["stft_pct", "ltft_pct", "throttle_pct", "engine_load_pct"],
+            "x": 0,
+            "y": 11,
+            "w": 9,
+            "h": 10,
+            "options": {"orientation": "vertical", "scaleMode": "per-channel"},
+        },
+        {
+            "action": "add",
+            "type": "table",
+            "title": "Channel Stats",
+            "ids": [
+                "engine_rpm",
+                "vehicle_speed_kmh",
+                "afr",
+                "coolant_temp_c",
+                "battery_v",
+            ],
+            "x": 9,
+            "y": 11,
+            "w": 12,
+            "h": 10,
+            "options": {"extrema": True, "mean": True, "history": True},
+        },
+        {
+            "action": "add",
+            "type": "timers",
+            "title": "Accel Timers",
+            "ids": ["vehicle_speed_kmh"],
+            "x": 21,
+            "y": 11,
+            "w": 7,
+            "h": 10,
+            "options": {
+                "ranges": [
+                    {"from": 0, "to": 100},
+                    {"from": 60, "to": 120},
+                    {"from": 100, "to": 150},
+                ]
+            },
+        },
+    ]
+
+
+def _capture_extended_1x_scenes(
+    *,
+    session: StudioSession,
+    profile: VisualProfile,
+    visual_mode: str,
+    goldens_dir: Path,
+    report_dir: Path,
+    visual_always_report: bool,
+    recorded_entries: list[VisualReportEntry],
+    failures: list[str],
+) -> None:
+    client = session.client
+    mcp = session.mcp_http()
+    mcp.initialize()
+
+    def _eval(
+        scene: str,
+        locator: dict[str, Any] | None = None,
+        *,
+        expected_size: tuple[int, int] | None = None,
+        collect_masks: bool = True,
+    ) -> None:
+        if locator is None:
+            _dismiss_all_toasts(client)
+        _evaluate_scene(
+            client=client,
+            profile=profile,
+            scene=scene,
+            locator=locator,
+            visual_mode=visual_mode,
+            goldens_dir=goldens_dir,
+            report_dir=report_dir,
+            visual_always_report=visual_always_report,
+            recorded_entries=recorded_entries,
+            failures=failures,
+            expected_size=expected_size,
+            collect_masks=collect_masks,
+        )
+
+    _ensure_channels_dock_closed(client)
+
+    # 1. SettingsDialog (Appearance page).
+    client.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
+    try:
+        client.wait_for_modal(ui_id="dialog.settings")
+        client.select_list_item({"ui_id": "dialog.settings.nav"}, text="Appearance")
+        client.wait_for({"ui_id": "dialog.settings.dark_radio", "visible_only": True})
+        client.clear_focus()
+        client.process_events(rounds=4, delay_ms=300)
+        _eval("settings_dialog_appearance", _SETTINGS_DIALOG_LOCATOR, collect_masks=False)
+    finally:
+        modal = client.get_state().get("active_modal")
+        if isinstance(modal, dict) and modal.get("ui_id") == "dialog.settings":
+            client.click({"ui_id": "dialog.settings.cancel_btn"})
+            client.wait_for_no_modal()
+        client.clear_focus()
+        client.process_events(rounds=3, delay_ms=200)
+
+    # 2. Empty tab state ("Add Widget..." banner).
+    empty_tab_id = str(
+        _parse_mcp_json(mcp.call_tool("manage_tabs", {"action": "create", "name": "Empty Tab"}))[
+            "tab_id"
+        ]
+    )
+    try:
+        client.wait_for({"ui_id": "workspace.empty_tab.banner", "visible_only": True})
+        client.wait_for({"ui_id": "workspace.empty_tab.add_btn", "visible_only": True})
+        client.clear_focus()
+        client.process_events(rounds=4, delay_ms=250)
+        _eval("empty_tab_state", None)
+    finally:
+        _parse_mcp_json(mcp.call_tool("manage_tabs", {"action": "delete", "tab_id": empty_tab_id}))
+        _select_tab_if_present(mcp, "tab-visual")
+        client.clear_focus()
+        client.process_events(rounds=3, delay_ms=200)
+
+    # 3. Footer health row expanded.
+    try:
+        _set_health_row_expanded(client, expanded=True)
+        _eval("footer_health_expanded", None)
+    finally:
+        _set_health_row_expanded(client, expanded=False)
+
+    # 4. Left channels dock + right agent_chat dock pinned simultaneously.
+    try:
+        client.wait_for_state(
+            lambda s: bool(s.get("agent_plugin_ready")),
+            timeout=15.0,
+            description="agent plugin ready",
+        )
+        _ensure_channels_dock_open(client)
+        if not bool(client.get_state().get("dock_states", {}).get("channels", {}).get("pinned")):
+            client.click({"ui_id": "dock.panel.left.pin"})
+            client.wait_for_state(
+                lambda s: bool(s.get("dock_states", {}).get("channels", {}).get("pinned")),
+                description="channels dock pinned left",
+            )
+
+        agent_state = client.get_state().get("dock_states", {}).get("agent_chat", {})
+        if agent_state.get("side") != "right":
+            client.right_click({"ui_id": "dock.rail_tab.agent_chat"}, async_dispatch=True)
+            client.wait_for_state(
+                lambda s: s.get("active_popup") is not None,
+                description="agent_chat rail tab context menu",
+            )
+            client.trigger_action(text="Move to Right Sidebar")
+            client.wait_for_state(
+                lambda s: s.get("dock_states", {}).get("agent_chat", {}).get("side") == "right",
+                description="agent_chat moved to right sidebar",
+            )
+        if not bool(client.get_state().get("dock_states", {}).get("agent_chat", {}).get("visible")):
+            client.click({"ui_id": "dock.rail_tab.agent_chat"})
+            client.wait_for_state(
+                lambda s: bool(s.get("dock_states", {}).get("agent_chat", {}).get("visible")),
+                description="agent_chat dock visible on right",
+            )
+        if not bool(client.get_state().get("dock_states", {}).get("agent_chat", {}).get("pinned")):
+            client.click({"ui_id": "dock.panel.right.pin"})
+            client.wait_for_state(
+                lambda s: bool(s.get("dock_states", {}).get("agent_chat", {}).get("pinned")),
+                description="agent_chat dock pinned right",
+            )
+        client.wait_for({"ui_id": "dock.agent_chat.prompt_edit", "visible_only": True})
+        client.clear_focus()
+        client.process_events(rounds=5, delay_ms=450)
+        _eval("docks_pinned_both", None)
+    finally:
+        _reset_docks_cleanly(client)
+
+    # 5. Rich widget showcase tab (plot+loop, note, bars, table, timers).
+    rich_tab_id = str(
+        _parse_mcp_json(mcp.call_tool("manage_tabs", {"action": "create", "name": "Rich Widgets"}))[
+            "tab_id"
+        ]
+    )
+    try:
+        _parse_mcp_json(
+            mcp.call_tool(
+                "control_replay",
+                {
+                    "action": "set_loop",
+                    "enabled": True,
+                    "loop_in": _LOOP_IN_S,
+                    "loop_out": _LOOP_OUT_S,
+                    "seek_to_start": False,
+                },
+            )
+        )
+        _parse_mcp_json(mcp.call_tool("control_replay", {"action": "reset_accel"}))
+        _wait_for_paused_replay(mcp, target_s=VISUAL_SEEK_TIME_S)
+        batch_res = _parse_mcp_json(
+            mcp.call_tool(
+                "manage_widgets",
+                {
+                    "action": "batch",
+                    "tab_id": rich_tab_id,
+                    "operations": _build_showcase_widget_ops(),
+                },
+            )
+        )
+        results = batch_res.get("results")
+        assert isinstance(results, list) and len(results) == 5, f"Unexpected batch: {batch_res!r}"
+        for item in results:
+            client.wait_for({"ui_id": f"card.{item['widget_id']}", "visible_only": True})
+        client.clear_focus()
+        client.process_events(rounds=6, delay_ms=450)
+        _eval("widgets_rich_showcase", _CANVAS_LOCATOR)
+    finally:
+        _parse_mcp_json(mcp.call_tool("control_replay", {"action": "clear_loop"}))
+        _parse_mcp_json(mcp.call_tool("manage_tabs", {"action": "delete", "tab_id": rich_tab_id}))
+        _select_tab_if_present(mcp, "tab-visual")
+        client.clear_focus()
+        client.process_events(rounds=3, delay_ms=200)
+
+    # 6. Narrow viewport (1024x720) with icon-only toolbar.
+    try:
+        client.trigger_action(ui_id="menu.view.toolbar.icon_only")
+        _wait_for_action_checked(client, "menu.view.toolbar.icon_only", checked=True)
+        client.set_window_size(_NARROW_VIEWPORT_SIZE[0], _NARROW_VIEWPORT_SIZE[1], x=0, y=0)
+        client.clear_focus()
+        client.process_events(rounds=5, delay_ms=350)
+        _eval("narrow_viewport_icon_only", None, expected_size=_NARROW_VIEWPORT_SIZE)
+    finally:
+        client.trigger_action(ui_id="menu.view.toolbar.icon_text")
+        _wait_for_action_checked(client, "menu.view.toolbar.icon_text", checked=True)
+        client.set_window_size(profile.window_width, profile.window_height, x=0, y=0)
+        client.clear_focus()
+        client.process_events(rounds=3, delay_ms=200)
+
+
 def _collect_dynamic_masks(
     client: BridgeClient,
     root_locator: dict[str, Any],
@@ -215,6 +614,7 @@ def _check_dimensions(
     dpr: float,
     *,
     visual_mode: str,
+    expected_size: tuple[int, int] | None = None,
 ) -> tuple[tuple[int, int], list[str]]:
     target_locator = _WINDOW_ROOT_LOCATOR if locator is None else locator
     geom = client.get_widget_info(target_locator)["geometry"]
@@ -223,27 +623,32 @@ def _check_dimensions(
     errors: list[str] = []
 
     if locator is None:
+        exp_logical_w, exp_logical_h = (
+            (profile.window_width, profile.window_height)
+            if expected_size is None
+            else expected_size
+        )
         if visual_mode in ("compare", "update"):
             tol_w = _STRICT_WINDOW_SIZE_TOLERANCE_PX
             tol_h = _STRICT_WINDOW_SIZE_TOLERANCE_PX
         else:
             tol_w = max(
                 _STRICT_WINDOW_SIZE_TOLERANCE_PX,
-                round(profile.window_width * _FULL_WINDOW_SIZE_TOLERANCE_FRAC),
+                round(exp_logical_w * _FULL_WINDOW_SIZE_TOLERANCE_FRAC),
             )
             tol_h = max(
                 _STRICT_WINDOW_SIZE_TOLERANCE_PX,
-                round(profile.window_height * _FULL_WINDOW_SIZE_TOLERANCE_FRAC),
+                round(exp_logical_h * _FULL_WINDOW_SIZE_TOLERANCE_FRAC),
             )
-        if abs(logical_w - profile.window_width) > tol_w:
+        if abs(logical_w - exp_logical_w) > tol_w:
             errors.append(
                 f"{profile.name}/{scene}: logical width {logical_w} outside expected "
-                f"{profile.window_width} +/- {tol_w} (mode={visual_mode})"
+                f"{exp_logical_w} +/- {tol_w} (mode={visual_mode})"
             )
-        if abs(logical_h - profile.window_height) > tol_h:
+        if abs(logical_h - exp_logical_h) > tol_h:
             errors.append(
                 f"{profile.name}/{scene}: logical height {logical_h} outside expected "
-                f"{profile.window_height} +/- {tol_h} (mode={visual_mode})"
+                f"{exp_logical_h} +/- {tol_h} (mode={visual_mode})"
             )
 
     expected_w = round(logical_w * dpr)
@@ -314,6 +719,8 @@ def _evaluate_scene(
     visual_always_report: bool,
     recorded_entries: list[VisualReportEntry],
     failures: list[str] | None = None,
+    expected_size: tuple[int, int] | None = None,
+    collect_masks: bool = True,
 ) -> tuple[Any, Image.Image, list[MaskRect], float]:
     png_bytes, shot = _capture_png(client, locator=locator)
     dpr = float(shot.get("dpr") or 1.0)
@@ -327,6 +734,7 @@ def _evaluate_scene(
         locator,
         dpr,
         visual_mode=visual_mode,
+        expected_size=expected_size,
     )
     stats = analyze_render_sanity(actual_img)
     if stats.non_uniform is not True:
@@ -337,7 +745,7 @@ def _evaluate_scene(
         )
 
     root_locator = _WINDOW_ROOT_LOCATOR if locator is None else locator
-    masks = _collect_dynamic_masks(client, root_locator, dpr)
+    masks = _collect_dynamic_masks(client, root_locator, dpr) if collect_masks else []
     if precheck_errors:
         msg = "; ".join(precheck_errors)
         entry = VisualReportEntry(
@@ -580,6 +988,16 @@ def test_visual_dark_1x_and_day_1x_baselines(
                 recorded_entries=recorded_entries,
                 failures=failures,
             )
+            _capture_extended_1x_scenes(
+                session=session,
+                profile=profile,
+                visual_mode=visual_mode,
+                goldens_dir=visual_goldens_dir,
+                report_dir=visual_report_dir,
+                visual_always_report=visual_always_report,
+                recorded_entries=recorded_entries,
+                failures=failures,
+            )
             if profile_name == "dark_1x":
                 session.stop(force=True)
 
@@ -678,6 +1096,19 @@ def test_visual_dark_2x_hidpi(
             recorded_entries=recorded_entries,
             failures=failures,
         )
+        _ensure_channels_dock_open(session.client)
+        _evaluate_scene(
+            client=session.client,
+            profile=profile,
+            scene="channels_dock_open",
+            locator=None,
+            visual_mode=visual_mode,
+            goldens_dir=visual_goldens_dir,
+            report_dir=visual_report_dir,
+            visual_always_report=visual_always_report,
+            recorded_entries=recorded_entries,
+            failures=failures,
+        )
         assert not failures, "\n".join(failures)
     finally:
         _flush_index_report(visual_report_dir, recorded_entries)
@@ -744,6 +1175,19 @@ def test_visual_ui_scale_125(
             profile=scaled_profile,
             scene="workspace_canvas",
             locator=_CANVAS_LOCATOR,
+            visual_mode=visual_mode,
+            goldens_dir=visual_goldens_dir,
+            report_dir=visual_report_dir,
+            visual_always_report=visual_always_report,
+            recorded_entries=recorded_entries,
+            failures=failures,
+        )
+        _ensure_channels_dock_open(scaled_session.client)
+        _evaluate_scene(
+            client=scaled_session.client,
+            profile=scaled_profile,
+            scene="channels_dock_open",
+            locator=None,
             visual_mode=visual_mode,
             goldens_dir=visual_goldens_dir,
             report_dir=visual_report_dir,

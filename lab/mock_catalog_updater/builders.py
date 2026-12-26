@@ -640,3 +640,34 @@ def build_macos_app_zip_updater_scenario(  # noqa: PLR0913
     scenario["bundle_id"] = bundle_id
     scenario["executable_name"] = executable_name
     return scenario
+
+
+from ._scenarios import (  # noqa: E402
+    build_broken_plugin_zip,
+    build_incompatible_catalog_entry,
+    build_incompatible_catalog_scenario,
+    build_invalid_plugin_zip,
+    build_long_notes_updater_scenario,
+    build_long_release_notes_markdown,
+    build_multi_release_catalog_scenario,
+    build_multi_release_updater_scenario,
+)
+
+__all__ = [
+    "build_broken_plugin_zip",
+    "build_catalog_scenario",
+    "build_dummy_macos_app_bundle",
+    "build_incompatible_catalog_entry",
+    "build_incompatible_catalog_scenario",
+    "build_invalid_plugin_zip",
+    "build_long_notes_updater_scenario",
+    "build_long_release_notes_markdown",
+    "build_macos_app_zip_updater_scenario",
+    "build_multi_release_catalog_scenario",
+    "build_multi_release_updater_scenario",
+    "build_sample_plugin_zip",
+    "build_sha256sums_text",
+    "build_updater_scenario",
+    "install_sample_plugin_dir",
+    "write_mock_services_config",
+]
