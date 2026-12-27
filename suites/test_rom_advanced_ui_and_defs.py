@@ -571,12 +571,14 @@ def test_live_tuning_popover_enable_edit_unmap_verify_diverge_and_actions(
                 description="ECU RAM reverted after disable choice",
             )
 
-            # Disarmed popover exposes Enable Live Edit, Reconnect Sync, and Commit Changes.
+            # Disarmed popover with no active ECU RAM state exposes only Enable Live Edit
+            # and Reconnect Sync, hiding active-only RAM actions.
             _open_live_popover(client)
             off_btns = _popup_button_texts(client)
             assert "Enable Live Edit" in off_btns
             assert "Reconnect Sync" in off_btns
-            assert "Commit Changes to Flash..." in off_btns
+            assert "Revert RAM to Flash" not in off_btns
+            assert "Commit Changes to Flash..." not in off_btns
 
             # Re-enable and verify the "Keep changes active in RAM" disable option as well.
             client.click(
@@ -597,7 +599,13 @@ def test_live_tuning_popover_enable_edit_unmap_verify_diverge_and_actions(
             client.wait_for_no_modal()
             _wait_for_toast(session, "Live Edit disabled")
 
+            # RAM-active disarmed popover exposes Revert RAM to Flash and Commit Changes.
             _open_live_popover(client)
+            keep_ram_btns = _popup_button_texts(client)
+            assert "Enable Live Edit" in keep_ram_btns
+            assert "Reconnect Sync" in keep_ram_btns
+            assert "Revert RAM to Flash" in keep_ram_btns
+            assert "Commit Changes to Flash..." in keep_ram_btns
             client.click({"class_name": "QPushButton", "text": "Reconnect Sync", "scope": "popup"})
             _wait_for_toast(session, "Discovered")
         finally:
