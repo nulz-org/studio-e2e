@@ -50,6 +50,31 @@ make docker-visual-update-goldens
 
 HTML diff reports are written to `artifacts/visual-report/` locally or `artifacts/visual-docker/visual-report/` in Docker. See [visual/goldens/README.md](visual/goldens/README.md) for baseline conventions and profiles.
 
+## Coverage
+
+<!-- COVERAGE_SUMMARY_START -->
+Latest measured snapshot (`nulz-org/studio@20afc61c0dad`, 2026-12-27):
+
+| Scope | Raw | Runtime-Only |
+| --- | ---: | ---: |
+| Studio Self (`unit + qt`) | 82.3% | 82.6% |
+| E2E Suites (`suites/`) | 73.3% | 74.3% |
+| E2E Plugins (`plugin_suites/`) | 39.1% | 39.7% |
+| E2E All (`e2e + plugins`) | 74.1% | 75.2% |
+| Total (`unit + qt + e2e + plugins`) | 87.3% | 87.6% |
+<!-- COVERAGE_SUMMARY_END -->
+
+See [docs/coverage.md](docs/coverage.md) for the full breakdown by subsystem and lowest-covered runtime modules.
+
+Collect and report multi-layer coverage locally without modifying any repository virtualenvs:
+
+```bash
+make coverage STUDIO_DIR=../studio VQ_DIR=../vq
+make coverage-report STUDIO_DIR=../studio
+```
+
+Nightly cross-platform coverage summaries (combining Linux, macOS, and Windows source runs) are published in the `E2E Nightly` workflow step summary and uploaded as the `e2e-coverage-report` artifact.
+
 ## CI Workflows
 
 Non-blocking cross-platform runs live in `.github/workflows/e2e-nightly.yml` (daily scheduled matrix) and `.github/workflows/e2e-on-demand.yml` (manual dispatch supporting source refs, packaged release tags via `--studio-bin`, platform toggles, and extra pytest arguments).

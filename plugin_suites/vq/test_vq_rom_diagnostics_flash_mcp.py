@@ -398,7 +398,10 @@ def _run_studio_python_json(
 ) -> dict[str, Any]:
     env = {key: val for key, val in os.environ.items() if not key.upper().startswith("NULZ_")}
     env["PYTHONUNBUFFERED"] = "1"
-    env["PYTHONPATH"] = os.pathsep.join((str(studio_dir), str(REPO_ROOT)))
+    existing_py = env.get("PYTHONPATH", "")
+    existing_parts = [p for p in existing_py.split(os.pathsep) if p] if existing_py else []
+    py_parts = list(dict.fromkeys([str(studio_dir), str(REPO_ROOT), *existing_parts]))
+    env["PYTHONPATH"] = os.pathsep.join(py_parts)
     proc = subprocess.run(
         [str(studio_python), "-c", script, *args],
         cwd=str(REPO_ROOT),

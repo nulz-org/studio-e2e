@@ -57,5 +57,6 @@ jobs:
           tests/test_virtual_lab_extended_unit.py
           tests/test_platform_stubs_unit.py
           tests/test_plugin_suites_unit.py
+          tests/test_measure_coverage_unit.py
           --studio-dir /nonexistent
           --studio-python /nonexistent

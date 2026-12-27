@@ -53,6 +53,11 @@ on:
         required: false
         type: string
         default: ""
+      collect_coverage:
+        description: "Collect cross-platform Python line coverage for nulz-org/studio (source runs only)"
+        required: false
+        type: boolean
+        default: false
       summary_title:
         description: "Markdown heading for the summary table"
         required: false
@@ -67,8 +72,30 @@ defaults:
     shell: bash
 
 jobs:
+  resolve-studio-sha:
+    name: Resolve nulz-org/studio SHA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      studio_sha: ${{ steps.resolve.outputs.studio_sha }}
+    steps:
+      - name: Resolve studio commit SHA
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STUDIO_TARGET_REF: ${{ inputs.studio_release_tag || inputs.studio_ref || 'master' }}
+        run: |
+          sha="$(gh api "repos/nulz-org/studio/commits/${STUDIO_TARGET_REF}" --jq '.sha')"
+          if [[ ! "${sha}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "error: failed to resolve studio ref '${STUDIO_TARGET_REF}' to a 40-char SHA (got '${sha}')" >&2
+            exit 1
+          fi
+          echo "Resolved nulz-org/studio@${STUDIO_TARGET_REF} -> ${sha}"
+          echo "studio_sha=${sha}" >> "${GITHUB_OUTPUT}"
+
   linux-e2e:
     name: Linux Xvfb/XCB E2E
+    needs: [resolve-studio-sha]
     if: ${{ inputs.run_linux }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -82,7 +109,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: nulz-org/studio
-          ref: ${{ inputs.studio_release_tag || inputs.studio_ref || 'master' }}
+          ref: ${{ needs.resolve-studio-sha.outputs.studio_sha }}
           path: studio
           persist-credentials: false
       - name: Setup uv
@@ -182,10 +209,14 @@ jobs:
         working-directory: studio-e2e
         env:
           PYTEST_ARGS: ${{ inputs.pytest_args }}
+          COLLECT_COVERAGE: ${{ inputs.collect_coverage }}
+          RELEASE_TAG: ${{ inputs.studio_release_tag }}
         run: |
           mkdir -p artifacts
           extra_args=()
+          cov_extra=()
           if [[ -n "${PYTEST_ARGS}" ]]; then
+            cov_extra=("--extra-pytest-args=${PYTEST_ARGS}")
             while IFS= read -r -d '' arg; do
               extra_args+=("${arg}")
             done < <(uv run --no-project python -c 'import os, shlex, sys; [sys.stdout.buffer.write(a.encode() + b"\0") for a in shlex.split(os.environ["PYTEST_ARGS"])]')
@@ -207,16 +238,37 @@ jobs:
           done
           "$@"
           EOF
-          xvfb-run -a -s "-screen 0 1600x1000x24" bash "${RUNNER_TEMP}/run-xvfb.sh" \
-            uv run --frozen pytest -ra tests suites \
-            --studio-dir ../studio \
-            --studio-python ../studio/tmp/qt-test-env/bin/python \
-            --qpa-platform xcb \
-            --artifacts-dir artifacts \
-            --visual-mode sanity \
-            -m "not visual_hidpi and not windows_ui" \
-            --junitxml=artifacts/junit-linux.xml \
-            ${extra_args[@]+"${extra_args[@]}"}
+          if [[ "${COLLECT_COVERAGE}" == "true" && -z "${RELEASE_TAG}" ]]; then
+            xvfb-run -a -s "-screen 0 1600x1000x24" bash "${RUNNER_TEMP}/run-xvfb.sh" \
+              uv run --frozen python scripts/measure_coverage.py collect \
+              --layer e2e \
+              --label linux-e2e \
+              --studio-dir ../studio \
+              --studio-python ../studio/tmp/qt-test-env/bin/python \
+              --qpa-platform xcb \
+              --out coverage-out \
+              --pytest-targets tests suites \
+              --pytest-arg=-ra \
+              --pytest-arg=--artifacts-dir \
+              --pytest-arg=artifacts \
+              --pytest-arg=--visual-mode \
+              --pytest-arg=sanity \
+              --pytest-arg=-m \
+              --pytest-arg="not visual_hidpi and not windows_ui" \
+              --pytest-arg=--junitxml=artifacts/junit-linux.xml \
+              ${cov_extra[@]+"${cov_extra[@]}"}
+          else
+            xvfb-run -a -s "-screen 0 1600x1000x24" bash "${RUNNER_TEMP}/run-xvfb.sh" \
+              uv run --frozen pytest -ra tests suites \
+              --studio-dir ../studio \
+              --studio-python ../studio/tmp/qt-test-env/bin/python \
+              --qpa-platform xcb \
+              --artifacts-dir artifacts \
+              --visual-mode sanity \
+              -m "not visual_hidpi and not windows_ui" \
+              --junitxml=artifacts/junit-linux.xml \
+              ${extra_args[@]+"${extra_args[@]}"}
+          fi
       - name: Upload Linux E2E artifacts
         if: always()
         uses: actions/upload-artifact@v7
@@ -224,9 +276,99 @@ jobs:
           name: e2e-linux-artifacts
           path: studio-e2e/artifacts
           if-no-files-found: ignore
+      - name: Upload Linux coverage artifact
+        if: ${{ always() && inputs.collect_coverage && inputs.studio_release_tag == '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-coverage-linux
+          path: studio-e2e/coverage-out
+          if-no-files-found: ignore
+
+  studio-self-coverage:
+    name: Studio unit & Qt coverage
+    needs: [resolve-studio-sha]
+    if: ${{ inputs.collect_coverage && inputs.studio_release_tag == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout studio-e2e
+        uses: actions/checkout@v7
+        with:
+          path: studio-e2e
+          persist-credentials: false
+      - name: Checkout nulz-org/studio
+        uses: actions/checkout@v7
+        with:
+          repository: nulz-org/studio
+          ref: ${{ needs.resolve-studio-sha.outputs.studio_sha }}
+          path: studio
+          persist-credentials: false
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: true
+          cache-dependency-glob: studio-e2e/uv.lock
+      - name: Install headless Qt system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libdbus-1-3 \
+            libegl1 \
+            libfontconfig1 \
+            libgl1 \
+            libglib2.0-0t64 \
+            libxkbcommon0
+      - name: Create locked studio Qt test environment
+        run: |
+          uv venv --no-config --python 3.11 studio/tmp/qt-test-env
+          uv pip install --no-config --python studio/tmp/qt-test-env/bin/python \
+            --require-hashes --no-deps --only-binary :all: \
+            -r studio/nulz/requirements-qt-test-linux.lock
+          if [[ -d studio/packages/nulz-studio-sdk ]]; then
+            uv pip install --no-config --python studio/tmp/qt-test-env/bin/python \
+              --no-deps ./studio/packages/nulz-studio-sdk
+          fi
+          uv pip install --no-config --python studio/tmp/qt-test-env/bin/python "pytest>=8.3,<9"
+          uv pip check --no-config --python studio/tmp/qt-test-env/bin/python
+      - name: Sync locked studio environment
+        working-directory: studio
+        run: uv sync --frozen
+      - name: Sync locked studio-e2e environment
+        id: self_setup
+        working-directory: studio-e2e
+        run: uv sync --frozen
+      - name: Collect studio unit coverage
+        working-directory: studio-e2e
+        run: |
+          uv run --frozen python scripts/measure_coverage.py collect \
+            --layer unit \
+            --label linux-unit \
+            --studio-dir ../studio \
+            --out coverage-out
+      - name: Collect studio Qt coverage
+        if: ${{ always() && !cancelled() && steps.self_setup.outcome == 'success' }}
+        working-directory: studio-e2e
+        run: |
+          uv run --frozen python scripts/measure_coverage.py collect \
+            --layer qt \
+            --label linux-qt \
+            --studio-dir ../studio \
+            --studio-python ../studio/tmp/qt-test-env/bin/python \
+            --qpa-platform offscreen \
+            --out coverage-out
+      - name: Upload studio self coverage artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-coverage-studio-self
+          path: studio-e2e/coverage-out
+          if-no-files-found: ignore
 
   linux-visual-docker:
     name: Linux Docker visual suite
+    needs: [resolve-studio-sha]
     if: ${{ inputs.run_visual_docker }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -240,7 +382,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: nulz-org/studio
-          ref: ${{ inputs.studio_release_tag || inputs.studio_ref || 'master' }}
+          ref: ${{ needs.resolve-studio-sha.outputs.studio_sha }}
           path: studio
           persist-credentials: false
       - name: Build pinned Docker visual image
@@ -273,6 +415,7 @@ jobs:
 
   macos-e2e:
     name: macOS E2E
+    needs: [resolve-studio-sha]
     if: ${{ inputs.run_macos }}
     runs-on: ${{ (inputs.macos_runner == 'macos-15' || inputs.macos_runner == 'macos-26') && inputs.macos_runner || 'macos-26' }}
     timeout-minutes: 45
@@ -287,7 +430,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: nulz-org/studio
-          ref: ${{ inputs.studio_ref || 'master' }}
+          ref: ${{ needs.resolve-studio-sha.outputs.studio_sha }}
           path: studio
           persist-credentials: false
       - name: Setup uv
@@ -360,48 +503,87 @@ jobs:
           PYTEST_ARGS: ${{ inputs.pytest_args }}
           RELEASE_TAG: ${{ inputs.studio_release_tag }}
           RUN_PLUGIN_SUITES: ${{ inputs.run_plugin_suites }}
+          COLLECT_COVERAGE: ${{ inputs.collect_coverage }}
         run: |
           mkdir -p artifacts
           extra_args=()
+          cov_extra=()
           if [[ -n "${PYTEST_ARGS}" ]]; then
+            cov_extra=("--extra-pytest-args=${PYTEST_ARGS}")
             while IFS= read -r -d '' arg; do
               extra_args+=("${arg}")
             done < <(uv run --no-project python -c 'import os, shlex, sys; [sys.stdout.buffer.write(a.encode() + b"\0") for a in shlex.split(os.environ["PYTEST_ARGS"])]')
           fi
-          if [[ -n "${RELEASE_TAG}" ]]; then
-            target_args=(suites --studio-bin "${STUDIO_BIN}")
-            plugin_target_args=(--studio-bin "${STUDIO_BIN}")
-          else
-            target_args=(
-              tests suites
-              --studio-dir ../studio
-              --studio-python ../studio/tmp/qt-test-env/bin/python
-            )
-            plugin_target_args=(
-              --studio-dir ../studio
-              --studio-python ../studio/tmp/qt-test-env/bin/python
-            )
-          fi
           status_main=0
-          uv run --frozen pytest -ra \
-            "${target_args[@]}" \
-            --qpa-platform offscreen \
-            --visual-mode sanity \
-            --artifacts-dir artifacts \
-            -m "not xvfb_xdotool and not visual_hidpi and not windows_ui" \
-            --junitxml=artifacts/junit-macos.xml \
-            ${extra_args[@]+"${extra_args[@]}"} || status_main=$?
           status_plugins=0
           ran_plugins=0
-          if [[ "${RUN_PLUGIN_SUITES}" == "true" ]]; then
-            ran_plugins=1
-            uv run --frozen pytest -ra plugin_suites \
-              "${plugin_target_args[@]}" \
-              --vq-dir ../vq \
+          if [[ "${COLLECT_COVERAGE}" == "true" && -z "${RELEASE_TAG}" ]]; then
+            uv run --frozen python scripts/measure_coverage.py collect \
+              --layer e2e \
+              --label macos-e2e \
+              --studio-dir ../studio \
+              --studio-python ../studio/tmp/qt-test-env/bin/python \
               --qpa-platform offscreen \
+              --out coverage-out \
+              --pytest-targets tests suites \
+              --pytest-arg=-ra \
+              --pytest-arg=--visual-mode \
+              --pytest-arg=sanity \
+              --pytest-arg=--artifacts-dir \
+              --pytest-arg=artifacts \
+              --pytest-arg=-m \
+              --pytest-arg="not xvfb_xdotool and not visual_hidpi and not windows_ui" \
+              --pytest-arg=--junitxml=artifacts/junit-macos.xml \
+              ${cov_extra[@]+"${cov_extra[@]}"} || status_main=$?
+            if [[ "${RUN_PLUGIN_SUITES}" == "true" ]]; then
+              ran_plugins=1
+              uv run --frozen python scripts/measure_coverage.py collect \
+                --layer plugins \
+                --label macos-plugins \
+                --studio-dir ../studio \
+                --studio-python ../studio/tmp/qt-test-env/bin/python \
+                --vq-dir ../vq \
+                --qpa-platform offscreen \
+                --out coverage-out \
+                --pytest-arg=-ra \
+                --pytest-arg=--artifacts-dir \
+                --pytest-arg=artifacts \
+                --pytest-arg=--junitxml=artifacts/junit-macos-plugins.xml \
+                ${cov_extra[@]+"${cov_extra[@]}"} || status_plugins=$?
+            fi
+          else
+            if [[ -n "${RELEASE_TAG}" ]]; then
+              target_args=(suites --studio-bin "${STUDIO_BIN}")
+              plugin_target_args=(--studio-bin "${STUDIO_BIN}")
+            else
+              target_args=(
+                tests suites
+                --studio-dir ../studio
+                --studio-python ../studio/tmp/qt-test-env/bin/python
+              )
+              plugin_target_args=(
+                --studio-dir ../studio
+                --studio-python ../studio/tmp/qt-test-env/bin/python
+              )
+            fi
+            uv run --frozen pytest -ra \
+              "${target_args[@]}" \
+              --qpa-platform offscreen \
+              --visual-mode sanity \
               --artifacts-dir artifacts \
-              --junitxml=artifacts/junit-macos-plugins.xml \
-              ${extra_args[@]+"${extra_args[@]}"} || status_plugins=$?
+              -m "not xvfb_xdotool and not visual_hidpi and not windows_ui" \
+              --junitxml=artifacts/junit-macos.xml \
+              ${extra_args[@]+"${extra_args[@]}"} || status_main=$?
+            if [[ "${RUN_PLUGIN_SUITES}" == "true" ]]; then
+              ran_plugins=1
+              uv run --frozen pytest -ra plugin_suites \
+                "${plugin_target_args[@]}" \
+                --vq-dir ../vq \
+                --qpa-platform offscreen \
+                --artifacts-dir artifacts \
+                --junitxml=artifacts/junit-macos-plugins.xml \
+                ${extra_args[@]+"${extra_args[@]}"} || status_plugins=$?
+            fi
           fi
           if [[ -n "${PYTEST_ARGS}" ]]; then
             if [[ "${status_main}" -eq 5 && ( "${ran_plugins}" -eq 0 || "${status_plugins}" -eq 5 ) ]]; then
@@ -428,9 +610,17 @@ jobs:
           name: e2e-macos-artifacts
           path: studio-e2e/artifacts
           if-no-files-found: ignore
+      - name: Upload macOS coverage artifact
+        if: ${{ always() && inputs.collect_coverage && inputs.studio_release_tag == '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-coverage-macos
+          path: studio-e2e/coverage-out
+          if-no-files-found: ignore
 
   windows-e2e:
     name: Windows E2E
+    needs: [resolve-studio-sha]
     if: ${{ inputs.run_windows }}
     runs-on: windows-2025
     timeout-minutes: 45
@@ -445,7 +635,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: nulz-org/studio
-          ref: ${{ inputs.studio_ref || 'master' }}
+          ref: ${{ needs.resolve-studio-sha.outputs.studio_sha }}
           path: studio
           persist-credentials: false
       - name: Setup uv
@@ -542,61 +732,115 @@ jobs:
           PYTEST_ARGS: ${{ inputs.pytest_args }}
           RELEASE_TAG: ${{ inputs.studio_release_tag }}
           RUN_PLUGIN_SUITES: ${{ inputs.run_plugin_suites }}
+          COLLECT_COVERAGE: ${{ inputs.collect_coverage }}
         run: |
           mkdir -p artifacts
           extra_args=()
+          cov_extra=()
           if [[ -n "${PYTEST_ARGS}" ]]; then
+            cov_extra=("--extra-pytest-args=${PYTEST_ARGS}")
             while IFS= read -r -d '' arg; do
               extra_args+=("${arg}")
             done < <(uv run --no-project python -c 'import os, shlex, sys; [sys.stdout.buffer.write(a.encode() + b"\0") for a in shlex.split(os.environ["PYTEST_ARGS"])]')
           fi
-          target_args=(
-            tests suites
-            --studio-dir ../studio
-            --studio-python ../studio/tmp/qt-test-env/Scripts/python.exe
-          )
-          ui_target_args=(
-            suites/test_windows_ui_sanity.py
-            --studio-dir ../studio
-            --studio-python ../studio/tmp/qt-test-env/Scripts/python.exe
-          )
-          plugin_target_args=(
-            --studio-dir ../studio
-            --studio-python ../studio/tmp/qt-test-env/Scripts/python.exe
-          )
-          if [[ -n "${RELEASE_TAG}" ]]; then
-            target_args=(suites --studio-bin "${STUDIO_BIN}")
-            ui_target_args=(suites/test_windows_ui_sanity.py --studio-bin "${STUDIO_BIN}")
-            plugin_target_args=(--studio-bin "${STUDIO_BIN}")
-          fi
           status_main=0
-          .venv/Scripts/python.exe -m pytest -ra \
-            "${target_args[@]}" \
-            --qpa-platform offscreen \
-            --visual-mode sanity \
-            --artifacts-dir artifacts \
-            -m "not xvfb_xdotool and not visual_hidpi and not windows_ui" \
-            --junitxml=artifacts/junit-windows.xml \
-            ${extra_args[@]+"${extra_args[@]}"} || status_main=$?
           status_ui=0
-          .venv/Scripts/python.exe -m pytest -ra \
-            "${ui_target_args[@]}" \
-            --qpa-platform windows \
-            --artifacts-dir artifacts \
-            -m windows_ui \
-            --junitxml=artifacts/junit-windows-ui.xml \
-            ${extra_args[@]+"${extra_args[@]}"} || status_ui=$?
           status_plugins=0
           ran_plugins=0
-          if [[ "${RUN_PLUGIN_SUITES}" == "true" ]]; then
-            ran_plugins=1
-            .venv/Scripts/python.exe -m pytest -ra plugin_suites \
-              "${plugin_target_args[@]}" \
-              --vq-dir ../vq \
+          if [[ "${COLLECT_COVERAGE}" == "true" && -z "${RELEASE_TAG}" ]]; then
+            .venv/Scripts/python.exe scripts/measure_coverage.py collect \
+              --layer e2e \
+              --label windows-e2e \
+              --studio-dir ../studio \
+              --studio-python ../studio/tmp/qt-test-env/Scripts/python.exe \
               --qpa-platform offscreen \
+              --out coverage-out \
+              --pytest-targets tests suites \
+              --pytest-arg=-ra \
+              --pytest-arg=--visual-mode \
+              --pytest-arg=sanity \
+              --pytest-arg=--artifacts-dir \
+              --pytest-arg=artifacts \
+              --pytest-arg=-m \
+              --pytest-arg="not xvfb_xdotool and not visual_hidpi and not windows_ui" \
+              --pytest-arg=--junitxml=artifacts/junit-windows.xml \
+              ${cov_extra[@]+"${cov_extra[@]}"} || status_main=$?
+            .venv/Scripts/python.exe scripts/measure_coverage.py collect \
+              --layer e2e \
+              --label windows-ui-e2e \
+              --studio-dir ../studio \
+              --studio-python ../studio/tmp/qt-test-env/Scripts/python.exe \
+              --qpa-platform windows \
+              --out coverage-out \
+              --pytest-targets suites/test_windows_ui_sanity.py \
+              --pytest-arg=-ra \
+              --pytest-arg=--artifacts-dir \
+              --pytest-arg=artifacts \
+              --pytest-arg=-m \
+              --pytest-arg=windows_ui \
+              --pytest-arg=--junitxml=artifacts/junit-windows-ui.xml \
+              ${cov_extra[@]+"${cov_extra[@]}"} || status_ui=$?
+            if [[ "${RUN_PLUGIN_SUITES}" == "true" ]]; then
+              ran_plugins=1
+              .venv/Scripts/python.exe scripts/measure_coverage.py collect \
+                --layer plugins \
+                --label windows-plugins \
+                --studio-dir ../studio \
+                --studio-python ../studio/tmp/qt-test-env/Scripts/python.exe \
+                --vq-dir ../vq \
+                --qpa-platform offscreen \
+                --out coverage-out \
+                --pytest-arg=-ra \
+                --pytest-arg=--artifacts-dir \
+                --pytest-arg=artifacts \
+                --pytest-arg=--junitxml=artifacts/junit-windows-plugins.xml \
+                ${cov_extra[@]+"${cov_extra[@]}"} || status_plugins=$?
+            fi
+          else
+            target_args=(
+              tests suites
+              --studio-dir ../studio
+              --studio-python ../studio/tmp/qt-test-env/Scripts/python.exe
+            )
+            ui_target_args=(
+              suites/test_windows_ui_sanity.py
+              --studio-dir ../studio
+              --studio-python ../studio/tmp/qt-test-env/Scripts/python.exe
+            )
+            plugin_target_args=(
+              --studio-dir ../studio
+              --studio-python ../studio/tmp/qt-test-env/Scripts/python.exe
+            )
+            if [[ -n "${RELEASE_TAG}" ]]; then
+              target_args=(suites --studio-bin "${STUDIO_BIN}")
+              ui_target_args=(suites/test_windows_ui_sanity.py --studio-bin "${STUDIO_BIN}")
+              plugin_target_args=(--studio-bin "${STUDIO_BIN}")
+            fi
+            .venv/Scripts/python.exe -m pytest -ra \
+              "${target_args[@]}" \
+              --qpa-platform offscreen \
+              --visual-mode sanity \
               --artifacts-dir artifacts \
-              --junitxml=artifacts/junit-windows-plugins.xml \
-              ${extra_args[@]+"${extra_args[@]}"} || status_plugins=$?
+              -m "not xvfb_xdotool and not visual_hidpi and not windows_ui" \
+              --junitxml=artifacts/junit-windows.xml \
+              ${extra_args[@]+"${extra_args[@]}"} || status_main=$?
+            .venv/Scripts/python.exe -m pytest -ra \
+              "${ui_target_args[@]}" \
+              --qpa-platform windows \
+              --artifacts-dir artifacts \
+              -m windows_ui \
+              --junitxml=artifacts/junit-windows-ui.xml \
+              ${extra_args[@]+"${extra_args[@]}"} || status_ui=$?
+            if [[ "${RUN_PLUGIN_SUITES}" == "true" ]]; then
+              ran_plugins=1
+              .venv/Scripts/python.exe -m pytest -ra plugin_suites \
+                "${plugin_target_args[@]}" \
+                --vq-dir ../vq \
+                --qpa-platform offscreen \
+                --artifacts-dir artifacts \
+                --junitxml=artifacts/junit-windows-plugins.xml \
+                ${extra_args[@]+"${extra_args[@]}"} || status_plugins=$?
+            fi
           fi
           if [[ -n "${PYTEST_ARGS}" ]]; then
             if [[ "${status_main}" -eq 5 && "${status_ui}" -eq 5 && ( "${ran_plugins}" -eq 0 || "${status_plugins}" -eq 5 ) ]]; then
@@ -642,9 +886,17 @@ jobs:
           name: e2e-windows-artifacts
           path: studio-e2e/artifacts
           if-no-files-found: ignore
+      - name: Upload Windows coverage artifact
+        if: ${{ always() && inputs.collect_coverage && inputs.studio_release_tag == '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-coverage-windows
+          path: studio-e2e/coverage-out
+          if-no-files-found: ignore
 
   plugin-suites-linux:
     name: Plugin conformance & VQ E2E
+    needs: [resolve-studio-sha]
     if: ${{ inputs.run_plugin_suites && inputs.studio_release_tag == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -658,7 +910,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: nulz-org/studio
-          ref: ${{ inputs.studio_release_tag || inputs.studio_ref || 'master' }}
+          ref: ${{ needs.resolve-studio-sha.outputs.studio_sha }}
           path: studio
           persist-credentials: false
       - name: Checkout nulz-org/vq
@@ -755,10 +1007,13 @@ jobs:
         working-directory: studio-e2e
         env:
           PYTEST_ARGS: ${{ inputs.pytest_args }}
+          COLLECT_COVERAGE: ${{ inputs.collect_coverage }}
         run: |
           mkdir -p artifacts
           extra_args=()
+          cov_extra=()
           if [[ -n "${PYTEST_ARGS}" ]]; then
+            cov_extra=("--extra-pytest-args=${PYTEST_ARGS}")
             while IFS= read -r -d '' arg; do
               extra_args+=("${arg}")
             done < <(uv run --no-project python -c 'import os, shlex, sys; [sys.stdout.buffer.write(a.encode() + b"\0") for a in shlex.split(os.environ["PYTEST_ARGS"])]')
@@ -781,15 +1036,32 @@ jobs:
           "$@"
           EOF
           status=0
-          xvfb-run -a -s "-screen 0 1600x1000x24" bash "${RUNNER_TEMP}/run-xvfb.sh" \
-            uv run --frozen pytest -ra plugin_suites \
-            --studio-dir ../studio \
-            --studio-python ../studio/tmp/qt-test-env/bin/python \
-            --vq-dir ../vq \
-            --qpa-platform xcb \
-            --artifacts-dir artifacts \
-            --junitxml=artifacts/junit-plugin-suites.xml \
-            ${extra_args[@]+"${extra_args[@]}"} || status=$?
+          if [[ "${COLLECT_COVERAGE}" == "true" ]]; then
+            xvfb-run -a -s "-screen 0 1600x1000x24" bash "${RUNNER_TEMP}/run-xvfb.sh" \
+              uv run --frozen python scripts/measure_coverage.py collect \
+              --layer plugins \
+              --label linux-plugins \
+              --studio-dir ../studio \
+              --studio-python ../studio/tmp/qt-test-env/bin/python \
+              --vq-dir ../vq \
+              --qpa-platform xcb \
+              --out coverage-out \
+              --pytest-arg=-ra \
+              --pytest-arg=--artifacts-dir \
+              --pytest-arg=artifacts \
+              --pytest-arg=--junitxml=artifacts/junit-plugin-suites.xml \
+              ${cov_extra[@]+"${cov_extra[@]}"} || status=$?
+          else
+            xvfb-run -a -s "-screen 0 1600x1000x24" bash "${RUNNER_TEMP}/run-xvfb.sh" \
+              uv run --frozen pytest -ra plugin_suites \
+              --studio-dir ../studio \
+              --studio-python ../studio/tmp/qt-test-env/bin/python \
+              --vq-dir ../vq \
+              --qpa-platform xcb \
+              --artifacts-dir artifacts \
+              --junitxml=artifacts/junit-plugin-suites.xml \
+              ${extra_args[@]+"${extra_args[@]}"} || status=$?
+          fi
           if [[ -n "${PYTEST_ARGS}" && "${status}" -eq 5 ]]; then
             status=0
           fi
@@ -801,16 +1073,31 @@ jobs:
           name: e2e-plugin-suites-artifacts
           path: studio-e2e/artifacts
           if-no-files-found: ignore
+      - name: Upload plugin suites coverage artifact
+        if: ${{ always() && inputs.collect_coverage }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-coverage-plugins
+          path: studio-e2e/coverage-out
+          if-no-files-found: ignore
 
   summary:
     name: E2E summary
-    needs: [linux-e2e, linux-visual-docker, macos-e2e, windows-e2e, plugin-suites-linux]
+    needs:
+      - resolve-studio-sha
+      - linux-e2e
+      - studio-self-coverage
+      - linux-visual-docker
+      - macos-e2e
+      - windows-e2e
+      - plugin-suites-linux
     if: always()
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     env:
       SUMMARY_TITLE: ${{ inputs.summary_title }}
       RESULT_LINUX: ${{ needs.linux-e2e.result }}
+      RESULT_STUDIO_SELF: ${{ needs.studio-self-coverage.result }}
       RESULT_VISUAL: ${{ needs.linux-visual-docker.result }}
       RESULT_MACOS: ${{ needs.macos-e2e.result }}
       RESULT_WINDOWS: ${{ needs.windows-e2e.result }}
@@ -824,8 +1111,64 @@ jobs:
             echo "| Job | Result |"
             echo "| --- | --- |"
             echo "| Linux Xvfb/XCB E2E | \`${RESULT_LINUX}\` |"
+            echo "| Studio unit & Qt coverage | \`${RESULT_STUDIO_SELF}\` |"
             echo "| Linux Docker visual suite | \`${RESULT_VISUAL}\` |"
             echo "| macOS E2E | \`${RESULT_MACOS}\` |"
             echo "| Windows E2E | \`${RESULT_WINDOWS}\` |"
             echo "| Plugin conformance & VQ E2E | \`${RESULT_PLUGINS}\` |"
           } >> "${GITHUB_STEP_SUMMARY}"
+      - name: Checkout studio-e2e for coverage report
+        if: ${{ inputs.collect_coverage && inputs.studio_release_tag == '' && needs.resolve-studio-sha.outputs.studio_sha != '' }}
+        uses: actions/checkout@v7
+        with:
+          path: studio-e2e
+          persist-credentials: false
+      - name: Checkout nulz-org/studio for coverage report
+        if: ${{ inputs.collect_coverage && inputs.studio_release_tag == '' && needs.resolve-studio-sha.outputs.studio_sha != '' }}
+        uses: actions/checkout@v7
+        with:
+          repository: nulz-org/studio
+          ref: ${{ needs.resolve-studio-sha.outputs.studio_sha }}
+          path: studio
+          persist-credentials: false
+      - name: Setup uv for coverage report
+        if: ${{ inputs.collect_coverage && inputs.studio_release_tag == '' && needs.resolve-studio-sha.outputs.studio_sha != '' }}
+        uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: true
+          cache-dependency-glob: studio-e2e/uv.lock
+      - name: Sync locked studio-e2e environment for coverage report
+        if: ${{ inputs.collect_coverage && inputs.studio_release_tag == '' && needs.resolve-studio-sha.outputs.studio_sha != '' }}
+        working-directory: studio-e2e
+        run: uv sync --frozen
+      - name: Download coverage artifacts
+        if: ${{ inputs.collect_coverage && inputs.studio_release_tag == '' && needs.resolve-studio-sha.outputs.studio_sha != '' }}
+        uses: actions/download-artifact@v8
+        with:
+          pattern: e2e-coverage-*
+          path: downloaded-coverage
+          merge-multiple: true
+      - name: Generate combined coverage report
+        if: ${{ inputs.collect_coverage && inputs.studio_release_tag == '' && needs.resolve-studio-sha.outputs.studio_sha != '' }}
+        working-directory: studio-e2e
+        run: |
+          found="$(find ../downloaded-coverage -type f -name '*.coverage' -print -quit 2>/dev/null || true)"
+          if [[ -n "${found}" ]]; then
+            uv run --frozen python scripts/measure_coverage.py report ../downloaded-coverage \
+              --studio-dir ../studio \
+              --markdown-out ../coverage-report/coverage.md \
+              --json-out ../coverage-report/coverage.json \
+              --html-dir ../coverage-report/html \
+              --github-step-summary
+          else
+            echo "No coverage artifacts collected; skipping coverage report."
+          fi
+      - name: Upload combined coverage report artifact
+        if: ${{ always() && inputs.collect_coverage && inputs.studio_release_tag == '' && needs.resolve-studio-sha.outputs.studio_sha != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-coverage-report
+          path: coverage-report
+          if-no-files-found: ignore
