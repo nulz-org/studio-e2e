@@ -1,4 +1,4 @@
-"""External opt-in Plugin API v1.0 test pack for VirtualECU integration."""
+"""External opt-in Plugin API v1.1 test pack for VirtualECU integration."""
 
 from __future__ import annotations
 

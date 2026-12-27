@@ -10,8 +10,6 @@ from nulz.rom.checksum_core import recalculate_checksums, verify_checksums
 from nulz_studio_sdk import (
     ChecksumError,
     ChecksumReport,
-    DiagnosticsExtensionProvider,
-    DiagnosticTargetSpec,
     LiveAllocationItem,
     LiveResourceUsage,
     LiveSyncState,
@@ -20,6 +18,11 @@ from nulz_studio_sdk import (
     LiveTuningStatus,
 )
 
+from ._diagnostics import (
+    E2EBcmDiagnosticsDelegate,
+    E2EDiagnosticsExtension,
+    E2ETcmDiagnosticsDelegate,
+)
 from ._flash_provider import (
     E2E_KNOWN_PREV_ROM_ID,
     E2E_KNOWN_SUPERSESSIONS,
@@ -28,6 +31,7 @@ from ._flash_provider import (
     E2E_SEED_KEY_XOR,
     E2EUdsFlashProvider,
 )
+from ._service_actions import E2EServiceActionProvider
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -45,10 +49,13 @@ __all__ = [
     "E2E_SEED_KEY_XOR",
     "LIVE_TUNING_RX_CAN_ID",
     "LIVE_TUNING_TX_CAN_ID",
+    "E2EBcmDiagnosticsDelegate",
     "E2EDiagnosticsExtension",
     "E2ELiveTuningManager",
     "E2ELiveTuningProvider",
+    "E2EServiceActionProvider",
     "E2ESynthChecksumProvider",
+    "E2ETcmDiagnosticsDelegate",
     "E2EUdsFlashProvider",
 ]
 
@@ -115,35 +122,6 @@ class E2ESynthChecksumProvider:
         if definition.checksum_layout is None:
             raise ChecksumError(f"{definition.rom_id.xmlid}: missing checksum_layout")
         return recalculate_checksums(image, definition.checksum_layout)
-
-
-class E2EDiagnosticsExtension(DiagnosticsExtensionProvider):
-    """DiagnosticsExtensionProvider exposing the VirtualECU UDS target and DTC descriptions."""
-
-    provider_id = "e2e.diagnostics"
-    display_name = "E2E Virtual ECU Diagnostics"
-
-    def dtc_descriptions(self) -> Mapping[str, str]:
-        return {
-            "P0300": "Random/Multiple Cylinder Misfire Detected (VirtualECU)",
-            "P0171": "System Too Lean Bank 1 (VirtualECU)",
-            "P0420": "Catalyst System Efficiency Below Threshold Bank 1 (VirtualECU)",
-        }
-
-    def diagnostic_targets(self) -> Sequence[DiagnosticTargetSpec]:
-        return (
-            DiagnosticTargetSpec(
-                target_id="e2e.uds.ecu",
-                name="E2E Virtual ECU (UDS)",
-                protocol_id="uds",
-                transport_hint="can",
-                protocol_options={"tx_id": 0x7E0, "rx_id": 0x7E8},
-                supports_clear=True,
-                supports_freeze_frame=True,
-                description="Out-of-process VirtualECU ISO 14229-1 UDS diagnostic target",
-                order=20,
-            ),
-        )
 
 
 class E2ELiveTuningManager:

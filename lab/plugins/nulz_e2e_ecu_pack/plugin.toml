@@ -2,8 +2,8 @@
 id = "nulz.e2e.ecu_pack"
 name = "nulz E2E Virtual ECU Pack"
 version = "0.1.0"
-api_version = "1.0"
+api_version = "1.1"
 entrypoint = "nulz_e2e_ecu_pack:E2EVirtualEcuPlugin"
 default_enabled = false
-capabilities = ["transport", "checksum", "diagnostics", "flash", "live_tuning", "rom_definition_source", "axis_binding"]
+capabilities = ["transport", "checksum", "diagnostics", "flash", "live_tuning", "rom_definition_source", "axis_binding", "service_action"]
 description = "Toolkit-free virtual ECU test pack for nulz studio E2E regression suites."

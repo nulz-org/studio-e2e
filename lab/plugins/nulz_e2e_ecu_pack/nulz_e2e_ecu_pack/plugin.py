@@ -1,12 +1,14 @@
-"""Plugin API v1.0 entrypoint for ``nulz.e2e.ecu_pack``."""
+"""Plugin API v1.1 entrypoint for ``nulz.e2e.ecu_pack``."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from nulz_studio_sdk import AxisBindingRule, PluginManifest
 
+from ._service_actions import E2EServiceActionProvider
 from .providers import (
     E2EDiagnosticsExtension,
     E2ELiveTuningProvider,
@@ -21,7 +23,7 @@ if TYPE_CHECKING:
 PLUGIN_ID = "nulz.e2e.ecu_pack"
 PLUGIN_NAME = "nulz E2E Virtual ECU Pack"
 PLUGIN_VERSION = "0.1.0"
-PLUGIN_API_VERSION = "1.0"
+PLUGIN_API_VERSION = "1.1"
 
 
 def _match_rpm_axis(axis: object, scaling: object = None) -> bool:
@@ -42,6 +44,19 @@ def _match_throttle_axis(axis: object, scaling: object = None) -> bool:
     return "throttle" in name
 
 
+def _extract_target_dtc_catalog(raw: object) -> dict[str, dict[str, str]] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    raw_targets = raw.get("targets")
+    if not isinstance(raw_targets, Mapping):
+        return None
+    parsed: dict[str, dict[str, str]] = {}
+    for tid, entries in raw_targets.items():
+        if isinstance(entries, Mapping):
+            parsed[str(tid)] = {str(code): str(desc) for code, desc in entries.items()}
+    return parsed or None
+
+
 class E2EVirtualEcuPlugin:
     """Toolkit-free external plugin registering VirtualECU test capabilities."""
 
@@ -59,21 +74,41 @@ class E2EVirtualEcuPlugin:
             "live_tuning",
             "rom_definition_source",
             "axis_binding",
+            "service_action",
         ),
         builtin=False,
         source="external",
         default_enabled=False,
     )
 
+    def __init__(self) -> None:
+        self.loaded_data_pack_keys: tuple[str, ...] = ()
+
     def register_core(self, ctx: PluginContext) -> None:
+        pack = ctx.data_pack()
+        target_catalog: dict[str, dict[str, str]] | None = None
+        if pack is not None:
+            self.loaded_data_pack_keys = pack.asset_keys()
+            if pack.has_asset("dtc_catalog"):
+                target_catalog = _extract_target_dtc_catalog(pack.read_asset_json("dtc_catalog"))
+
         ctx.register_transport(VirtualCanTransportProvider())
         ctx.register_transport(VirtualKlineTransportProvider())
         ctx.register_checksum(E2ESynthChecksumProvider())
-        ctx.register_diagnostics(E2EDiagnosticsExtension())
+        ctx.register_diagnostics(E2EDiagnosticsExtension(target_catalog=target_catalog))
+        ctx.register_service_action(E2EServiceActionProvider())
         ctx.register_flash(E2EUdsFlashProvider())
         ctx.register_live_tuning(E2ELiveTuningProvider())
         rom_defs_path = Path(__file__).resolve().parent / "fixtures" / "rom-defs.json"
-        ctx.register_rom_definition_source(rom_defs_path)
+        source_path = Path(ctx.source_path) if ctx.source_path else None
+        if (
+            source_path is not None
+            and source_path.is_file()
+            and source_path.suffix.lower() == ".zip"
+        ):
+            ctx.register_rom_definition_source(source_path)
+        elif rom_defs_path.is_file():
+            ctx.register_rom_definition_source(rom_defs_path)
         ctx.register_axis_binding(
             AxisBindingRule(
                 rule_id="e2e.axis.rpm",

@@ -111,12 +111,16 @@ for pid, pdir in targets:
         plugin_dirs=(plugins_dir,),
         enabled_ids=(pid,),
     )
+    data_pack = host_enabled.get_plugin_data_pack(pid)
+    data_pack_keys = list(data_pack.asset_keys()) if data_pack is not None else []
     unloaded = host_enabled.unload_plugin(pid)
     results[pid] = {{
         "passed": report.passed,
         "plugin_id": report.plugin_id,
+        "api_version": report.manifest.api_version if report.manifest else None,
         "default_enabled": report.manifest.default_enabled if report.manifest else None,
         "capabilities": list(report.manifest.capabilities) if report.manifest else [],
+        "data_pack_keys": data_pack_keys,
         "errors": [{{"code": i.code, "message": i.message}} for i in report.errors],
         "warnings": [{{"code": i.code, "message": i.message}} for i in report.warnings],
         "default_states": {{r.plugin_id: r.state for r in recs_default}},
@@ -147,8 +151,11 @@ print(json.dumps(payload))
     ecu = data["plugins"][ECU_PACK_ID]
     assert ecu["passed"] is True, f"ecu_pack errors: {ecu['errors']}"
     assert ecu["plugin_id"] == ECU_PACK_ID
+    assert ecu["api_version"] == "1.1"
     assert ecu["default_enabled"] is False
-    assert len(ecu["capabilities"]) == 7
+    assert len(ecu["capabilities"]) == 8
+    assert "service_action" in ecu["capabilities"]
+    assert ecu["data_pack_keys"] == ["dtc_catalog", "notes"]
     assert ecu["errors"] == []
     assert ecu["warnings"] == []
     assert ecu["default_states"][ECU_PACK_ID] == "disabled"

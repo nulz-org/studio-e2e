@@ -222,6 +222,37 @@
               "position": 1
             }
           ]
+        },
+        {
+          "id": "dtc_monitor_flags",
+          "name": "Diagnostic Monitor Flags",
+          "category": "Diagnostics / Monitors",
+          "description": "Bitwise diagnostic monitor enable switches for synthetic ROM",
+          "type": "BitwiseSwitch",
+          "storage_type": "uint8",
+          "size_x": 1,
+          "size_y": 1,
+          "address": 632,
+          "bits": [
+            {
+              "name": "Launch Control Enable",
+              "position": 0,
+              "address": 632,
+              "description": "Activates two-step rev limiter"
+            },
+            {
+              "name": "O2 Rear Heater Monitor",
+              "position": 1,
+              "address": 632,
+              "description": "Secondary lambda heater check"
+            },
+            {
+              "name": "P0420 Catalyst Monitor",
+              "position": 2,
+              "address": 633,
+              "description": "Bank 1 catalyst efficiency check"
+            }
+          ]
         }
       ]
     }
