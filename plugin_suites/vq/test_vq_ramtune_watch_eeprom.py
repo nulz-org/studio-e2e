@@ -208,8 +208,8 @@ with VirtualEcuControlClient.from_addr(addr) as ctrl, can_prov.open(cfg) as can_
         assert st_arm.armed is True and st_arm.fingerprint_hex == "0x374D464B"
         pool_size = mgr.pool_size
 
-        # 3. Direct scalar write (MAF Factor, scalar_id=1, 1 byte at 0x8A27).
-        assert session.write_table_cells(maf_factor_tid, {(0, 0): 0.0125}, label="Edit MAF Factor")
+        # 3. Direct scalar write (MAF Factor, scalar_id=1, 1 byte uint8 at 0x8A27, x/250 scaling).
+        assert session.write_table_cells(maf_factor_tid, {(0, 0): 0.0120}, label="Edit MAF Factor")
         scalar_state = mgr.table_state(maf_factor_tid).value
         scalar_expected = bytes(session.working[0x8A27:0x8A28])
         scalar_readback = mgr.provider.read_bytes(1, 0x02, 1)
@@ -241,11 +241,11 @@ with VirtualEcuControlClient.from_addr(addr) as ctrl, can_prov.open(cfg) as can_
 
         # 6. Corrupt readback triggers ram_diverged & FAILED state.
         ctrl.command("set_ramtune_state", read_xor_mask=0xFF)
-        assert session.write_table_cells(maf_factor_tid, {(0, 0): 0.0150}, label="Bad readback")
+        assert session.write_table_cells(maf_factor_tid, {(0, 0): 0.0160}, label="Bad readback")
         corrupt_diverged = mgr.ram_diverged
         corrupt_scalar_state = mgr.table_state(maf_factor_tid).value
         ctrl.command("set_ramtune_state", read_xor_mask=0)
-        assert session.write_table_cells(maf_factor_tid, {(0, 0): 0.0160}, label="Clean readback")
+        assert session.write_table_cells(maf_factor_tid, {(0, 0): 0.0200}, label="Clean readback")
         recovered_scalar_state = mgr.table_state(maf_factor_tid).value
 
         # 7. Disarm keeping RAM overlays, then reconnect with a fresh manager and recover slots.
@@ -267,7 +267,7 @@ with VirtualEcuControlClient.from_addr(addr) as ctrl, can_prov.open(cfg) as can_
         # 9. Bus disconnect disarms fail-closed.
         mgr3 = lt_prov.create_manager(session, stub, initial_active_map_slot=0)
         mgr3.arm()
-        assert session.write_table_cells(maf_factor_tid, {(0, 0): 0.0170}, label="Before drop")
+        assert session.write_table_cells(maf_factor_tid, {(0, 0): 0.0240}, label="Before drop")
         stub.emit_lifecycle("disconnected")
         mgr3.on_bus_disconnect()
         st_after_drop = mgr3.status()

@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Self, TextIO
@@ -40,6 +40,7 @@ class LaunchConfig:
     extra_enabled_plugins: tuple[str, ...] = ()
     extra_args: tuple[str, ...] = ()
     extra_env: dict[str, str] = field(default_factory=dict)
+    unset_env: tuple[str, ...] = ()
     startup_timeout: float = 30.0
     shutdown_timeout: float = 15.0
 
@@ -84,6 +85,7 @@ def build_isolated_env(  # noqa: PLR0913
     qpa_platform: str | None = None,
     studio_dir: Path | None = None,
     extra_env: Mapping[str, str] | None = None,
+    unset_env: Iterable[str] | None = None,
     base_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Build an OS environment redirecting all per-user directories into ``case_dir``."""
@@ -117,6 +119,11 @@ def build_isolated_env(  # noqa: PLR0913
         if not parts or parts[0] != studio_str:
             parts = [studio_str, *[p for p in parts if p != studio_str]]
         env["PYTHONPATH"] = os.pathsep.join(parts)
+
+    if unset_env is not None:
+        unset_upper = {key.upper() for key in unset_env if key}
+        if unset_upper:
+            env = {key: value for key, value in env.items() if key.upper() not in unset_upper}
 
     if extra_env is not None:
         env.update(extra_env)
@@ -541,6 +548,7 @@ def launch_studio(config: LaunchConfig) -> StudioSession:
         qpa_platform=config.qpa_platform,
         studio_dir=config.studio_dir,
         extra_env=config.extra_env,
+        unset_env=config.unset_env,
     )
     cmd = build_launch_command(config, ctx.settings_path, ctx.log_file)
 
