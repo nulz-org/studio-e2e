@@ -179,6 +179,36 @@ def test_build_isolated_env_isolates_paths_and_flags(tmp_path: Path) -> None:
     assert "QT_QPA_PLATFORM" not in minimal_env
 
 
+def test_build_isolated_env_unset_env_strips_inherited_vars(tmp_path: Path) -> None:
+    case_dir = tmp_path / "case_unset"
+    handshake = case_dir / "handshake.json"
+    base_env = {
+        "PATH": "/usr/bin",
+        "CI": "true",
+        "PYTEST_CURRENT_TEST": "tests/foo.py::test_bar (call)",
+        "Do_Not_Track": "1",
+        "KEEP_ME": "still-here",
+        "RE_ADDED": "old-value",
+    }
+
+    env = build_isolated_env(
+        case_dir,
+        handshake,
+        unset_env=("CI", "PYTEST_CURRENT_TEST", "DO_NOT_TRACK", "RE_ADDED"),
+        extra_env={"RE_ADDED": "new-value", "NULZ_TELEMETRY": "1"},
+        base_env=base_env,
+    )
+
+    assert "CI" not in env
+    assert "PYTEST_CURRENT_TEST" not in env
+    assert "Do_Not_Track" not in env
+    assert "DO_NOT_TRACK" not in env
+    assert env["KEEP_ME"] == "still-here"
+    assert env["RE_ADDED"] == "new-value"
+    assert env["NULZ_TELEMETRY"] == "1"
+    assert LaunchConfig(case_dir=case_dir).unset_env == ()
+
+
 def test_build_launch_command_source_binary_and_omit_log_file(tmp_path: Path) -> None:
     case_dir = tmp_path / "case"
     settings_path = case_dir / "config" / "settings.json"

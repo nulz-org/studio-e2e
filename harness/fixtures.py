@@ -307,6 +307,9 @@ def studio_launcher(  # noqa: PLR0913, PLR0917
             "qpa_platform": qpa_platform,
         }
         params.update(overrides)
+        raw_unset = params.get("unset_env")
+        if raw_unset is not None and not isinstance(raw_unset, tuple):
+            params["unset_env"] = tuple(str(name) for name in raw_unset)
         config = LaunchConfig(**params)
         session = launch_studio(config)
         sessions.append(session)
