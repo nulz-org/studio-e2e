@@ -1,0 +1,9 @@
+[pack]
+id = "nulz.e2e.ecu_pack.data"
+name = "nulz E2E Virtual ECU Data Pack"
+version = "0.1.0"
+schema_version = "1.0"
+
+[pack.assets]
+dtc_catalog = "assets/dtc-catalog.json"
+notes = "assets/notes.txt"

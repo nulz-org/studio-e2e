@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "targets": {
+    "e2e.uds.ecu": {
+      "P0300": "ECM Cylinder Misfire Monitor (VirtualECU ECM)",
+      "P0300-12": "ECM Cylinder Misfire Circuit Short to Battery (VirtualECU ECM)",
+      "P0171": "ECM Bank 1 Lean Fuel Trim (VirtualECU ECM)",
+      "P1815": "ECM Manual Shift Mode Input Fault"
+    },
+    "e2e.uds.tcm": {
+      "P0300": "TCM Torque Request Misfire Cut Active (VirtualECU TCM)",
+      "P0300-12": "TCM Torque Request Signal Short to Battery (VirtualECU TCM)",
+      "P0700": "TCM Transmission Control MIL Request (VirtualECU TCM)",
+      "P1815": "TCM Manual Mode Switch Open/Short"
+    }
+  }
+}

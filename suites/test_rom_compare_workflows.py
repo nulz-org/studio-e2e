@@ -737,7 +737,7 @@ def test_compare_view_toolbar_sync_edit_locks_and_params_card(
         bit_matches = client.query(
             {
                 "within": {"ui_id": f"card.{params_card_id}"},
-                "class_name": "QCheckBox",
+                "class_name": "ClickableBitLabel",
                 "text_contains": "[Cmp:",
             },
             limit=5,

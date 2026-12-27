@@ -1,0 +1,2 @@
+nulz E2E Virtual ECU Data Pack assets fixture.
+Provides bundled target-scoped DTC catalog and plain-text pack asset verification.
