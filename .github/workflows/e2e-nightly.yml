@@ -33,6 +33,7 @@ jobs:
     with:
       studio_ref: ${{ inputs.studio_ref || 'master' }}
       macos_runner: ${{ inputs.macos_runner || 'macos-26' }}
+      collect_coverage: true
       summary_title: "E2E Nightly Summary (source)"
 
   resolve-latest-release:

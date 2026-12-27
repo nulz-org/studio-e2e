@@ -56,6 +56,11 @@ on:
         required: false
         type: string
         default: ""
+      collect_coverage:
+        description: "Collect cross-platform Python line coverage for nulz-org/studio (source runs only)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -79,4 +84,5 @@ jobs:
       run_plugin_suites: ${{ inputs.run_plugin_suites }}
       vq_ref: ${{ inputs.vq_ref || 'master' }}
       pytest_args: ${{ inputs.pytest_args }}
+      collect_coverage: ${{ inputs.collect_coverage }}
       summary_title: "E2E On-Demand Summary"

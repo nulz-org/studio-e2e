@@ -12,13 +12,16 @@ PLUGIN_ZIP_ARGS := $(if $(strip $(PLUGIN_ZIP)),--plugin-zip "$(PLUGIN_ZIP)",)
 PLUGIN_PATH_ARGS := $(if $(strip $(PLUGIN_PATH)),--plugin-path "$(PLUGIN_PATH)",)
 QPA_PLATFORM ?= offscreen
 ARTIFACTS_DIR ?= artifacts
+COVERAGE_DIR ?= $(ARTIFACTS_DIR)/coverage
+COVERAGE_LAYERS ?= unit,qt,e2e,plugins
+VQ_DIR_ARGS := $(if $(strip $(VQ_DIR)),--vq-dir "$(VQ_DIR)",)
 VISUAL_MODE ?= auto
 VISUAL_GOLDENS_DIR ?= visual/goldens
 VISUAL_REPORT_DIR ?= $(ARTIFACTS_DIR)/visual-report
 DOCKER_VISUAL_IMAGE ?= nulz-studio-e2e-visual:local
 DOCKER_PLATFORM ?= linux/amd64
 
-.PHONY: help sync check static-check lint format-check typecheck typecheck-bridge typecheck-lab-plugins check-deps check-deadcode check-file-limits check-shell check-workflows check-toml hooks-install test-unit test-e2e test-plugin-conformance test-plugin-vq test-plugins test-visual docker-visual-build docker-visual-test docker-visual-update-goldens test-all clean
+.PHONY: help sync check static-check lint format-check typecheck typecheck-bridge typecheck-lab-plugins check-deps check-deadcode check-file-limits check-shell check-workflows check-toml hooks-install test-unit test-e2e test-plugin-conformance test-plugin-vq test-plugins test-visual coverage coverage-report docker-visual-build docker-visual-test docker-visual-update-goldens test-all clean
 
 help:
 	@echo "nulz studio E2E targets:"
@@ -42,6 +45,8 @@ help:
 	@echo "  make test-plugin-vq     Run deep nulz.vq plugin regression suite under plugin_suites/vq/"
 	@echo "  make test-plugins       Run all plugin conformance and ecosystem suites under plugin_suites/"
 	@echo "  make test-visual        Run visual regression suite"
+	@echo "  make coverage           Collect multi-layer coverage (COVERAGE_LAYERS=$(COVERAGE_LAYERS)) and generate reports"
+	@echo "  make coverage-report    Rebuild coverage reports from existing data under COVERAGE_DIR"
 	@echo "  make test-all           Run check, typecheck-bridge, typecheck-lab-plugins, test-unit, and test-e2e"
 
 sync:
@@ -57,12 +62,15 @@ typecheck:
 	$(UV_RUN) ty check --exclude plugins/nulz_e2e_bridge --exclude lab/plugins
 	$(UV_RUN) ty check --python-platform win32 --exclude plugins/nulz_e2e_bridge --exclude lab/plugins
 
+STUDIO_SDK_SRC := $(STUDIO_DIR)/packages/nulz-studio-sdk/src
+STUDIO_SDK_TY_ARGS := $(if $(wildcard $(STUDIO_SDK_SRC)),--extra-search-path "$(STUDIO_SDK_SRC)",)
+
 typecheck-bridge:
-	$(UV_RUN) ty check --python "$(if $(strip $(STUDIO_PYTHON)),$(STUDIO_PYTHON),$(STUDIO_QT_ENV))" --extra-search-path "$(STUDIO_DIR)" plugins/nulz_e2e_bridge
+	$(UV_RUN) ty check --python "$(if $(strip $(STUDIO_PYTHON)),$(STUDIO_PYTHON),$(STUDIO_QT_ENV))" $(STUDIO_SDK_TY_ARGS) --extra-search-path "$(STUDIO_DIR)" plugins/nulz_e2e_bridge
 
 typecheck-lab-plugins:
-	$(UV_RUN) ty check --extra-search-path "$(STUDIO_DIR)" lab/plugins
-	$(UV_RUN) ty check --python-platform win32 --extra-search-path "$(STUDIO_DIR)" lab/plugins
+	$(UV_RUN) ty check $(STUDIO_SDK_TY_ARGS) --extra-search-path "$(STUDIO_DIR)" lab/plugins
+	$(UV_RUN) ty check --python-platform win32 $(STUDIO_SDK_TY_ARGS) --extra-search-path "$(STUDIO_DIR)" lab/plugins
 
 check-deps:
 	$(UV_RUN) deptry .
@@ -151,6 +159,24 @@ test-visual:
 		--visual-mode "$(VISUAL_MODE)" \
 		--visual-goldens-dir "$(VISUAL_GOLDENS_DIR)" \
 		--visual-report-dir "$(VISUAL_REPORT_DIR)"
+
+coverage:
+	$(UV_RUN) python scripts/measure_coverage.py run \
+		--layers "$(COVERAGE_LAYERS)" \
+		--studio-dir "$(STUDIO_DIR)" \
+		$(STUDIO_PYTHON_ARGS) \
+		$(VQ_DIR_ARGS) \
+		--qpa-platform "$(QPA_PLATFORM)" \
+		--artifacts-dir "$(ARTIFACTS_DIR)" \
+		--out "$(COVERAGE_DIR)"
+
+coverage-report:
+	$(UV_RUN) python scripts/measure_coverage.py report "$(COVERAGE_DIR)" \
+		--studio-dir "$(STUDIO_DIR)" \
+		$(STUDIO_PYTHON_ARGS) \
+		--json-out "$(COVERAGE_DIR)/coverage.json" \
+		--markdown-out "$(COVERAGE_DIR)/coverage.md" \
+		--html-dir "$(COVERAGE_DIR)/html"
 
 docker-visual-build:
 	docker build --platform "$(DOCKER_PLATFORM)" -f Dockerfile.e2e-visual -t "$(DOCKER_VISUAL_IMAGE)" .
