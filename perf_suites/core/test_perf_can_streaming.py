@@ -11,6 +11,7 @@ import pytest
 from harness.app_launcher import REPO_ROOT
 from harness.perf_client import PerfClient, inspect_mlg_file
 from lab.virtual_ecu import VirtualEcuProcess
+from lab.virtual_ecu.client import VirtualEcuControlClient
 from perf_suites._helpers import (
     build_dense_perf_workspace,
     dismiss_active_modal_if_any,
@@ -38,8 +39,19 @@ _MIN_EXPECTED_FRAME_HZ = 1200.0
 _WARMUP_STABILIZE_S = 1.5
 _MAX_BOUNDED_MLG_ROW_RATE_HZ = 105.0  # <= 100 Hz cap + 5% measurement margin
 _FREEZE_CEILING_MS = 500.0
+_LAG_P95_CEILING_MS = 150.0
+_IDLE_FREEZE_CEILING_MS = 250.0
+_IDLE_LAG_P95_CEILING_MS = 50.0
+_CPU_WARN_STREAM_MS_PER_S = 650.0
+_CPU_WARN_RECORDING_MS_PER_S = 750.0
+_CPU_WARN_IDLE_MS_PER_S = 150.0
+_MIN_TIMEPLOT_SCROLL_ADVANCE_S = 3.0
+_MIN_SPARKLINE_POINTS = 16
+_MAX_SPARKLINE_DECIMATED_POINTS = 256
 _PROBE_WINDOW_S = 5.0
 _SCROLL_PROBE_WINDOW_S = 6.0
+_IDLE_PAINT_SETTLE_S = 2.4
+_IDLE_PROBE_WINDOW_S = 3.0
 
 
 def _wait_record_button_enabled(session: StudioSession, *, timeout: float = 10.0) -> None:
@@ -68,6 +80,252 @@ def _extract_history_span(snapshot: dict[str, Any]) -> tuple[float, int]:
     span_s = float(hist.get("span_s") or 0.0)
     length = int(hist.get("length") or 0)
     return span_s, length
+
+
+def _opt_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _opt_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _index_visible_widgets(items: Any) -> dict[str, dict[str, Any]]:
+    indexed: dict[str, dict[str, Any]] = {}
+    if not isinstance(items, list):
+        return indexed
+    for item in items:
+        if (
+            isinstance(item, dict)
+            and item.get("visible")
+            and not item.get("collapsed", False)
+            and item.get("in_viewport", True)
+            and item.get("id")
+        ):
+            indexed[str(item["id"])] = item
+    return indexed
+
+
+def _summarize_telemetry_scroll(
+    before_snap: dict[str, Any],
+    after_snap: dict[str, Any],
+) -> tuple[bool, str, dict[str, Any]]:
+    before_sec = _as_dict(before_snap.get("telemetry_widgets"))
+    after_sec = _as_dict(after_snap.get("telemetry_widgets"))
+    before_plots = _index_visible_widgets(before_sec.get("time_plots"))
+    after_plots = _index_visible_widgets(after_sec.get("time_plots"))
+    before_sparks = _index_visible_widgets(before_sec.get("sparklines"))
+    after_sparks = _index_visible_widgets(after_sec.get("sparklines"))
+
+    plot_advances: list[float] = []
+    plots_ready = 0
+    plots_array = 0
+    for wid, a_plot in after_plots.items():
+        t_after = _opt_float(a_plot.get("traces_t_end"))
+        t_before = _opt_float(before_plots.get(wid, {}).get("traces_t_end"))
+        if bool(a_plot.get("traces_pixmap_ready")):
+            plots_ready += 1
+        if bool(a_plot.get("window_uses_array")):
+            plots_array += 1
+        if t_after is not None and t_before is not None:
+            plot_advances.append(round(t_after - t_before, 3))
+
+    sparks_decimated = 0
+    sparks_advanced = 0
+    for wid, a_spark in after_sparks.items():
+        pts = _opt_int(a_spark.get("sparkline_points")) or 0
+        if _MIN_SPARKLINE_POINTS <= pts <= _MAX_SPARKLINE_DECIMATED_POINTS:
+            sparks_decimated += 1
+        s_after = _opt_float(a_spark.get("last_spark_at"))
+        s_before = _opt_float(before_sparks.get(wid, {}).get("last_spark_at"))
+        if (
+            s_after is not None
+            and s_before is not None
+            and (s_after - s_before) >= _MIN_TIMEPLOT_SCROLL_ADVANCE_S
+        ):
+            sparks_advanced += 1
+
+    min_advance = min(plot_advances) if plot_advances else 0.0
+    passed = (
+        len(after_plots) >= 2
+        and plots_ready == len(after_plots)
+        and len(plot_advances) == len(after_plots)
+        and min_advance >= _MIN_TIMEPLOT_SCROLL_ADVANCE_S
+        and len(after_sparks) >= 8
+        and sparks_decimated == len(after_sparks)
+        and sparks_advanced == len(after_sparks)
+    )
+    summary = {
+        "visible_time_plots": len(after_plots),
+        "plots_pixmap_ready": plots_ready,
+        "plots_window_using_array": plots_array,
+        "plot_t_end_advances_s": plot_advances,
+        "min_plot_t_end_advance_s": min_advance,
+        "visible_sparklines": len(after_sparks),
+        "sparklines_decimated": sparks_decimated,
+        "sparklines_advanced": sparks_advanced,
+    }
+    detail = (
+        f"plots={plots_ready}/{len(after_plots)} (min_dt={min_advance:.2f}s, "
+        f"array_diag={plots_array}/{len(after_plots)}), "
+        f"sparklines={sparks_decimated}/{len(after_sparks)} "
+        f"advanced={sparks_advanced}/{len(after_sparks)}"
+    )
+    return passed, detail, summary
+
+
+def _summarize_idle_paint_gating(
+    before_snap: dict[str, Any],
+    after_snap: dict[str, Any],
+) -> tuple[bool, int, str, dict[str, Any]]:
+    before_sec = _as_dict(before_snap.get("telemetry_widgets"))
+    after_sec = _as_dict(after_snap.get("telemetry_widgets"))
+    before_plots = _index_visible_widgets(before_sec.get("time_plots"))
+    after_plots = _index_visible_widgets(after_sec.get("time_plots"))
+    before_sparks = _index_visible_widgets(before_sec.get("sparklines"))
+    after_sparks = _index_visible_widgets(after_sec.get("sparklines"))
+    before_scales = _index_visible_widgets(before_sec.get("scales"))
+    after_scales = _index_visible_widgets(after_sec.get("scales"))
+    before_tables = _index_visible_widgets(before_sec.get("channel_tables"))
+    after_tables = _index_visible_widgets(after_sec.get("channel_tables"))
+
+    plots_tracked = sum(
+        1
+        for wid, a_plot in after_plots.items()
+        if _opt_float(a_plot.get("canvas_now_mono")) is not None
+        and _opt_float(before_plots.get(wid, {}).get("canvas_now_mono")) is not None
+    )
+    sparks_tracked = sum(
+        1
+        for wid, a_spark in after_sparks.items()
+        if (_opt_int(a_spark.get("last_refresh_bucket")) or -1) >= 0
+        and (_opt_int(before_sparks.get(wid, {}).get("last_refresh_bucket")) or -1) >= 0
+    )
+    scales_tracked = sum(
+        1
+        for wid, a_scale in after_scales.items()
+        if (_opt_int(a_scale.get("last_refresh_bucket")) or -1) >= 0
+        and (_opt_int(before_scales.get(wid, {}).get("last_refresh_bucket")) or -1) >= 0
+    )
+    tables_tracked = sum(
+        1
+        for wid, a_table in after_tables.items()
+        if (_opt_int(a_table.get("last_refresh_bucket")) or -1) >= 0
+        and (_opt_int(before_tables.get(wid, {}).get("last_refresh_bucket")) or -1) >= 0
+    )
+
+    plot_refreshes = sum(
+        1
+        for wid, a_plot in after_plots.items()
+        if a_plot.get("canvas_now_mono") != before_plots.get(wid, {}).get("canvas_now_mono")
+        or a_plot.get("traces_t_end") != before_plots.get(wid, {}).get("traces_t_end")
+    )
+    spark_rebuilds = sum(
+        1
+        for wid, a_spark in after_sparks.items()
+        if a_spark.get("last_spark_at") != before_sparks.get(wid, {}).get("last_spark_at")
+    )
+    spark_bucket_refreshes = sum(
+        1
+        for wid, a_spark in after_sparks.items()
+        if a_spark.get("last_refresh_bucket")
+        != before_sparks.get(wid, {}).get("last_refresh_bucket")
+    )
+    scale_bucket_refreshes = sum(
+        1
+        for wid, a_scale in after_scales.items()
+        if a_scale.get("last_refresh_bucket")
+        != before_scales.get(wid, {}).get("last_refresh_bucket")
+    )
+    table_refreshes = sum(
+        1
+        for wid, a_table in after_tables.items()
+        if a_table.get("last_refresh_bucket")
+        != before_tables.get(wid, {}).get("last_refresh_bucket")
+        or a_table.get("last_refresh_at") != before_tables.get(wid, {}).get("last_refresh_at")
+    )
+    pending_before = int(before_sec.get("pending_deadline_cards") or 0)
+    pending_after = int(after_sec.get("pending_deadline_cards") or 0)
+    total_refreshes = (
+        plot_refreshes
+        + spark_rebuilds
+        + spark_bucket_refreshes
+        + scale_bucket_refreshes
+        + table_refreshes
+    )
+    passed = (
+        len(after_plots) >= 2
+        and plots_tracked == len(after_plots)
+        and len(after_sparks) >= 8
+        and sparks_tracked == len(after_sparks)
+        and len(after_scales) >= 1
+        and scales_tracked == len(after_scales)
+        and len(after_tables) >= 1
+        and tables_tracked == len(after_tables)
+        and total_refreshes == 0
+        and pending_before == 0
+        and pending_after == 0
+    )
+    summary = {
+        "visible_time_plots": len(after_plots),
+        "plots_tracked": plots_tracked,
+        "visible_sparklines": len(after_sparks),
+        "sparklines_tracked": sparks_tracked,
+        "visible_scales": len(after_scales),
+        "scales_tracked": scales_tracked,
+        "visible_channel_tables": len(after_tables),
+        "channel_tables_tracked": tables_tracked,
+        "plot_refreshes": plot_refreshes,
+        "sparkline_rebuilds": spark_rebuilds,
+        "sparkline_bucket_refreshes": spark_bucket_refreshes,
+        "scale_bucket_refreshes": scale_bucket_refreshes,
+        "channel_table_refreshes": table_refreshes,
+        "total_card_refreshes": total_refreshes,
+        "pending_deadline_cards_before": pending_before,
+        "pending_deadline_cards": pending_after,
+    }
+    detail = (
+        f"plot_refreshes={plot_refreshes}, spark_rebuilds={spark_rebuilds}, "
+        f"spark_buckets={spark_bucket_refreshes}, scale_buckets={scale_bucket_refreshes}, "
+        f"table_refreshes={table_refreshes}, "
+        f"pending_deadlines={pending_before}->{pending_after}"
+    )
+    return passed, total_refreshes, detail, summary
+
+
+def _wait_live_stream_quiesced(perf: PerfClient, *, timeout: float = 5.0) -> None:
+    prev_groups: int | None = None
+    stable_ticks = 0
+
+    def _is_quiesced() -> bool:
+        nonlocal prev_groups, stable_ticks
+        snap = perf.probe_snapshot()
+        ctrl = _as_dict(snap.get("controller"))
+        inbox = _as_dict(ctrl.get("inbox"))
+        model = _as_dict(ctrl.get("model"))
+        pending = _opt_int(inbox.get("pending_frames"))
+        groups = _opt_int(model.get("completed_groups"))
+        if pending != 0 or groups is None:
+            stable_ticks = 0
+            prev_groups = groups
+            return False
+        if groups == prev_groups:
+            stable_ticks += 1
+        else:
+            stable_ticks = 0
+            prev_groups = groups
+        return stable_ticks >= 2
+
+    wait_until(
+        _is_quiesced,
+        timeout=timeout,
+        poll_interval=0.15,
+        description="paused CAN inbox drained and completed_groups settled",
+    )
 
 
 def test_perf_high_rate_can_streaming_and_30s_timeplot_scroll(
@@ -128,6 +386,7 @@ def test_perf_high_rate_can_streaming_and_30s_timeplot_scroll(
             final_model_off = probe_off.final.get("model") or {}
             frame_hz_off = float(final_model_off.get("telemetry_frame_hz") or 0.0)
             snap_hz_off = float(final_model_off.get("snapshot_hz") or 0.0)
+            listener_count_off = _opt_int(probe_off.final.get("snapshot_listener_count"))
             (
                 drops_ok_off,
                 drops_actual_off,
@@ -155,13 +414,37 @@ def test_perf_high_rate_can_streaming_and_30s_timeplot_scroll(
                     issue_ref="nulz-org/studio#97",
                 ),
                 perf_recorder.check(
+                    "snapshot_listeners_on_demand",
+                    passed=listener_count_off == 0,
+                    actual=listener_count_off if listener_count_off is not None else "unavailable",
+                    threshold="== 0 active listeners (no ROM / Live Tuning)",
+                    unit="listeners",
+                    issue_ref="nulz-org/studio#97",
+                ),
+                perf_recorder.check(
                     "gui_freeze_ceiling",
-                    passed=probe_off.lag.max < _FREEZE_CEILING_MS,
+                    passed=(
+                        probe_off.lag.p95 < _LAG_P95_CEILING_MS
+                        and probe_off.lag.max < _FREEZE_CEILING_MS
+                    ),
                     actual=probe_off.lag.max,
-                    threshold=f"< {_FREEZE_CEILING_MS:.0f} ms",
+                    threshold=(
+                        f"p95 < {_LAG_P95_CEILING_MS:.0f} ms & max < {_FREEZE_CEILING_MS:.0f} ms"
+                    ),
                     kind="guardrail",
                     unit="ms",
+                    detail=f"p95={probe_off.lag.p95:.2f} ms",
                     issue_ref="nulz-org/studio#94",
+                ),
+                perf_recorder.check(
+                    "cpu_budget_warning",
+                    passed=probe_off.cpu_ms_per_s < _CPU_WARN_STREAM_MS_PER_S,
+                    actual=round(probe_off.cpu_ms_per_s, 1),
+                    threshold=f"< {_CPU_WARN_STREAM_MS_PER_S:.0f} ms/s (soft)",
+                    kind="guardrail",
+                    warn_only=True,
+                    unit="ms/s",
+                    issue_ref="nulz-org/studio#97",
                 ),
             ]
             recorded_results.append(
@@ -174,6 +457,7 @@ def test_perf_high_rate_can_streaming_and_30s_timeplot_scroll(
                         "telemetry_frame_hz": round(frame_hz_off, 2),
                         "snapshot_hz": round(snap_hz_off, 2),
                         "completed_groups_delta": probe_off.deltas.get("completed_groups"),
+                        "snapshot_listener_count": listener_count_off,
                         "inbox_frame_limit_drops": inbox_drops_off,
                         "source_drops": source_drops_off,
                         "cpu_ms": probe_off.cpu_ms,
@@ -275,6 +559,14 @@ def test_perf_high_rate_can_streaming_and_30s_timeplot_scroll(
 
             checks_rec = [
                 perf_recorder.check(
+                    "sustained_can_frame_rate",
+                    passed=frame_hz_rec >= _MIN_EXPECTED_FRAME_HZ,
+                    actual=round(frame_hz_rec, 1),
+                    threshold=f">= {_MIN_EXPECTED_FRAME_HZ:.0f} fps",
+                    unit="fps",
+                    issue_ref="nulz-org/studio#97",
+                ),
+                perf_recorder.check(
                     "mlg_row_rate_bounded",
                     passed=(
                         mlg_metrics is not None
@@ -313,13 +605,28 @@ def test_perf_high_rate_can_streaming_and_30s_timeplot_scroll(
                 perf_recorder.check(
                     "gui_freeze_ceiling",
                     passed=(
-                        probe_rec.lag.max < _FREEZE_CEILING_MS
+                        probe_rec.lag.p95 < _LAG_P95_CEILING_MS
+                        and probe_rec.lag.max < _FREEZE_CEILING_MS
                         and probe_rec.lag.stalls_gt_250ms == 0
                     ),
                     actual=probe_rec.lag.max,
-                    threshold=f"< {_FREEZE_CEILING_MS:.0f} ms & 0 stalls > 250 ms",
+                    threshold=(
+                        f"p95 < {_LAG_P95_CEILING_MS:.0f} ms, "
+                        f"max < {_FREEZE_CEILING_MS:.0f} ms & 0 stalls > 250 ms"
+                    ),
                     kind="guardrail",
                     unit="ms",
+                    detail=f"p95={probe_rec.lag.p95:.2f} ms",
+                    issue_ref="nulz-org/studio#88",
+                ),
+                perf_recorder.check(
+                    "cpu_budget_warning",
+                    passed=probe_rec.cpu_ms_per_s < _CPU_WARN_RECORDING_MS_PER_S,
+                    actual=round(probe_rec.cpu_ms_per_s, 1),
+                    threshold=f"< {_CPU_WARN_RECORDING_MS_PER_S:.0f} ms/s (soft)",
+                    kind="guardrail",
+                    warn_only=True,
+                    unit="ms/s",
                     issue_ref="nulz-org/studio#88",
                 ),
             ]
@@ -367,12 +674,15 @@ def test_perf_high_rate_can_streaming_and_30s_timeplot_scroll(
                 poll_interval=0.25,
                 description="TimeSeriesBuffer 30-second window populated",
             )
+            ws_scroll_before = perf.widget_snapshot(target="telemetry_widgets")
             probe_scroll = perf.measure_window(_SCROLL_PROBE_WINDOW_S, interval_ms=20)
+            ws_scroll_after = perf.widget_snapshot(target="telemetry_widgets")
             dur_scroll = time.perf_counter() - t0_scroll
 
             final_hist = _as_dict(probe_scroll.final.get("history"))
             hist_span_s = float(final_hist.get("span_s") or 0.0)
             hist_len = int(final_hist.get("length") or 0)
+            hist_uses_array = final_hist.get("uses_array_storage")
             hist_ver_delta = int(probe_scroll.deltas.get("history_version") or 0)
             (
                 drops_ok_scroll,
@@ -383,8 +693,19 @@ def test_perf_high_rate_can_streaming_and_30s_timeplot_scroll(
             ) = evaluate_drop_counters(probe_scroll.deltas)
             final_model_scroll = probe_scroll.final.get("model") or {}
             frame_hz_scroll = float(final_model_scroll.get("telemetry_frame_hz") or 0.0)
+            scroll_widgets_ok, scroll_widgets_detail, scroll_widgets_summary = (
+                _summarize_telemetry_scroll(ws_scroll_before, ws_scroll_after)
+            )
 
             checks_scroll = [
+                perf_recorder.check(
+                    "sustained_can_frame_rate",
+                    passed=frame_hz_scroll >= _MIN_EXPECTED_FRAME_HZ,
+                    actual=round(frame_hz_scroll, 1),
+                    threshold=f">= {_MIN_EXPECTED_FRAME_HZ:.0f} fps",
+                    unit="fps",
+                    issue_ref="nulz-org/studio#97",
+                ),
                 perf_recorder.check(
                     "history_full_30s_window_populated",
                     passed=hist_span_s >= 29.0 and hist_len >= 700,
@@ -392,6 +713,27 @@ def test_perf_high_rate_can_streaming_and_30s_timeplot_scroll(
                     threshold=">= 29.0 s & >= 700 samples",
                     unit="s",
                     detail=f"samples={hist_len}, version_delta={hist_ver_delta}",
+                    issue_ref="nulz-org/studio#94",
+                ),
+                perf_recorder.check(
+                    "history_array_storage_active",
+                    passed=hist_uses_array is True,
+                    actual=hist_uses_array if hist_uses_array is not None else "unavailable",
+                    threshold="true (diagnostic: array('d') TimeSeriesBuffer)",
+                    kind="metric",
+                    enforced=False,
+                    issue_ref="nulz-org/studio#94",
+                ),
+                perf_recorder.check(
+                    "timeplot_and_sparklines_live_rendered",
+                    passed=scroll_widgets_ok,
+                    actual=scroll_widgets_summary["min_plot_t_end_advance_s"],
+                    threshold=(
+                        f">= 2 live plots advancing >= {_MIN_TIMEPLOT_SCROLL_ADVANCE_S:.1f} s & "
+                        f">= 8 live decimated sparklines"
+                    ),
+                    unit="s",
+                    detail=scroll_widgets_detail,
                     issue_ref="nulz-org/studio#94",
                 ),
                 perf_recorder.check(
@@ -406,13 +748,26 @@ def test_perf_high_rate_can_streaming_and_30s_timeplot_scroll(
                 perf_recorder.check(
                     "gui_freeze_ceiling",
                     passed=(
-                        probe_scroll.lag.max < _FREEZE_CEILING_MS and probe_scroll.lag.p95 < 150.0
+                        probe_scroll.lag.max < _FREEZE_CEILING_MS
+                        and probe_scroll.lag.p95 < _LAG_P95_CEILING_MS
                     ),
                     actual=probe_scroll.lag.p95,
-                    threshold=f"p95 < 150 ms & max < {_FREEZE_CEILING_MS:.0f} ms",
+                    threshold=(
+                        f"p95 < {_LAG_P95_CEILING_MS:.0f} ms & max < {_FREEZE_CEILING_MS:.0f} ms"
+                    ),
                     kind="guardrail",
                     unit="ms",
                     detail=f"max={probe_scroll.lag.max:.1f} ms",
+                    issue_ref="nulz-org/studio#94",
+                ),
+                perf_recorder.check(
+                    "cpu_budget_warning",
+                    passed=probe_scroll.cpu_ms_per_s < _CPU_WARN_STREAM_MS_PER_S,
+                    actual=round(probe_scroll.cpu_ms_per_s, 1),
+                    threshold=f"< {_CPU_WARN_STREAM_MS_PER_S:.0f} ms/s (soft)",
+                    kind="guardrail",
+                    warn_only=True,
+                    unit="ms/s",
                     issue_ref="nulz-org/studio#94",
                 ),
             ]
@@ -426,7 +781,9 @@ def test_perf_high_rate_can_streaming_and_30s_timeplot_scroll(
                         "telemetry_frame_hz": round(frame_hz_scroll, 2),
                         "history_span_s": round(hist_span_s, 3),
                         "history_length": hist_len,
+                        "history_uses_array_storage": hist_uses_array,
                         "history_version_delta": hist_ver_delta,
+                        "telemetry_widgets": scroll_widgets_summary,
                         "inbox_frame_limit_drops": inbox_drops_scroll,
                         "source_drops": source_drops_scroll,
                         "cpu_ms": probe_scroll.cpu_ms,
@@ -436,11 +793,119 @@ def test_perf_high_rate_can_streaming_and_30s_timeplot_scroll(
                         "event_loop_lag_ms": probe_scroll.lag.to_dict(),
                     },
                     checks=checks_scroll,
+                    issues=("nulz-org/studio#94", "nulz-org/studio#97"),
+                    enforce=False,
+                )
+            )
+
+            # ------------------------------------------------------------------
+            # Phase 4: Connected live-idle _paint_tick gating (want_fast=True, 0 frames)
+            # ------------------------------------------------------------------
+            with VirtualEcuControlClient.from_addr(ecu.address) as ecu_ctrl:
+                ecu_ctrl.set_broadcast_paused(paused=True)
+            _wait_live_stream_quiesced(perf, timeout=5.0)
+            time.sleep(_IDLE_PAINT_SETTLE_S)
+            deadline_settle_timed_out = False
+            try:
+                wait_until(
+                    lambda: (
+                        int(
+                            _as_dict(
+                                perf.widget_snapshot(target="telemetry_widgets").get(
+                                    "telemetry_widgets"
+                                )
+                            ).get("pending_deadline_cards")
+                            or 0
+                        )
+                        == 0
+                    ),
+                    timeout=3.0,
+                    poll_interval=0.1,
+                    description="deferred card refresh deadlines settled while live-idle",
+                )
+            except TimeoutError:
+                deadline_settle_timed_out = True
+            t0_idle = time.perf_counter()
+            ws_idle_before = perf.widget_snapshot(target="telemetry_widgets")
+            probe_idle = perf.measure_window(_IDLE_PROBE_WINDOW_S, interval_ms=20)
+            ws_idle_after = perf.widget_snapshot(target="telemetry_widgets")
+            dur_idle = time.perf_counter() - t0_idle
+
+            idle_hist_delta = int(probe_idle.deltas.get("history_version") or 0)
+            idle_groups_delta = int(probe_idle.deltas.get("completed_groups") or 0)
+            idle_live_connected = get_mcp_section(mcp, "connection").get("mode") == "live"
+            idle_ok, idle_refreshes, idle_detail, idle_summary = _summarize_idle_paint_gating(
+                ws_idle_before, ws_idle_after
+            )
+            idle_summary["deadline_settle_timed_out"] = deadline_settle_timed_out
+            idle_gating_passed = (
+                idle_live_connected and idle_hist_delta == 0 and idle_groups_delta == 0 and idle_ok
+            )
+            checks_idle = [
+                perf_recorder.check(
+                    "live_idle_paint_ticks_gated",
+                    passed=idle_gating_passed,
+                    actual=idle_refreshes,
+                    threshold="== 0 card refreshes & 0 pending deadlines while live-idle",
+                    unit="refreshes",
+                    detail=(
+                        f"{idle_detail}, settle_timeout={deadline_settle_timed_out}, "
+                        f"live={idle_live_connected}, hist_delta={idle_hist_delta}, "
+                        f"groups_delta={idle_groups_delta}"
+                    ),
+                    issue_ref="nulz-org/studio#94",
+                ),
+                perf_recorder.check(
+                    "gui_freeze_ceiling",
+                    passed=(
+                        probe_idle.lag.p95 < _IDLE_LAG_P95_CEILING_MS
+                        and probe_idle.lag.max < _IDLE_FREEZE_CEILING_MS
+                    ),
+                    actual=probe_idle.lag.max,
+                    threshold=(
+                        f"p95 < {_IDLE_LAG_P95_CEILING_MS:.0f} ms & "
+                        f"max < {_IDLE_FREEZE_CEILING_MS:.0f} ms"
+                    ),
+                    kind="guardrail",
+                    unit="ms",
+                    detail=f"p95={probe_idle.lag.p95:.2f} ms",
+                    issue_ref="nulz-org/studio#94",
+                ),
+                perf_recorder.check(
+                    "cpu_budget_warning",
+                    passed=probe_idle.cpu_ms_per_s < _CPU_WARN_IDLE_MS_PER_S,
+                    actual=round(probe_idle.cpu_ms_per_s, 1),
+                    threshold=f"< {_CPU_WARN_IDLE_MS_PER_S:.0f} ms/s (soft)",
+                    kind="guardrail",
+                    warn_only=True,
+                    unit="ms/s",
+                    issue_ref="nulz-org/studio#94",
+                ),
+            ]
+            recorded_results.append(
+                perf_recorder.record(
+                    scenario_id="core.live_idle_paint_gating",
+                    suite="core",
+                    title="Connected live-idle paint tick gating (dense dashboard, 0 frames)",
+                    duration_s=dur_idle,
+                    metrics={
+                        "live_connected": idle_live_connected,
+                        "completed_groups_delta": idle_groups_delta,
+                        "history_version_delta": idle_hist_delta,
+                        "pending_deadline_cards": idle_summary["pending_deadline_cards"],
+                        "deadline_settle_timed_out": deadline_settle_timed_out,
+                        "telemetry_widgets": idle_summary,
+                        "cpu_ms": probe_idle.cpu_ms,
+                        "cpu_ms_per_s": probe_idle.cpu_ms_per_s,
+                        "rss_end_mb": probe_idle.rss_end_mb,
+                        "rss_peak_mb": probe_idle.rss_peak_mb,
+                        "event_loop_lag_ms": probe_idle.lag.to_dict(),
+                    },
+                    checks=checks_idle,
                     issues=("nulz-org/studio#94",),
                     enforce=False,
                 )
             )
-            assert get_mcp_section(mcp, "connection").get("mode") == "live"
             perf_recorder.enforce_results(recorded_results)
         finally:
             dismiss_active_modal_if_any(session)

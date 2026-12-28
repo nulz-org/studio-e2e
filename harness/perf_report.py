@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
 PerfMode = Literal["observe", "enforce"]
 CheckKind = Literal["invariant", "guardrail", "metric"]
+CheckGate = Literal["enforce", "observe", "warn"]
 CheckStatus = Literal["pass", "warn", "fail_if_enforced", "fail"]
 
 REPORT_SCHEMA_VERSION = 1
@@ -39,6 +40,7 @@ class PerfCheck:
     status: CheckStatus
     actual: Any
     threshold: str
+    gate: CheckGate = "enforce"
     unit: str = ""
     detail: str = ""
     issue_ref: str = ""
@@ -47,6 +49,7 @@ class PerfCheck:
         return {
             "name": self.name,
             "kind": self.kind,
+            "gate": self.gate,
             "status": self.status,
             "actual": self.actual,
             "threshold": self.threshold,
@@ -65,9 +68,21 @@ class PerfCheck:
         status: CheckStatus = (
             raw_status if raw_status in ("pass", "warn", "fail_if_enforced", "fail") else "warn"
         )
+        raw_gate = data.get("gate")
+        gate_str = str(raw_gate) if raw_gate is not None else ""
+        gate: CheckGate
+        if gate_str in ("enforce", "observe", "warn"):
+            gate = gate_str
+        elif status == "warn":
+            gate = "warn"
+        elif status == "fail_if_enforced":
+            gate = "observe"
+        else:
+            gate = "enforce"
         return cls(
             name=str(data.get("name", "")),
             kind=kind,
+            gate=gate,
             status=status,
             actual=data.get("actual"),
             threshold=str(data.get("threshold", "")),
@@ -86,22 +101,31 @@ def evaluate_check(  # noqa: PLR0913
     mode: PerfMode,
     kind: CheckKind = "invariant",
     warn_only: bool = False,
+    enforced: bool = True,
     unit: str = "",
     detail: str = "",
     issue_ref: str = "",
 ) -> PerfCheck:
     """Build a ``PerfCheck`` applying ``observe`` vs ``enforce`` status semantics."""
+    if warn_only:
+        gate: CheckGate = "warn"
+    elif mode == "enforce" and enforced:
+        gate = "enforce"
+    else:
+        gate = "observe"
+
     if passed:
         status: CheckStatus = "pass"
     elif warn_only:
         status = "warn"
-    elif mode == "enforce":
+    elif mode == "enforce" and enforced:
         status = "fail"
     else:
         status = "fail_if_enforced"
     return PerfCheck(
         name=name,
         kind=kind,
+        gate=gate,
         status=status,
         actual=actual,
         threshold=threshold,
@@ -378,8 +402,8 @@ def render_markdown_report(
             "",
             "### Invariants & Guardrails",
             "",
-            "| Scenario | Check | Kind | Status | Actual | Threshold | Tracking |",
-            "| --- | --- | --- | --- | ---: | --- | --- |",
+            "| Scenario | Check | Kind | Gate | Status | Actual | Threshold | Tracking |",
+            "| --- | --- | --- | --- | --- | ---: | --- | --- |",
         ]
     )
     has_checks = False
@@ -393,6 +417,7 @@ def render_markdown_report(
                         f"`{_esc_md(sc.scenario_id)}`",
                         _esc_md(chk.name),
                         chk.kind,
+                        f"`{chk.gate}`",
                         f"`{chk.status}`",
                         _esc_md(_format_actual_value(chk)),
                         _esc_md(chk.threshold),
@@ -402,7 +427,7 @@ def render_markdown_report(
                 + " |"
             )
     if not has_checks:
-        lines.append("| _No checks recorded_ | - | - | - | - | - | - |")
+        lines.append("| _No checks recorded_ | - | - | - | - | - | - | - |")
 
     return "\n".join(lines) + "\n"
 
@@ -472,6 +497,7 @@ class PerfScenarioRecorder:
         threshold: str,
         kind: CheckKind = "invariant",
         warn_only: bool = False,
+        enforced: bool = True,
         unit: str = "",
         detail: str = "",
         issue_ref: str = "",
@@ -484,6 +510,7 @@ class PerfScenarioRecorder:
             mode=self.mode,
             kind=kind,
             warn_only=warn_only,
+            enforced=enforced,
             unit=unit,
             detail=detail,
             issue_ref=issue_ref,
@@ -531,6 +558,7 @@ __all__ = [
     "JSON_REPORT_NAME",
     "MARKDOWN_REPORT_NAME",
     "REPORT_SCHEMA_VERSION",
+    "CheckGate",
     "CheckKind",
     "CheckStatus",
     "PerfCheck",

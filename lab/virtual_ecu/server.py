@@ -130,6 +130,7 @@ class VirtualEcuServer:
         self.broadcast_batch_size = max(1, int(broadcast_batch_size))
         self.core: Any = VirtualEcuCore() if core is None else core
         self._lock = threading.RLock()
+        self._broadcast_paused = False
         self._clients: list[_ClientConn] = []
         self._clients_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -245,6 +246,12 @@ class VirtualEcuServer:
         max_catchup_ticks = max(1, min(64, int(self.broadcast_hz * 0.1) + 1))
         next_at = time.monotonic()
         while not self._stop_event.is_set():
+            with self._lock:
+                paused = self._broadcast_paused
+            if paused:
+                self._stop_event.wait(0.05)
+                next_at = time.monotonic()
+                continue
             now = time.monotonic()
             if now < next_at:
                 self._stop_event.wait(min(next_at - now, 0.05))
@@ -267,6 +274,7 @@ class VirtualEcuServer:
             "ping": lambda: {"ok": True, "cmd": "ping"},
             "get_stats": lambda: {"ok": True, **self.core.snapshot()},
             "inject_frame": lambda: self._cmd_inject_frame(msg),
+            "set_broadcast_paused": lambda: self._cmd_set_broadcast_paused(msg),
             "drop_data_clients": lambda: self._cmd_drop_data_clients(cmd),
             "disconnect_clients": lambda: self._cmd_drop_data_clients(cmd),
             "reset": self._cmd_reset,
@@ -303,6 +311,10 @@ class VirtualEcuServer:
         for client in to_drop:
             client.close()
         return {"ok": True, "cmd": cmd, "dropped": len(to_drop)}
+
+    def _cmd_set_broadcast_paused(self, msg: dict[str, Any]) -> dict[str, Any]:
+        self._broadcast_paused = bool(msg.get("paused", False))
+        return {"ok": True, "cmd": "set_broadcast_paused", "paused": self._broadcast_paused}
 
     def _cmd_reset(self) -> dict[str, Any]:
         self.core.reset()

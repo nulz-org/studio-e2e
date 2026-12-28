@@ -64,10 +64,10 @@ on:
         type: boolean
         default: false
       perf_mode:
-        description: "Performance suite mode (observe or enforce)"
+        description: "Performance suite mode (enforce or observe)"
         required: false
         type: string
-        default: "observe"
+        default: "enforce"
       summary_title:
         description: "Markdown heading for the summary table"
         required: false
@@ -1203,7 +1203,7 @@ jobs:
       - name: Run performance regression suites under Xvfb and Openbox
         working-directory: studio-e2e
         env:
-          PERF_MODE: ${{ inputs.perf_mode || 'observe' }}
+          PERF_MODE: ${{ inputs.perf_mode || 'enforce' }}
           RUN_PLUGIN_SUITES: ${{ inputs.run_plugin_suites }}
           PYTEST_ARGS: ${{ inputs.pytest_args }}
         run: |

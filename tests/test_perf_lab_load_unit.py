@@ -15,6 +15,7 @@ from lab.mock_cli_agent import (
 )
 from lab.mock_cli_agent._perf_burst import build_perf_burst_payload, parse_perf_burst_spec
 from lab.virtual_ecu import PERF_TELEMETRY_CAN_IDS, VirtualEcuCanLink
+from lab.virtual_ecu.client import VirtualEcuControlClient
 from lab.virtual_ecu.server import VirtualEcuServer
 
 
@@ -57,6 +58,28 @@ def test_virtual_ecu_default_batch_size_preserves_single_dbc_frame() -> None:
             assert frame is not None
             assert frame[0] == 0x200
             assert len(frame[1]) == 8
+    finally:
+        server.stop()
+
+
+def test_virtual_ecu_broadcast_pause_and_resume() -> None:
+    server = VirtualEcuServer(host="127.0.0.1", port=0, broadcast_hz=50.0, broadcast_batch_size=1)
+    server.start()
+    try:
+        with (
+            VirtualEcuControlClient(server.host, server.port) as ctrl,
+            VirtualEcuCanLink(server.host, server.port, listen_only=True) as link,
+        ):
+            assert link.recv_frame(timeout_s=2.0) is not None
+            resp = ctrl.set_broadcast_paused(paused=True)
+            assert resp["paused"] is True
+            # Drain any frames already queued before pause took effect.
+            while link.recv_frame(timeout_s=0.1) is not None:
+                pass
+            assert link.recv_frame(timeout_s=0.25) is None
+            resp_resume = ctrl.set_broadcast_paused(paused=False)
+            assert resp_resume["paused"] is False
+            assert link.recv_frame(timeout_s=2.0) is not None
     finally:
         server.stop()
 

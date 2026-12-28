@@ -43,11 +43,13 @@ import os
 import sys
 import threading
 import time
+from array import array
 from pathlib import Path
 from types import SimpleNamespace
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
+from PySide6.QtCore import QRect
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -175,6 +177,79 @@ class RomParamsWidgetCard(QWidget):
         self._row_frames = {f"p{i}": QFrame(self) for i in range(4)}
 
 
+class _FakeGridCanvas(QWidget):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._viewport_rect: QRect | None = QRect(0, 0, 500, 300)
+
+    def visible_viewport_rect(self) -> QRect | None:
+        return self._viewport_rect
+
+
+class TimePlotWidgetCard(QWidget):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.spec = SimpleNamespace(id="plot-1", options={})
+        self.is_collapsed = False
+        self._pending: float | None = None
+        self._cached_window = SimpleNamespace(times=array("d", [0.0, 34.2]))
+        self._canvas = SimpleNamespace(
+            _panes=(("engine_rpm",), ("afr",)),
+            _traces_pixmap=object(),
+            _traces_t_end=34.2,
+            _now_mono=12.5,
+        )
+
+    def pending_refresh_deadline(self) -> float | None:
+        return self._pending
+
+
+class NumberWidgetCard(QWidget):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.spec = SimpleNamespace(id="num-1", options={"face": "history"})
+        self.is_collapsed = False
+        self._cached_series = SimpleNamespace(values=array("d", [float(i) for i in range(24)]))
+        self._last_spark_at = 12.0
+        self._last_refresh_bucket = 400
+        self._pending: float | None = 12.5
+
+    def pending_refresh_deadline(self) -> float | None:
+        return self._pending
+
+
+class ScaleWidgetCard(QWidget):
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        wid: str = "scale-1",
+        collapsed: bool = False,
+        pending: float | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.spec = SimpleNamespace(id=wid, options={"face": "scale"})
+        self.is_collapsed = collapsed
+        self._last_refresh_bucket = 100
+        self._pending = pending
+
+    def pending_refresh_deadline(self) -> float | None:
+        return self._pending
+
+
+class ChannelTableWidgetCard(QWidget):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.spec = SimpleNamespace(id="table-1", options={})
+        self.is_collapsed = False
+        self._last_refresh_bucket = 75
+        self._last_refresh_at = 15.2
+        self._pending: float | None = None
+
+    def pending_refresh_deadline(self) -> float | None:
+        return self._pending
+
+
 def main() -> None:
     perf_client_path = Path(sys.argv[1])
     client_methods = collect_perf_client_methods(perf_client_path)
@@ -192,10 +267,28 @@ def main() -> None:
     tree_dock = _FakeTreeDock(central)
     channel_dock = _FakeChannelDock(central)
     params_card = RomParamsWidgetCard(central)
+    grid_canvas = _FakeGridCanvas(central)
+    time_plot_card = TimePlotWidgetCard(grid_canvas)
+    time_plot_card.setGeometry(0, 0, 200, 100)
+    number_card = NumberWidgetCard(grid_canvas)
+    number_card.setGeometry(0, 100, 200, 100)
+    scale_card = ScaleWidgetCard(grid_canvas, wid="scale-1")
+    scale_card.setGeometry(200, 0, 200, 100)
+    collapsed_scale = ScaleWidgetCard(
+        grid_canvas, wid="scale-collapsed", collapsed=True, pending=12.5
+    )
+    collapsed_scale.setGeometry(0, 200, 200, 80)
+    offscreen_scale = ScaleWidgetCard(
+        grid_canvas, wid="scale-offscreen", collapsed=False, pending=12.5
+    )
+    offscreen_scale.setGeometry(0, 600, 200, 80)
+    table_card = ChannelTableWidgetCard(grid_canvas)
+    table_card.setGeometry(200, 100, 200, 100)
     lay.addWidget(chat_dock)
     lay.addWidget(tree_dock)
     lay.addWidget(channel_dock)
     lay.addWidget(params_card)
+    lay.addWidget(grid_canvas)
 
     snapshot_listeners: list[object] = []
     fake_stats = SimpleNamespace(
@@ -218,7 +311,11 @@ def main() -> None:
         ),
         inbox=SimpleNamespace(try_stats=lambda _p=None: fake_stats),
         history=SimpleNamespace(
-            version=5, earliest_time=0.0, latest_time=10.0, window_seconds=30.0
+            version=5,
+            earliest_time=0.0,
+            latest_time=10.0,
+            window_seconds=30.0,
+            _times=array("d", [0.0, 10.0]),
         ),
         clock=SimpleNamespace(monotonic=lambda: time.monotonic()),
         model=SimpleNamespace(
@@ -323,6 +420,33 @@ def main() -> None:
         assert ws1["rom_params"]["card_count"] == 1
         assert ws1["rom_params"]["cards"][0]["row_frame_count"] == 4
         assert ws1["rom_params"]["cards"][0]["visible_count"] == 4
+        tw = ws1["telemetry_widgets"]
+        assert tw["available"] is True
+        assert tw["time_plot_count"] == 1
+        assert tw["time_plots"][0]["traces_pixmap_ready"] is True
+        assert tw["time_plots"][0]["traces_t_end"] == 34.2
+        assert tw["time_plots"][0]["window_uses_array"] is True
+        assert tw["time_plots"][0]["canvas_now_mono"] == 12.5
+        assert "last_refresh_at" not in tw["time_plots"][0]
+        assert tw["sparkline_count"] == 1
+        assert tw["sparklines"][0]["sparkline_points"] == 24
+        assert "sparkline_uses_array" not in tw["sparklines"][0]
+        assert tw["scale_count"] == 3
+        scales_by_id = {item["id"]: item for item in tw["scales"]}
+        assert scales_by_id["scale-1"]["in_viewport"] is True
+        assert scales_by_id["scale-1"]["collapsed"] is False
+        assert scales_by_id["scale-1"]["last_refresh_bucket"] == 100
+        assert scales_by_id["scale-collapsed"]["collapsed"] is True
+        assert scales_by_id["scale-offscreen"]["in_viewport"] is False
+        assert tw["channel_table_count"] == 1
+        assert tw["channel_tables"][0]["last_refresh_bucket"] == 75
+        assert tw["channel_tables"][0]["last_refresh_at"] == 15.2
+        assert tw["pending_deadline_cards"] == 1
+        number_card._pending = None
+        tw_only = run_with_qt_loop(
+            app, lambda: perf.widget_snapshot(target="telemetry_widgets")
+        )["telemetry_widgets"]
+        assert tw_only["pending_deadline_cards"] == 0
 
         # In-place hiding updates visible_count while keeping item/widget signatures stable.
         tree_dock._table_items["t0"].setHidden(True)

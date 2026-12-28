@@ -35,7 +35,7 @@ jobs:
       macos_runner: ${{ inputs.macos_runner || 'macos-15' }}
       collect_coverage: true
       run_perf: true
-      perf_mode: observe
+      perf_mode: enforce
       summary_title: "E2E Nightly Summary (source)"
 
   resolve-latest-release:

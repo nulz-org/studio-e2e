@@ -160,11 +160,12 @@ def register_pytest_options(parser: pytest.Parser) -> None:
     group.addoption(
         "--perf-mode",
         action="store",
-        default="observe",
+        default="enforce",
         choices=("observe", "enforce"),
         help=(
-            "Performance suite mode: observe records metrics and statuses without failing "
-            "invariant gates; enforce fails pytest on deterministic invariant or freeze violations."
+            "Performance suite mode: enforce gates promoted invariants and freeze guardrails "
+            "while keeping pending upstream checks in observe; observe records all metrics "
+            "without failing pytest."
         ),
     )
     group.addoption(
