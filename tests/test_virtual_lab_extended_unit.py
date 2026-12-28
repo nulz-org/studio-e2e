@@ -21,6 +21,7 @@ from lab.mock_catalog_updater import (
     build_long_release_notes_markdown,
     build_multi_release_catalog_scenario,
     build_multi_release_updater_scenario,
+    build_release_compat_catalog_scenario,
     write_mock_services_config,
 )
 from lab.virtual_ecu import VirtualEcuCanLink, VirtualEcuControlClient, VirtualEcuProcess
@@ -273,6 +274,35 @@ def test_new_catalog_updater_builders_and_services_mock_features(tmp_path: Path)
     )
     assert set(multi_cat["artifacts"]) == {"v1.0.0", "v2.0.0-rc.1"}
 
+    compat_cat = build_release_compat_catalog_scenario(
+        tmp_path / "compat_cat",
+        plugin_id="e2e.compat.unit",
+        entry_api_version="1.99",
+        release_api_versions=(
+            {"min_version": "1.8.0", "api_version": "1.1"},
+            {"min_version": "1.10.0", "api_version": "1.3"},
+        ),
+        releases=(
+            {"version": "1.10.0", "api_version": "1.3"},
+            {"version": "1.9.0", "api_version": "1.1"},
+        ),
+        page_size=1,
+    )
+    assert compat_cat["entries"][0]["api_version"] == "1.99"
+    assert compat_cat["entries"][0]["release_api_versions"] == [
+        {"min_version": "1.8.0", "api_version": "1.1"},
+        {"min_version": "1.10.0", "api_version": "1.3"},
+    ]
+    assert set(compat_cat["artifacts"]) == {"v1.10.0", "v1.9.0"}
+    assert compat_cat["artifacts"]["v1.10.0"]["api_version"] == "1.3"
+    assert compat_cat["artifacts"]["v1.9.0"]["api_version"] == "1.1"
+    p1_url = "https://api.github.com/repos/nulz-org/e2e-compat-plugin/releases?per_page=30"
+    p2_url = f"{p1_url}&page=2"
+    assert p1_url in compat_cat["routes"]
+    assert p2_url in compat_cat["routes"]
+    assert compat_cat["routes"][p1_url]["headers"]["Link"] == f'<{p2_url}>; rel="next"'
+    assert "headers" not in compat_cat["routes"][p2_url]
+
 
 def test_services_mock_etag_delay_timeout_and_remote_refresh(
     studio_dir: Path,
@@ -302,16 +332,56 @@ def test_services_mock_etag_delay_timeout_and_remote_refresh(
                 "asset_prefix": "remote-cat-",
                 "asset_suffix": ".zip",
                 "api_version": "1.0",
-            }
+            },
+            {
+                "plugin_id": "nulz.vq",
+                "name": "Remote VQ API 1.3 Only",
+                "github_repo": "nulz-org/vq",
+                "asset_prefix": "nulz-plugin-vq-",
+                "asset_suffix": ".zip",
+                "api_version": "1.3",
+            },
         ],
     }
+    cfg_host_api_11_path = tmp_path / "services_mock_host_api_11.json"
     write_mock_services_config(
-        cfg_path,
+        cfg_host_api_11_path,
         catalog={
             "entries": [],
             "remote_catalog_url": remote_url,
+            "cache_path": str(tmp_path / "cat-cache-11.json"),
+            "current_app_version": "1.0.0",
+            "host_api_version": "1.1",
+            "routes": {
+                remote_url: {
+                    "body": remote_doc,
+                    "content_type": "application/json",
+                    "status": 200,
+                }
+            },
+        },
+    )
+    write_mock_services_config(
+        cfg_path,
+        catalog={
+            "entries": [
+                {
+                    "plugin_id": "e2e.compat.mock",
+                    "name": "Compat Mock",
+                    "github_repo": "nulz-org/compat-mock",
+                    "asset_prefix": "compat-mock-",
+                    "asset_suffix": ".zip",
+                    "api_version": "1.99",
+                    "release_api_versions": [
+                        {"min_version": "1.8.0", "api_version": "1.1"},
+                        {"min_version": "1.10.0", "api_version": "1.3"},
+                    ],
+                }
+            ],
+            "remote_catalog_url": remote_url,
             "cache_path": str(tmp_path / "cat-cache.json"),
             "current_app_version": "1.0.0",
+            "host_api_version": "1.3",
             "routes": {
                 remote_url: {
                     "body": remote_doc,
@@ -340,15 +410,70 @@ if {str(sdk_src) if sdk_src.is_dir() else ""!r}:
 sys.path.insert(0, {str(studio_dir)!r})
 sys.path.insert(0, {svc_dir!r})
 from nulz._github_releases import ReleaseETagCache, format_http_error
+from nulz_e2e_services_mock import plugin as svc_mod
 from nulz_e2e_services_mock.plugin import _FileBackedCatalogService
 
 svc = _FileBackedCatalogService(Path({str(cfg_path)!r}))
+loaded_entries = svc.load_entries()
+assert len(loaded_entries) == 1
+assert loaded_entries[0].api_version_for_release("1.9.0") == "1.1"
+assert loaded_entries[0].api_version_for_release("1.10.0") == "1.3"
+assert loaded_entries[0].has_compatible_api_version("1.3") is True
 cache = ReleaseETagCache()
 t0 = time.monotonic()
 entries = svc.refresh_remote_entries(etag_cache=cache)
 elapsed = time.monotonic() - t0
 assert elapsed >= 0.025, f"delay_ms did not sleep: {{elapsed}}"
 assert any(e.plugin_id == "e2e.remote.cat" for e in entries)
+vq_13 = next(e for e in entries if e.plugin_id == "nulz.vq")
+assert vq_13.name == "Remote VQ API 1.3 Only"
+
+# Explicit host_api_version="1.1" forwards to refresh_remote_catalog_cache and rejects API 1.3
+# overlay of bundled nulz.vq while keeping compatible companion e2e.remote.cat.
+svc_11 = _FileBackedCatalogService(Path({str(cfg_host_api_11_path)!r}))
+entries_11 = svc_11.refresh_remote_entries()
+assert any(e.plugin_id == "e2e.remote.cat" for e in entries_11)
+vq_11 = next(e for e in entries_11 if e.plugin_id == "nulz.vq")
+assert vq_11.name != "Remote VQ API 1.3 Only"
+
+# Verify API 1.0 backwards compatibility on hosts < 1.3 without ReleaseApiVersionRule / kwargs.
+orig_rule_cls = svc_mod._RELEASE_API_VERSION_RULE_CLS
+try:
+    svc_mod._RELEASE_API_VERSION_RULE_CLS = None
+    plain_entry = svc_mod._catalog_entry_from_dict({{
+        "plugin_id": "e2e.legacy.plain",
+        "name": "Plain Entry",
+        "github_repo": "nulz-org/plain",
+        "asset_prefix": "plain-",
+        "api_version": "1.0",
+    }})
+    assert plain_entry.plugin_id == "e2e.legacy.plain"
+    try:
+        svc_mod._catalog_entry_from_dict({{
+            "plugin_id": "e2e.legacy.rules",
+            "name": "Rules Entry",
+            "github_repo": "nulz-org/rules",
+            "asset_prefix": "rules-",
+            "api_version": "1.3",
+            "release_api_versions": [{{"min_version": "1.0.0", "api_version": "1.3"}}],
+        }})
+    except RuntimeError as exc:
+        assert "release_api_versions" in str(exc)
+    else:
+        raise AssertionError("expected RuntimeError for release_api_versions on host < 1.3")
+finally:
+    svc_mod._RELEASE_API_VERSION_RULE_CLS = orig_rule_cls
+
+def _legacy_fn(url, *, cache_path=None):
+    del url, cache_path
+
+assert svc_mod._host_api_kwargs(_legacy_fn, None) == {{}}
+try:
+    svc_mod._host_api_kwargs(_legacy_fn, "1.1")
+except RuntimeError as exc:
+    assert "host_api_version" in str(exc)
+else:
+    raise AssertionError("expected RuntimeError for explicit host_api_version on host < 1.3")
 
 # Second call with ETag returns HTTP 304 and serves cached entries
 req_304 = urllib.request.Request({remote_url!r}, headers={{"If-None-Match": '"cat-v1"'}})

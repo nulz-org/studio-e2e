@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import zipfile
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from . import builders as _b
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
 
 
 def build_incompatible_catalog_entry(
@@ -499,5 +502,145 @@ def build_multi_release_catalog_scenario(  # noqa: PLR0913
         "routes": routes,
         "stable_version": stable_version,
         "prerelease_version": prerelease_version,
+        "artifacts": artifacts,
+    }
+
+
+def build_release_compat_catalog_scenario(  # noqa: PLR0913
+    scenario_dir: Path,
+    *,
+    plugin_id: str = "e2e.compat.catalog",
+    name: str = "E2E Multi-API Catalog Plugin",
+    entry_api_version: str = "1.99",
+    release_api_versions: Sequence[Mapping[str, str]] = (),
+    releases: Sequence[Mapping[str, Any]] = (),
+    repo: str = "nulz-org/e2e-compat-plugin",
+    page_size: int | None = None,
+) -> dict[str, Any]:
+    """Generate a mock plugin catalog scenario with per-release ``release_api_versions`` rules."""
+    out_dir = Path(scenario_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    slug = plugin_id.replace(".", "-")
+    asset_prefix = f"{slug}-"
+    asset_suffix = ".zip"
+    routes: dict[str, dict[str, Any]] = {}
+    releases_payload: list[dict[str, Any]] = []
+    artifacts: dict[str, dict[str, str]] = {}
+
+    for idx, spec in enumerate(releases):
+        ver = str(spec["version"])
+        tag = str(spec.get("release_tag") or f"v{ver}")
+        rel_api = str(spec.get("api_version") or "1.0")
+        is_pre = bool(spec.get("prerelease", "-" in ver))
+        published_at = str(spec.get("published_at") or f"2026-0{(idx % 8) + 1:d}-15T12:00:00Z")
+        marker = str(spec.get("marker_value") or f"v{ver}")
+        asset_name = f"{asset_prefix}{ver}{asset_suffix}"
+        zip_path = out_dir / asset_name
+        _zip_out, sha = _b.build_sample_plugin_zip(
+            zip_path,
+            plugin_id=plugin_id,
+            name=name,
+            version=ver,
+            api_version=rel_api,
+            marker_value=marker,
+        )
+        sums_path = out_dir / f"SHA256SUMS-{tag}.txt"
+        sums_path.write_text(_b.build_sha256sums_text([(asset_name, sha)]), encoding="utf-8")
+        asset_url = f"https://github.com/{repo}/releases/download/{tag}/{asset_name}"
+        sums_url = f"https://github.com/{repo}/releases/download/{tag}/SHA256SUMS.txt"
+        routes[asset_url] = {
+            "file_path": str(zip_path),
+            "content_type": "application/zip",
+            "status": 200,
+        }
+        routes[sums_url] = {
+            "file_path": str(sums_path),
+            "content_type": "text/plain; charset=utf-8",
+            "status": 200,
+        }
+        releases_payload.append(
+            {
+                "tag_name": tag,
+                "name": f"{plugin_id} {tag}",
+                "draft": False,
+                "prerelease": is_pre,
+                "published_at": published_at,
+                "html_url": f"https://github.com/{repo}/releases/tag/{tag}",
+                "body": f"Synthetic multi-API release {tag} (API {rel_api}).",
+                "assets": [
+                    {
+                        "name": asset_name,
+                        "browser_download_url": asset_url,
+                        "size": zip_path.stat().st_size,
+                        "content_type": "application/zip",
+                        "digest": f"sha256:{sha}",
+                    },
+                    {
+                        "name": "SHA256SUMS.txt",
+                        "browser_download_url": sums_url,
+                        "size": sums_path.stat().st_size,
+                        "content_type": "text/plain",
+                    },
+                ],
+            }
+        )
+        artifacts[tag] = {
+            "asset_path": str(zip_path),
+            "checksums_path": str(sums_path),
+            "sha256": sha,
+            "api_version": rel_api,
+        }
+
+    base_api_url = f"https://api.github.com/repos/{repo}/releases?per_page=30"
+    if page_size is not None and page_size > 0 and len(releases_payload) > page_size:
+        pages = [
+            releases_payload[idx : idx + page_size]
+            for idx in range(0, len(releases_payload), page_size)
+        ]
+        for page_num, page_items in enumerate(pages, start=1):
+            page_path = out_dir / f"catalog-release-compat-page-{page_num}.json"
+            page_path.write_text(json.dumps(page_items, indent=2) + "\n", encoding="utf-8")
+            page_url = base_api_url if page_num == 1 else f"{base_api_url}&page={page_num}"
+            route: dict[str, Any] = {
+                "file_path": str(page_path),
+                "content_type": "application/json",
+                "status": 200,
+            }
+            if page_num < len(pages):
+                next_url = f"{base_api_url}&page={page_num + 1}"
+                route["headers"] = {"Link": f'<{next_url}>; rel="next"'}
+            routes[page_url] = route
+    else:
+        releases_path = out_dir / "catalog-release-compat.json"
+        releases_path.write_text(json.dumps(releases_payload, indent=2) + "\n", encoding="utf-8")
+        routes[base_api_url] = {
+            "file_path": str(releases_path),
+            "content_type": "application/json",
+            "status": 200,
+        }
+    entry: dict[str, Any] = {
+        "plugin_id": plugin_id,
+        "name": name,
+        "description": "Synthetic per-release API compatibility catalog plugin.",
+        "author": "nulz-e2e",
+        "github_repo": repo,
+        "asset_prefix": asset_prefix,
+        "asset_suffix": asset_suffix,
+        "api_version": entry_api_version,
+        "capabilities": ["logparam_alias"],
+        "homepage": f"https://github.com/{repo}",
+        "tags": ["e2e", "release-compat"],
+    }
+    if release_api_versions:
+        entry["release_api_versions"] = [
+            {
+                "min_version": str(rule["min_version"]),
+                "api_version": str(rule["api_version"]),
+            }
+            for rule in release_api_versions
+        ]
+    return {
+        "entries": [entry],
+        "routes": routes,
         "artifacts": artifacts,
     }
