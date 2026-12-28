@@ -316,6 +316,311 @@ print("__NULZ_VQ_E2E_JSON__:" + json.dumps(payload))
 """
 
 
+_TCM_KLINE_PROBE_SCRIPT = r"""
+import json, sys
+from pathlib import Path
+from nulz.plugins.builtins import create_plugin_host
+from nulz.plugins.host_discovery import load_dir_plugin
+from nulz_studio_sdk import ProtocolError, TransportConfig
+from lab.virtual_ecu.client import VirtualEcuControlClient
+
+vq_dir = Path(sys.argv[1])
+ecu_pack_dir = Path(sys.argv[2])
+addr = sys.argv[3]
+
+host = create_plugin_host(
+    include_dbc=False,
+    include_flashers=False,
+    include_subaru=False,
+    include_entry_points=False,
+)
+vq_rec = load_dir_plugin(host, vq_dir, disabled=frozenset())
+ecu_rec = load_dir_plugin(
+    host,
+    ecu_pack_dir,
+    disabled=frozenset(),
+    enabled=frozenset({"nulz.e2e.ecu_pack"}),
+)
+assert vq_rec.state == "loaded", f"nulz.vq failed: {vq_rec.state} {vq_rec.error}"
+assert ecu_rec.state == "loaded", f"ecu pack failed: {ecu_rec.state} {ecu_rec.error}"
+
+kline_prov = host.transports.get("e2e-virtual-kline")
+tcm_proto = host.protocols.get("nissan-tcm-kline")
+diag_ext = next(
+    (p for p in host.diagnostics.providers() if p.provider_id == "nulz.vq.diagnostics"),
+    None,
+)
+svc_prov = host.service_actions.get("nulz.vq.service_actions")
+assert tcm_proto is not None and diag_ext is not None and svc_prov is not None
+
+kline_cfg = TransportConfig(
+    provider_id="e2e-virtual-kline",
+    interface="kline",
+    channel=addr,
+    bitrate=10400,
+    listen_only=False,
+)
+
+# 1. ServiceActionProvider contract: 20 total actions (+2 RE5R05A TCM K-Line actions).
+all_actions = svc_prov.actions()
+tcm_action_ids = sorted(
+    a.action_id for a in all_actions if a.target_id == "nissan.vq.tcm_kline"
+)
+tcm_target_spec = next(
+    t for t in diag_ext.diagnostic_targets() if t.target_id == "nissan.vq.tcm_kline"
+)
+
+with VirtualEcuControlClient.from_addr(addr) as ctrl, kline_prov.open(kline_cfg) as conn:
+    # Seed realistic live TCM telemetry (3rd gear ~1.529 -> 0x111C=98, 0x1124 wraps around 1.280:
+    # raw=50 -> 0.250 + 1.280 = 1.530 unwrapped; 0x1305 silicon b5=ACC_SIGNAL, b0=CLSD_THL_POS).
+    ctrl.command(
+        "set_tcm_kline_state",
+        clear_logs=True,
+        allow_0xa2=True,
+        allow_0xac=True,
+        allow_0x2c=True,
+        allow_0x12=True,
+        dids={
+            "0x1101": "3C",  # 60 km/h
+            "0x1102": "3C",  # 60 km/h
+            "0x1103": "32",  # 1600 RPM
+            "0x1104": "40",  # 2048 RPM
+            "0x1107": "46",  # 2240 RPM
+            "0x110B": "7C",  # 84 C
+            "0x110C": "7A",  # 82 C
+            "0x110F": "AE",  # 13.92 V
+            "0x111C": "62",  # 98/64 = 1.53125
+            "0x1124": "32",  # 50 * 0.005 + 1.280 = 1.530
+            "0x113C": "3C",  # 60 km/h
+            "0x1304": "00",  # BRAKE_SW=0
+            "0x1305": "21",  # ACC_SIGNAL=1 (b5), CLSD_THL_POS=1 (b0)
+            "0x1306": "40",  # CLSD_THL_POS=1, W/O_THL_POS=0
+            "0x130A": "84",  # P/N
+            "0x130B": "03",  # 3rd gear
+            "0x130D": "03",  # next 3rd gear
+        },
+        freeze_frame={
+            "dtc_raw": 0x1757,
+            "vss_kmh": 48.0,
+            "input_rpm": 1600.0,
+            "engine_rpm": 2048.0,
+            "accel_eighths": 4.0,
+            "gear_ratio": 1.5,
+            "atf_temp_1_c": 82.0,
+            "atf_temp_2_c": 80.0,
+            "tc_slip_rpm": -20.0,
+            "atf_pres_sw_raw": 0x05,
+        },
+    )
+    ctrl.set_dtcs(tcm_kline_dtcs=[[0x1757, 0x60]])
+
+    sess = tcm_proto.create_session(conn)
+    sess.open()
+    try:
+        avail_params = sess.available_parameters()
+        chan_defs = sess.channel_defs()
+        default_keys = sess.default_poll_keys()
+        has_blob_lids = any(p.param_id.startswith("21_") for p in avail_params)
+        chan_defs_has_blob_lids = any(p.param_id.startswith("21_") for p in chan_defs)
+
+        # 2. SID 0x1A Nissan + Bosch identification (and verify bare 21 83 is never transmitted).
+        ctrl.command("set_tcm_kline_state", clear_logs=True)
+        ecu_info = sess.read_ecu_info()
+        ecu_info_pdus = ctrl.get_stats()["tcm_kline_pdu_log"]
+
+        # 3. SID 0x3E TesterPresent keepalive.
+        ctrl.command("set_tcm_kline_state", clear_logs=True)
+        sess.tester_present()
+        tp_pdus = ctrl.get_stats()["tcm_kline_pdu_log"]
+
+        # 4. Bare 3B SID 0x22 & 2B SID 0x21 support bitmap discovery.
+        caps_snap = sess.discover_capabilities()
+        discovered_params = sess.discover_parameters()
+
+        # 5. Fast-poll via SID 0xAC 0x81 + 21 81 04 01.
+        ctrl.command("set_tcm_kline_state", clear_logs=True)
+        sample_ac = sess.poll_once()
+        ac_pdus = ctrl.get_stats()["tcm_kline_pdu_log"]
+
+        # 6. SID 0xA2 0x00 DTCs + SID 0x12 freeze-frame + fallback to SID 0x22 on NRC 0x11.
+        dprov = diag_ext.create_provider(sess)
+        assert dprov is not None
+        ctrl.command("set_tcm_kline_state", clear_logs=True)
+        dtcs_a2 = dprov.read_dtcs()
+        a2_pdus = ctrl.get_stats()["tcm_kline_pdu_log"]
+
+        ctrl.command("set_tcm_kline_state", clear_logs=True)
+        ff_sid12 = dprov.read_freeze_frame()
+        ff12_pdus = ctrl.get_stats()["tcm_kline_pdu_log"]
+
+        ctrl.command("set_tcm_kline_state", clear_logs=True, allow_0x12=False)
+        ff_sid22 = dprov.read_freeze_frame()
+        ff22_pdus = ctrl.get_stats()["tcm_kline_pdu_log"]
+        ctrl.command("set_tcm_kline_state", allow_0x12=True)
+
+        # 7. Preflight-guarded SID 0x14 clear_dtcs: refuse in R + throttle, allow in P/N.
+        ctrl.command(
+            "set_tcm_kline_state",
+            clear_logs=True,
+            dids={"0x130A": "8C", "0x1306": "80"},
+        )
+        clear_refused_msg = ""
+        try:
+            sess.clear_dtcs()
+        except ProtocolError as exc:
+            clear_refused_msg = str(exc)
+        refused_stats = ctrl.get_stats()
+
+        ctrl.command(
+            "set_tcm_kline_state",
+            clear_logs=True,
+            dids={"0x130A": "84", "0x1306": "40"},
+        )
+        clear_ok = sess.clear_dtcs()
+        clear_ok_stats = ctrl.get_stats()
+
+        # 8. Live K-Line check_preconditions() (5 blocking results) + Level 11 & Level 12 resets.
+        pre_unmet = svc_prov.check_preconditions(sess, "nissan.vq.tcm.ws.adaptation_reset")
+
+        # Set KOEO stationary + R + throttle depressed + brake released -> Level 11 passes.
+        ctrl.command(
+            "set_tcm_kline_state",
+            clear_logs=True,
+            dids={
+                "0x1101": "00",
+                "0x1102": "00",
+                "0x1103": "00",
+                "0x1104": "00",
+                "0x1107": "00",
+                "0x113C": "00",
+                "0x130A": "8C",
+                "0x1306": "80",
+                "0x1304": "00",
+            },
+        )
+        pre_l11_ok = svc_prov.check_preconditions(sess, "nissan.vq.tcm.ws.adaptation_reset")
+        pre_l12_brake_fail = svc_prov.check_preconditions(sess, "nissan.vq.tcm.ws.factory_init")
+        ctrl.command("set_tcm_kline_state", clear_logs=True)
+        res_l11 = svc_prov.start_action(
+            sess, "nissan.vq.tcm.ws.adaptation_reset", {}, confirmed=True
+        )
+        l11_stats = ctrl.get_stats()
+        l11_levels = l11_stats["tcm_kline_sid14_levels"]
+        l11_pdus = l11_stats["tcm_kline_pdu_log"]
+
+        # Depress brake (BRAKE_SW=1) -> Level 12 passes, Level 11 fails brake check.
+        ctrl.command("set_tcm_kline_state", clear_logs=True, dids={"0x1304": "08"})
+        pre_l12_ok = svc_prov.check_preconditions(sess, "nissan.vq.tcm.ws.factory_init")
+        pre_l11_brake_fail = svc_prov.check_preconditions(
+            sess, "nissan.vq.tcm.ws.adaptation_reset"
+        )
+        res_l12 = svc_prov.start_action(sess, "nissan.vq.tcm.ws.factory_init", {}, confirmed=True)
+        l12_levels = ctrl.get_stats()["tcm_kline_sid14_levels"]
+    finally:
+        sess.close()
+
+    # 9. Fresh session with 0xAC NRC 0x11 (without read_ecu_info) degrades cleanly to SID 0x22.
+    ctrl.command(
+        "set_tcm_kline_state",
+        clear_logs=True,
+        allow_0xac=False,
+        dids={"0x110B": "7C", "0x111C": "62", "0x1124": "32"},
+    )
+    sess_fallback = tcm_proto.create_session(conn)
+    sess_fallback.open()
+    try:
+        sample_22 = sess_fallback.poll_once()
+        fb22_pdus = ctrl.get_stats()["tcm_kline_pdu_log"]
+    finally:
+        sess_fallback.close()
+
+    # 10. Explicit Bosch SID 0x2C + 21 F0 fast-poll mode.
+    ctrl.command("set_tcm_kline_state", clear_logs=True, allow_0xac=True, allow_0x2c=True)
+    sess_2c = tcm_proto.create_session(conn, fast_poll_mode="0x2c")
+    sess_2c.open()
+    try:
+        sample_2c = sess_2c.poll_once()
+        p2c_pdus = ctrl.get_stats()["tcm_kline_pdu_log"]
+    finally:
+        sess_2c.close()
+
+def _ser_pre(items):
+    return [
+        {"id": r.precondition_id, "passed": bool(r.passed), "blocking": bool(r.blocking)}
+        for r in items
+    ]
+
+payload = {
+    "proto_caps": {
+        "live_polling": bool(tcm_proto.capabilities.live_polling),
+        "fast_poll": bool(tcm_proto.capabilities.fast_poll),
+        "read_dtc": bool(tcm_proto.capabilities.read_dtc),
+        "clear_dtc": bool(tcm_proto.capabilities.clear_dtc),
+        "read_ecu_info": bool(tcm_proto.capabilities.read_ecu_info),
+        "read_memory": bool(tcm_proto.capabilities.read_memory),
+        "work_support": bool(tcm_proto.capabilities.work_support),
+    },
+    "target_supports_freeze_frame": bool(tcm_target_spec.supports_freeze_frame),
+    "target_supports_live_polling": bool(
+        getattr(tcm_target_spec, "supports_live_polling", False)
+    ),
+    "total_service_actions": len(all_actions),
+    "tcm_action_ids": tcm_action_ids,
+    "available_param_count": len(avail_params),
+    "channel_def_count": len(chan_defs),
+    "discovered_param_count": len(discovered_params),
+    "has_blob_lids": has_blob_lids,
+    "chan_defs_has_blob_lids": chan_defs_has_blob_lids,
+    "default_poll_keys": list(default_keys),
+    "supported_did_count": len(caps_snap.supported_dids),
+    "supported_lid_count": len(caps_snap.supported_lids),
+    "ecu_info": {
+        "part_number": ecu_info.part_number,
+        "cal_id": ecu_info.cal_id,
+        "extra": dict(ecu_info.extra),
+    },
+    "ecu_info_pdus": ecu_info_pdus,
+    "tp_pdus": tp_pdus,
+    "sample_ac": dict(sample_ac.values),
+    "ac_pdus": ac_pdus,
+    "sample_22": dict(sample_22.values),
+    "fb22_pdus": fb22_pdus,
+    "sample_2c": dict(sample_2c.values),
+    "p2c_pdus": p2c_pdus,
+    "dtcs_a2": [
+        {"code": d.code, "status_byte": d.status_byte} for d in dtcs_a2
+    ],
+    "a2_pdus": a2_pdus,
+    "ff_sid12": {
+        "dtc_code": ff_sid12.dtc_code,
+        "fields": {f.name: f.value for f in ff_sid12.fields},
+    },
+    "ff12_pdus": ff12_pdus,
+    "ff_sid22": {
+        "dtc_code": ff_sid22.dtc_code,
+        "fields": {f.name: f.value for f in ff_sid22.fields},
+    },
+    "ff22_pdus": ff22_pdus,
+    "clear_refused_msg": clear_refused_msg,
+    "refused_sid14_levels": refused_stats["tcm_kline_sid14_levels"],
+    "clear_ok": bool(clear_ok),
+    "clear_ok_levels": clear_ok_stats["tcm_kline_sid14_levels"],
+    "clear_ok_pdus": clear_ok_stats["tcm_kline_pdu_log"],
+    "pre_unmet": _ser_pre(pre_unmet),
+    "pre_l11_ok": _ser_pre(pre_l11_ok),
+    "pre_l12_brake_fail": _ser_pre(pre_l12_brake_fail),
+    "res_l11": {"status": res_l11.status, "values": dict(res_l11.values)},
+    "l11_levels": l11_levels,
+    "l11_pdus": l11_pdus,
+    "pre_l12_ok": _ser_pre(pre_l12_ok),
+    "pre_l11_brake_fail": _ser_pre(pre_l11_brake_fail),
+    "res_l12": {"status": res_l12.status, "values": dict(res_l12.values)},
+    "l12_levels": l12_levels,
+}
+print("__NULZ_VQ_E2E_JSON__:" + json.dumps(payload))
+"""
+
+
 @pytest.fixture
 def _vq_ecu() -> Iterator[VirtualHitachiServer]:
     server = VirtualHitachiServer(
@@ -677,6 +982,25 @@ def test_vq_diagnostics_ecm_tcm_can_and_tcm_kline(
     )
     assert kline_target is not None, f"Missing nissan.vq.tcm_kline: {kline_targets_payload!r}"
     assert kline_target["compatible"] is True
+    assert kline_target["supports_freeze_frame"] is True
+
+    with VirtualEcuControlClient(_vq_ecu.host, _vq_ecu.port) as ctrl:
+        ctrl.command(
+            "set_tcm_kline_state",
+            clear_logs=True,
+            freeze_frame={
+                "dtc_raw": 0x1757,
+                "vss_kmh": 52.0,
+                "input_rpm": 1600.0,
+                "engine_rpm": 2048.0,
+                "accel_eighths": 4.0,
+                "gear_ratio": 1.5,
+                "atf_temp_1_c": 84.0,
+                "atf_temp_2_c": 82.0,
+                "tc_slip_rpm": -16.0,
+                "atf_pres_sw_raw": 0x05,
+            },
+        )
 
     kline_read = _call_diag_tool_with_confirm(
         kline_client,
@@ -689,6 +1013,20 @@ def test_vq_diagnostics_ecm_tcm_can_and_tcm_kline(
     assert kline_read["protocol_id"] == "nissan-tcm-kline"
     assert any(d.get("code") == "P1757" for d in kline_read["dtcs"])
 
+    kline_ff = _call_diag_tool_with_confirm(
+        kline_client,
+        kline_mcp,
+        "read_freeze_frame",
+        {"target_id": "nissan.vq.tcm_kline", "rationale": "Read TCM K-Line freeze frame"},
+        allow_session=False,
+    )
+    assert kline_ff["approved"] is True
+    assert kline_ff["protocol_id"] == "nissan-tcm-kline"
+    assert kline_ff["dtc_code"] == "P1757"
+    ff_by_name = {f["name"]: f["value"] for f in kline_ff["fields"]}
+    assert ff_by_name["Vehicle Speed"] == pytest.approx(52.0, abs=0.5)
+    assert ff_by_name["ATF Temp 1"] == pytest.approx(84.0, abs=0.5)
+
     kline_clear = _call_diag_tool_with_confirm(
         kline_client,
         kline_mcp,
@@ -699,6 +1037,13 @@ def test_vq_diagnostics_ecm_tcm_can_and_tcm_kline(
     assert kline_clear["approved"] is True
     assert kline_clear["cleared"] is True
 
+    with VirtualEcuControlClient(_vq_ecu.host, _vq_ecu.port) as ctrl:
+        kline_stats = ctrl.get_stats()
+    assert "A200" in kline_stats["tcm_kline_pdu_log"]
+    assert "22130A0401" in kline_stats["tcm_kline_pdu_log"]
+    assert "2213060401" in kline_stats["tcm_kline_pdu_log"]
+    assert kline_stats["tcm_kline_sid14_levels"][-1] == 2
+
     kline_after = _call_diag_tool_with_confirm(
         kline_client,
         kline_mcp,
@@ -708,6 +1053,121 @@ def test_vq_diagnostics_ecm_tcm_can_and_tcm_kline(
     )
     assert kline_after["approved"] is True
     assert kline_after["dtcs"] == []
+
+
+def test_vq_tcm_kline_ddl2_polling_freeze_frame_and_service_actions(
+    studio_dir: Path,
+    studio_python: Path,
+    studio_bin: Path | None,
+    vq_plugin_dir: Path,
+    _vq_ecu: VirtualHitachiServer,  # noqa: PT019
+) -> None:
+    if studio_bin is not None:
+        pytest.skip("Direct NissanTcmKlineSession / ServiceActionProvider probe requires source")  # ty: ignore[invalid-argument-type, too-many-positional-arguments]
+
+    addr = f"{_vq_ecu.host}:{_vq_ecu.port}"
+    probe = _run_studio_python_json(
+        studio_dir,
+        studio_python,
+        _TCM_KLINE_PROBE_SCRIPT,
+        [str(vq_plugin_dir / _VQ_PLUGIN_ID), str(_ECU_PACK_PLUGIN_DIR), addr],
+        timeout=90.0,
+    )
+
+    assert probe["proto_caps"] == {
+        "live_polling": True,
+        "fast_poll": True,
+        "read_dtc": True,
+        "clear_dtc": True,
+        "read_ecu_info": True,
+        "read_memory": True,
+        "work_support": True,
+    }
+    assert probe["target_supports_freeze_frame"] is True
+    assert probe["target_supports_live_polling"] is True
+    assert probe["total_service_actions"] == 20
+    assert probe["tcm_action_ids"] == [
+        "nissan.vq.tcm.ws.adaptation_reset",
+        "nissan.vq.tcm.ws.factory_init",
+    ]
+    assert probe["available_param_count"] == 96
+    assert probe["channel_def_count"] == 96
+    assert probe["discovered_param_count"] == 96
+    assert probe["has_blob_lids"] is False
+    assert probe["chan_defs_has_blob_lids"] is False
+    assert len(probe["default_poll_keys"]) == 18
+    assert probe["supported_did_count"] == 96
+    assert probe["supported_lid_count"] == 12
+
+    ecu_info = probe["ecu_info"]
+    assert ecu_info["part_number"] == "JK04C"
+    assert ecu_info["cal_id"] == "RX2339"
+    assert ecu_info["extra"]["ddl2_id_80"] == "01 08"
+    assert ecu_info["extra"]["bosch_cal_id"] == "149149C3333"
+    assert ecu_info["extra"]["bosch_reprog_counter"] == "2"
+    assert "2183" not in probe["ecu_info_pdus"]
+    assert "3E" in probe["tp_pdus"]
+
+    assert any(pdu.startswith("AC81") for pdu in probe["ac_pdus"])
+    assert "21810401" in probe["ac_pdus"]
+    assert len(probe["sample_ac"]) == 18
+    assert probe["sample_ac"]["tcm:atf_temp_1"] == pytest.approx(84.0, abs=0.5)
+    assert probe["sample_ac"]["tcm:target_gear_ratio"] == pytest.approx(1.53, abs=0.01)
+
+    assert any(pdu.startswith("AC81") for pdu in probe["fb22_pdus"])
+    assert any(pdu.startswith("22") and pdu.endswith("0401") for pdu in probe["fb22_pdus"])
+    assert len(probe["sample_22"]) == 18
+    assert probe["sample_22"]["tcm:atf_temp_1"] == pytest.approx(84.0, abs=0.5)
+    assert probe["sample_22"]["tcm:target_gear_ratio"] == pytest.approx(1.53, abs=0.01)
+
+    assert any(pdu.startswith("2CF0") for pdu in probe["p2c_pdus"])
+    assert "21F0" in probe["p2c_pdus"]
+    assert len(probe["sample_2c"]) == 18
+
+    assert probe["a2_pdus"] == ["A200"]
+    assert probe["dtcs_a2"] == [{"code": "P1757", "status_byte": None}]
+
+    assert "12010401" in probe["ff12_pdus"]
+    assert probe["ff_sid12"]["dtc_code"] == "P1757"
+    assert probe["ff_sid12"]["fields"]["Vehicle Speed"] == pytest.approx(48.0, abs=0.5)
+    assert probe["ff_sid12"]["fields"]["TC Slip Speed"] == pytest.approx(-20.0, abs=1.0)
+
+    assert "12010401" in probe["ff22_pdus"]
+    assert "2214010401" in probe["ff22_pdus"]
+    assert "2215010401" in probe["ff22_pdus"]
+    assert probe["ff_sid22"] == probe["ff_sid12"]
+
+    assert "reverse" in probe["clear_refused_msg"].lower()
+    assert probe["refused_sid14_levels"] == []
+    assert probe["clear_ok"] is True
+    assert probe["clear_ok_levels"] == [2]
+    assert "22130A0401" in probe["clear_ok_pdus"]
+    assert "2213060401" in probe["clear_ok_pdus"]
+
+    assert len(probe["pre_unmet"]) == 5
+    assert all(item["blocking"] is True for item in probe["pre_unmet"])
+    assert any(item["passed"] is False for item in probe["pre_unmet"])
+
+    assert len(probe["pre_l11_ok"]) == 5
+    assert all(item["passed"] is True and item["blocking"] is True for item in probe["pre_l11_ok"])
+    l12_fail_by_id = {item["id"]: item["passed"] for item in probe["pre_l12_brake_fail"]}
+    assert l12_fail_by_id["tcm_brake_depressed"] is False
+    assert probe["res_l11"]["status"] == "completed"
+    assert probe["res_l11"]["values"]["reset_level"] == 11
+    assert len(probe["res_l11"]["values"]["cleared_nvm_blocks"]) == 13
+    assert probe["l11_levels"] == [11]
+    assert "AC8102130A021306021304" in probe["l11_pdus"]
+    assert probe["l11_pdus"][-2:] == ["21810401", "14FF00"]
+
+    assert len(probe["pre_l12_ok"]) == 5
+    assert all(item["passed"] is True and item["blocking"] is True for item in probe["pre_l12_ok"])
+    l11_fail_by_id = {item["id"]: item["passed"] for item in probe["pre_l11_brake_fail"]}
+    assert l11_fail_by_id["tcm_brake_released"] is False
+    assert probe["res_l12"]["status"] == "completed"
+    assert probe["res_l12"]["values"]["reset_level"] == 12
+    assert len(probe["res_l12"]["values"]["cleared_nvm_blocks"]) == 14
+    assert "0x0C" in probe["res_l12"]["values"]["cleared_nvm_blocks"]
+    assert probe["l12_levels"] == [12]
 
 
 def test_vq_flashers_hitachi_can_and_tcm_mpc555(
@@ -809,8 +1269,8 @@ def test_vq_flashers_hitachi_can_and_tcm_mpc555(
     assert tcm_caps["read_only_default"] is True
 
     tcm_ident = probe["tcm_ident"]
-    assert "31036" in str(tcm_ident["ecu_id"])
-    assert "JK00A" in str(tcm_ident["ecu_id"])
+    assert tcm_ident["ecu_id"] == "JK04C"
+    assert tcm_ident["rom_id"] == "JK04C_RX2339"
     assert tcm_ident["mcu"] == "MPC555"
     assert tcm_ident["rom_size"] == MPC555_ROM_SIZE
 
