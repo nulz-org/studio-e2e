@@ -11,7 +11,12 @@ SSM_HEADER_BYTE = 0x80
 SSM_ECU_DST = 0x10
 SSM_TESTER_SRC = 0xF0
 
-_SSM_INIT_RESPONSE = b"\xff\xa1\xb2\xc3\xe2\xe5\x59\x4e\x01\xff\x0f\x00\x00\x00\x00\x00\x01"
+# 3B SSM ID + 5B ECU ID ("E2E5594E01") + capability bytes:
+# cap[8]=0xFF (P2, P7, P8, P9, P11, P13, P24), cap[9]=0x8F (bit7=P25 + low bits),
+# cap[10]=0x51 (bits 6/4/0 enabled for S1/S10/S2; bit 5=0 for S99).
+_SSM_INIT_BODY = b"\xa1\xb2\xc3\xe2\xe5\x59\x4e\x01\xff\x8f\x51\x00\x00\x00\x00\x01"
+_SSM_INIT_RESPONSE = b"\xff" + _SSM_INIT_BODY
+_SSM_CAN_INIT_RESPONSE = b"\xea" + _SSM_INIT_BODY
 
 
 def _clamp_u8(val: float) -> int:
@@ -81,10 +86,17 @@ def _handle_write_addr(state: VirtualEcuState, req: bytes) -> bytes:
     return bytes((0xF8, val))
 
 
-def handle_ssm_payload(state: VirtualEcuState, req: bytes) -> bytes:
+def handle_ssm_payload(
+    state: VirtualEcuState,
+    req: bytes,
+    *,
+    allow_can_init: bool = False,
+) -> bytes:
     """Dispatch a raw SSM2 command payload (shared by CAN ISO-TP and K-Line)."""
     cmd = req[0]
     state.stats["ssm_requests"] += 1
+    if cmd == 0xAA:
+        return _SSM_CAN_INIT_RESPONSE if allow_can_init else bytes((0x7F, cmd, 0x11))
     handlers = {
         0xBF: lambda: _SSM_INIT_RESPONSE,
         0xA8: lambda: _handle_read_addrs(state, req),
