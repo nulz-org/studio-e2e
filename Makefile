@@ -18,10 +18,16 @@ VQ_DIR_ARGS := $(if $(strip $(VQ_DIR)),--vq-dir "$(VQ_DIR)",)
 VISUAL_MODE ?= auto
 VISUAL_GOLDENS_DIR ?= visual/goldens
 VISUAL_REPORT_DIR ?= $(ARTIFACTS_DIR)/visual-report
+PERF_MODE ?= observe
+PERF_REPORT_DIR ?= $(ARTIFACTS_DIR)/perf
+PERF_APPEND_REPORT ?= 0
+PERF_VQ_APPEND_REPORT ?= 1
+PERF_APPEND_ARGS := $(if $(filter 1 true yes,$(PERF_APPEND_REPORT)),--perf-append-report,)
+PERF_VQ_APPEND_ARGS := $(if $(filter 1 true yes,$(PERF_VQ_APPEND_REPORT)),--perf-append-report,)
 DOCKER_VISUAL_IMAGE ?= nulz-studio-e2e-visual:local
 DOCKER_PLATFORM ?= linux/amd64
 
-.PHONY: help sync check static-check lint format-check typecheck typecheck-bridge typecheck-lab-plugins check-deps check-deadcode check-file-limits check-shell check-workflows check-toml hooks-install test-unit test-e2e test-plugin-conformance test-plugin-vq test-plugins test-visual coverage coverage-report docker-visual-build docker-visual-test docker-visual-update-goldens test-all clean
+.PHONY: help sync check static-check lint format-check typecheck typecheck-bridge typecheck-lab-plugins check-deps check-deadcode check-file-limits check-shell check-workflows check-toml hooks-install test-unit test-e2e test-plugin-conformance test-plugin-vq test-plugins test-visual test-perf test-perf-vq coverage coverage-report docker-visual-build docker-visual-test docker-visual-update-goldens test-all clean
 
 help:
 	@echo "nulz studio E2E targets:"
@@ -45,6 +51,8 @@ help:
 	@echo "  make test-plugin-vq     Run deep nulz.vq plugin regression suite under plugin_suites/vq/"
 	@echo "  make test-plugins       Run all plugin conformance and ecosystem suites under plugin_suites/"
 	@echo "  make test-visual        Run visual regression suite"
+	@echo "  make test-perf          Run core out-of-process performance regression suite under perf_suites/core/"
+	@echo "  make test-perf-vq       Run nulz.vq out-of-process performance regression suite under perf_suites/vq/"
 	@echo "  make coverage           Collect multi-layer coverage (COVERAGE_LAYERS=$(COVERAGE_LAYERS)) and generate reports"
 	@echo "  make coverage-report    Rebuild coverage reports from existing data under COVERAGE_DIR"
 	@echo "  make test-all           Run check, typecheck-bridge, typecheck-lab-plugins, test-unit, and test-e2e"
@@ -159,6 +167,29 @@ test-visual:
 		--visual-mode "$(VISUAL_MODE)" \
 		--visual-goldens-dir "$(VISUAL_GOLDENS_DIR)" \
 		--visual-report-dir "$(VISUAL_REPORT_DIR)"
+
+test-perf:
+	$(UV_RUN) pytest -q perf_suites/core \
+		--studio-dir "$(STUDIO_DIR)" \
+		$(STUDIO_PYTHON_ARGS) \
+		--qpa-platform "$(QPA_PLATFORM)" \
+		--artifacts-dir "$(ARTIFACTS_DIR)" \
+		--perf-mode "$(PERF_MODE)" \
+		--perf-report-dir "$(PERF_REPORT_DIR)" \
+		$(PERF_APPEND_ARGS)
+
+test-perf-vq:
+	$(UV_RUN) pytest -q perf_suites/vq \
+		--studio-dir "$(STUDIO_DIR)" \
+		$(STUDIO_PYTHON_ARGS) \
+		--vq-dir "$(VQ_DIR)" \
+		$(PLUGIN_ZIP_ARGS) \
+		$(PLUGIN_PATH_ARGS) \
+		--qpa-platform "$(QPA_PLATFORM)" \
+		--artifacts-dir "$(ARTIFACTS_DIR)" \
+		--perf-mode "$(PERF_MODE)" \
+		--perf-report-dir "$(PERF_REPORT_DIR)" \
+		$(PERF_VQ_APPEND_ARGS)
 
 coverage:
 	$(UV_RUN) python scripts/measure_coverage.py run \

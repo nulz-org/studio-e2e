@@ -9,7 +9,6 @@ import queue
 import sys
 import threading
 import time
-import tomllib
 from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
@@ -20,11 +19,9 @@ if __package__ in (None, ""):
     if _REPO_ROOT not in sys.path:
         sys.path.insert(0, _REPO_ROOT)
 
-from lab.mock_cli_agent import mcp_http
 from lab.mock_cli_agent._triggers import (
     CAN_TX_DANGEROUS_TRIGGER,
     CODEX_PERMISSION_TRIGGER,
-    DASHBOARD_MCP_NAME,
     ECHO_AGREEMENTS_TRIGGER,
     ERROR_TURN_TRIGGER,
     NEAR_LIMIT_TRIGGER,
@@ -38,8 +35,12 @@ from lab.mock_cli_agent._triggers import (
     WIDE_TABLE_DEEPLINKS_TRIGGER,
     WORK_STEPS_TRIGGER,
     TurnCtx,
+    arg_value,
+    extract_acp_mcp,
     extract_agreements,
     is_auto_title_prompt,
+    load_claude_mcp,
+    load_codex_mcp,
     parse_slow_turn_seconds,
     recoverable_marker_path,
     user_prompt_text,
@@ -116,16 +117,6 @@ def _rpc_error(req_id: object, code: int, message: str) -> None:
 
 def _rpc_notify(method: str, params: Mapping[str, Any]) -> None:
     _emit_json({"jsonrpc": "2.0", "method": method, "params": dict(params)})
-
-
-def _arg_value(argv: Sequence[str], flag: str) -> str:
-    prefix = f"{flag}="
-    for idx, token in enumerate(argv):
-        if token == flag and idx + 1 < len(argv):
-            return argv[idx + 1]
-        if token.startswith(prefix):
-            return token[len(prefix) :]
-    return ""
 
 
 def _extract_text_content(raw: object) -> str:
@@ -260,59 +251,6 @@ def _make_turn_ctx(  # noqa: PLR0913, PLR0917
     )
 
 
-def _load_claude_mcp(argv: Sequence[str]) -> tuple[str, str]:
-    raw_path = _arg_value(argv, "--mcp-config")
-    cfg = Path(raw_path) if raw_path else None
-    try:
-        doc = json.loads(cfg.read_text(encoding="utf-8")) if cfg and cfg.is_file() else {}
-    except (OSError, ValueError):
-        return "", ""
-    srv = (doc.get("mcpServers") or {}).get(DASHBOARD_MCP_NAME) if isinstance(doc, dict) else None
-    if not isinstance(srv, dict):
-        return "", ""
-    hdrs = srv.get("headers") if isinstance(srv.get("headers"), dict) else {}
-    token = mcp_http.parse_bearer_header(str(hdrs.get("Authorization") or ""))
-    return str(srv.get("url") or "").strip(), token
-
-
-def _load_codex_mcp() -> tuple[str, str]:
-    home = os.environ.get("CODEX_HOME", "").strip()
-    cfg = Path(home) / "config.toml" if home else None
-    try:
-        doc = tomllib.loads(cfg.read_text(encoding="utf-8")) if cfg and cfg.is_file() else {}
-    except (OSError, tomllib.TOMLDecodeError):
-        return "", ""
-    srv = (doc.get("mcp_servers") or {}).get(DASHBOARD_MCP_NAME)
-    if not isinstance(srv, dict):
-        return "", ""
-    env_var = str(srv.get("bearer_token_env_var") or "").strip()
-    return str(srv.get("url") or "").strip(), os.environ.get(env_var, "").strip() if env_var else ""
-
-
-def _extract_acp_mcp(raw_servers: object) -> tuple[str, str]:
-    items = raw_servers if isinstance(raw_servers, list) else ()
-    for srv in items:
-        if not isinstance(srv, dict) or srv.get("name") != DASHBOARD_MCP_NAME:
-            continue
-        hdrs = srv.get("headers")
-        pairs = (
-            [
-                (str(h.get("name") or ""), str(h.get("value") or ""))
-                for h in hdrs
-                if isinstance(h, dict)
-            ]
-            if isinstance(hdrs, list)
-            else [(str(k), str(v or "")) for k, v in hdrs.items()]
-            if isinstance(hdrs, dict)
-            else []
-        )
-        token = next(
-            (mcp_http.parse_bearer_header(v) for k, v in pairs if k.lower() == "authorization"), ""
-        )
-        return str(srv.get("url") or "").strip(), token
-    return "", ""
-
-
 def _handle_claude_control_request(msg: Mapping[str, Any]) -> bool:
     req_id = msg.get("request_id")
     raw_req = msg.get("request")
@@ -375,8 +313,8 @@ def _emit_claude_delta(sid: str, kind: str, field_name: str, text: str) -> None:
 
 
 def _run_claude(argv: Sequence[str]) -> int:
-    mcp_url, bearer_token = _load_claude_mcp(argv)
-    resumed_sid = _arg_value(argv, "--resume")
+    mcp_url, bearer_token = load_claude_mcp(argv)
+    resumed_sid = arg_value(argv, "--resume")
     sid = resumed_sid or "claude-session-1"
     io = _TurnIO()
     while True:
@@ -392,6 +330,10 @@ def _run_claude(argv: Sequence[str]) -> int:
         raw_msg = msg.get("message")
         prompt = _extract_text_content(raw_msg.get("content") if isinstance(raw_msg, dict) else "")
         ctx = _make_turn_ctx("claude", argv, mcp_url, bearer_token, prompt, "MOCK_CLAUDE_OK")
+
+        def _emit_claude_text(text: str) -> None:
+            _emit_claude_delta(sid, "text_delta", "text", text)
+
         if ctx.run_triggers(
             io,
             request_permission=lambda: _request_claude_permission(io),
@@ -400,6 +342,7 @@ def _run_claude(argv: Sequence[str]) -> int:
                 sid, "thinking_delta", "thinking", "Working..."
             ),
             on_thinking=lambda text: _emit_claude_delta(sid, "thinking_delta", "thinking", text),
+            on_text=_emit_claude_text,
             is_resumed=bool(resumed_sid),
             thread_id=resumed_sid,
         ):
@@ -415,9 +358,7 @@ def _run_claude(argv: Sequence[str]) -> int:
                 }
             )
             return 0
-        full_text = ctx.format_reply()
-        ctx.record(reply=full_text)
-        _emit_claude_delta(sid, "text_delta", "text", full_text)
+        full_text = ctx.finish_reply(_emit_claude_text)
         usage = (
             {"input_tokens": 180000, "output_tokens": 1000, "context_window": 200000}
             if ctx.near_limit
@@ -502,9 +443,15 @@ def _handle_codex_turn_start(
     thread_id = str(params.get("threadId") or state["thread_id"])
     turn_id = f"codex-turn-{state['turn_counter']}"
     _rpc_result(req_id, {"turn": {"id": turn_id, "status": "inProgress"}})
-    mcp_url, bearer_token = _load_codex_mcp()
+    mcp_url, bearer_token = load_codex_mcp()
     prompt = _extract_text_content(params.get("input"))
     ctx = _make_turn_ctx("codex", argv, mcp_url, bearer_token, prompt, "MOCK_CODEX_OK")
+
+    def _emit_codex_text(text: str) -> None:
+        _rpc_notify(
+            "item/agentMessage/delta", {"threadId": thread_id, "turnId": turn_id, "delta": text}
+        )
+
     if ctx.run_triggers(
         io,
         request_permission=lambda: _request_codex_permission(
@@ -514,6 +461,7 @@ def _handle_codex_turn_start(
         on_thinking=lambda text: _rpc_notify(
             "item/reasoning/delta", {"threadId": thread_id, "turnId": turn_id, "delta": text}
         ),
+        on_text=_emit_codex_text,
         is_resumed=bool(state.get("resumed_thread", False)),
         thread_id=thread_id,
     ):
@@ -522,11 +470,7 @@ def _handle_codex_turn_start(
     if ctx.error_message:
         _codex_turn_done(thread_id, turn_id, "failed", error=ctx.error_message)
         return
-    full_text = ctx.format_reply()
-    ctx.record(reply=full_text)
-    _rpc_notify(
-        "item/agentMessage/delta", {"threadId": thread_id, "turnId": turn_id, "delta": full_text}
-    )
+    ctx.finish_reply(_emit_codex_text)
     last = (
         {"inputTokens": 115000, "outputTokens": 1000, "totalTokens": 116000}
         if ctx.near_limit
@@ -647,6 +591,11 @@ def _handle_acp_prompt(  # noqa: PLR0913
         _extract_text_content(params.get("prompt")),
         "MOCK_ACP_OK",
     )
+
+    def _emit_acp_text(text: str) -> None:
+        chunk = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}
+        _rpc_notify("session/update", {"sessionId": sid, "update": chunk})
+
     if ctx.run_triggers(
         io,
         request_permission=lambda: _request_acp_permission(io, session_id=sid),
@@ -661,6 +610,7 @@ def _handle_acp_prompt(  # noqa: PLR0913
                 },
             },
         ),
+        on_text=_emit_acp_text,
         is_resumed=(sid in resumed_sessions),
         thread_id=sid,
     ):
@@ -669,10 +619,7 @@ def _handle_acp_prompt(  # noqa: PLR0913
     if ctx.error_message:
         _rpc_error(req_id, -32001 if ctx.recoverable_error else -32000, ctx.error_message)
         return
-    full_text = ctx.format_reply()
-    ctx.record(reply=full_text)
-    chunk = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": full_text}}
-    _rpc_notify("session/update", {"sessionId": sid, "update": chunk})
+    ctx.finish_reply(_emit_acp_text)
     u = (
         {
             "sessionUpdate": "usage_update",
@@ -710,7 +657,7 @@ def _dispatch_acp_session_open(  # noqa: PLR0913
     else:
         sid = str(params.get("sessionId") or "acp-session-1")
         resumed_sessions.add(sid)
-    sessions_mcp[sid] = _extract_acp_mcp(params.get("mcpServers"))
+    sessions_mcp[sid] = extract_acp_mcp(params.get("mcpServers"))
     _rpc_result(req_id, {"sessionId": sid, "configOptions": _ACP_CONFIG_OPTIONS})
 
 

@@ -16,7 +16,7 @@ from .protocol_ssm import (
 )
 from .protocol_state import VirtualEcuState
 from .protocol_uds import handle_uds_request
-from .rom_fixture import encode_dbc_telemetry_frame
+from .rom_fixture import encode_dbc_telemetry_frame, encode_perf_telemetry_frames
 
 OBD2_FUNCTIONAL_TX_ID = 0x7DF
 ECU_REQUEST_CAN_ID = 0x7E0
@@ -268,11 +268,13 @@ class VirtualEcuCore:
     def __init__(self) -> None:
         self.state = VirtualEcuState()
         self.isotp = IsoTpEcuLink()
+        self._perf_tick = 0
 
     def reset(self) -> None:
         """Reset ROM image, telemetry, DTCs, faults, logs, and ISO-TP state."""
         self.state = VirtualEcuState()
         self.isotp.reset()
+        self._perf_tick = 0
 
     def broadcast_frame(self) -> tuple[int, bytes]:
         """Encode the periodic CAN ID ``0x200`` DBC telemetry frame."""
@@ -282,6 +284,25 @@ class VirtualEcuCore:
             throttle_pct=self.state.throttle_pct,
             vbat_v=self.state.vbat_v,
         )
+
+    def broadcast_batch(self, batch_size: int) -> list[tuple[int, bytes]]:
+        """Encode ``batch_size`` modulated telemetry frames across ``0x200..0x203``."""
+        count = max(1, int(batch_size))
+        if count == 1:
+            return [self.broadcast_frame()]
+        out: list[tuple[int, bytes]] = []
+        while len(out) < count:
+            self._perf_tick += 1
+            cycle = encode_perf_telemetry_frames(
+                self._perf_tick,
+                rpm=self.state.rpm,
+                coolant_c=self.state.coolant_c,
+                throttle_pct=self.state.throttle_pct,
+                vbat_v=self.state.vbat_v,
+            )
+            remaining = count - len(out)
+            out.extend(cycle[:remaining])
+        return out
 
     def _dispatch_payload(self, req: bytes, *, allow_uds_and_ssm: bool) -> list[bytes]:
         if not req:

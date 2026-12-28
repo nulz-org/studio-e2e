@@ -7,11 +7,13 @@ import json
 import os
 import re
 import tempfile
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from lab.mock_cli_agent import mcp_http
+from lab.mock_cli_agent._perf_burst import run_perf_burst
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -74,6 +76,69 @@ WIDE_TABLE_DEEPLINKS_MD = (
     "| engine_rpm | 850 | 2400 | 6200 | RPM | OBD2 | OK | Steady cruise |\n"
     "| coolant_temp | 82 | 88 | 94 | C | OBD2 | OK | Normal band |\n"
 )
+
+
+def arg_value(argv: Sequence[str], flag: str) -> str:
+    prefix = f"{flag}="
+    for idx, token in enumerate(argv):
+        if token == flag and idx + 1 < len(argv):
+            return argv[idx + 1]
+        if token.startswith(prefix):
+            return token[len(prefix) :]
+    return ""
+
+
+def load_claude_mcp(argv: Sequence[str]) -> tuple[str, str]:
+    raw_path = arg_value(argv, "--mcp-config")
+    cfg = Path(raw_path) if raw_path else None
+    try:
+        doc = json.loads(cfg.read_text(encoding="utf-8")) if cfg and cfg.is_file() else {}
+    except (OSError, ValueError):
+        return "", ""
+    srv = (doc.get("mcpServers") or {}).get(DASHBOARD_MCP_NAME) if isinstance(doc, dict) else None
+    if not isinstance(srv, dict):
+        return "", ""
+    hdrs = srv.get("headers") if isinstance(srv.get("headers"), dict) else {}
+    token = mcp_http.parse_bearer_header(str(hdrs.get("Authorization") or ""))
+    return str(srv.get("url") or "").strip(), token
+
+
+def load_codex_mcp() -> tuple[str, str]:
+    home = os.environ.get("CODEX_HOME", "").strip()
+    cfg = Path(home) / "config.toml" if home else None
+    try:
+        doc = tomllib.loads(cfg.read_text(encoding="utf-8")) if cfg and cfg.is_file() else {}
+    except (OSError, tomllib.TOMLDecodeError):
+        return "", ""
+    srv = (doc.get("mcp_servers") or {}).get(DASHBOARD_MCP_NAME)
+    if not isinstance(srv, dict):
+        return "", ""
+    env_var = str(srv.get("bearer_token_env_var") or "").strip()
+    return str(srv.get("url") or "").strip(), os.environ.get(env_var, "").strip() if env_var else ""
+
+
+def extract_acp_mcp(raw_servers: object) -> tuple[str, str]:
+    items = raw_servers if isinstance(raw_servers, list) else ()
+    for srv in items:
+        if not isinstance(srv, dict) or srv.get("name") != DASHBOARD_MCP_NAME:
+            continue
+        hdrs = srv.get("headers")
+        pairs = (
+            [
+                (str(h.get("name") or ""), str(h.get("value") or ""))
+                for h in hdrs
+                if isinstance(h, dict)
+            ]
+            if isinstance(hdrs, list)
+            else [(str(k), str(v or "")) for k, v in hdrs.items()]
+            if isinstance(hdrs, dict)
+            else []
+        )
+        token = next(
+            (mcp_http.parse_bearer_header(v) for k, v in pairs if k.lower() == "authorization"), ""
+        )
+        return str(srv.get("url") or "").strip(), token
+    return "", ""
 
 
 def workbench_context_text(prompt: str) -> str:
@@ -287,6 +352,7 @@ class TurnCtx:
     near_limit: bool = False
     error_message: str = ""
     recoverable_error: bool = False
+    streamed_text: str = ""
 
     def __post_init__(self) -> None:
         self.mcp_calls = mcp_http.execute_mcp_directives(
@@ -408,6 +474,36 @@ class TurnCtx:
             )
         return False
 
+    def _run_early_exit_triggers(
+        self,
+        user_text: str,
+        *,
+        is_resumed: bool,
+        thread_id: str,
+        on_thinking: Callable[[str], None] | None,
+        on_text: Callable[[str], None] | None,
+    ) -> bool:
+        if ERROR_TURN_TRIGGER in user_text:
+            self.error_message = "E2E_ERROR_TURN: simulated non-recoverable engine failure"
+            self.recoverable_error = False
+            self.record(error=self.error_message)
+            return True
+        if self._run_recoverable_thread_err(user_text, is_resumed=is_resumed, thread_id=thread_id):
+            self.record(error=self.error_message)
+            return True
+        burst_text = run_perf_burst(
+            user_text,
+            mcp_url=self.mcp_url,
+            bearer_token=self.bearer_token,
+            call_tool=self._call_tool,
+            on_thinking=on_thinking,
+            on_text=on_text,
+        )
+        if burst_text is not None:
+            self.streamed_text = burst_text
+            return True
+        return False
+
     def run_triggers(  # noqa: PLR0913
         self,
         io: Any,  # noqa: ANN401
@@ -416,6 +512,7 @@ class TurnCtx:
         on_cancel: Callable[[dict[str, Any]], bool],
         on_slow_start: Callable[[], None] | None = None,
         on_thinking: Callable[[str], None] | None = None,
+        on_text: Callable[[str], None] | None = None,
         is_resumed: bool = False,
         thread_id: str = "",
     ) -> bool:
@@ -423,13 +520,13 @@ class TurnCtx:
         if is_auto_title_prompt(self.prompt, mcp_url=self.mcp_url):
             return False
         user_text = user_prompt_text(self.prompt)
-        if ERROR_TURN_TRIGGER in user_text:
-            self.error_message = "E2E_ERROR_TURN: simulated non-recoverable engine failure"
-            self.recoverable_error = False
-            self.record(error=self.error_message)
-            return False
-        if self._run_recoverable_thread_err(user_text, is_resumed=is_resumed, thread_id=thread_id):
-            self.record(error=self.error_message)
+        if self._run_early_exit_triggers(
+            user_text,
+            is_resumed=is_resumed,
+            thread_id=thread_id,
+            on_thinking=on_thinking,
+            on_text=on_text,
+        ):
             return False
         self._run_work_steps(user_text, on_thinking)
         self._run_question()
@@ -461,6 +558,16 @@ class TurnCtx:
             encoded = json.dumps(self.mcp_calls, ensure_ascii=False, separators=(",", ":"))
             reply = f"{reply}\nMCP_RESULTS={encoded}"
         return reply
+
+    def finish_reply(self, on_text: Callable[[str], None]) -> str:
+        """Record the turn reply and emit text delta unless already streamed."""
+        if self.streamed_text:
+            self.record(reply=self.streamed_text)
+            return self.streamed_text
+        full_text = self.format_reply()
+        self.record(reply=full_text)
+        on_text(full_text)
+        return full_text
 
     def record(self, *, reply: str = "", cancelled: bool = False, error: str = "") -> None:
         trace: dict[str, Any] = {

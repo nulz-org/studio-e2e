@@ -34,6 +34,8 @@ jobs:
       studio_ref: ${{ inputs.studio_ref || 'master' }}
       macos_runner: ${{ inputs.macos_runner || 'macos-26' }}
       collect_coverage: true
+      run_perf: true
+      perf_mode: observe
       summary_title: "E2E Nightly Summary (source)"
 
   resolve-latest-release:
@@ -65,4 +67,5 @@ jobs:
       macos_runner: ${{ inputs.macos_runner || 'macos-26' }}
       run_windows: true
       run_plugin_suites: true
+      run_perf: false
       summary_title: "E2E Nightly Summary (packaged ${{ needs.resolve-latest-release.outputs.tag }})"

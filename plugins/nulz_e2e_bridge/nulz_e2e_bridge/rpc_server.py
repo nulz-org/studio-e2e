@@ -20,6 +20,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication, QWidget
 
 from . import PLUGIN_ID
+from ._actions_perf import stop_perf_probe_for_window
 from ._actions_plugins import execute_plugin_mcp_call, resolve_plugin_mcp_call
 from .actions import ACTIONS, ActionResult, DeferredAction, dispatch_action
 from .locators import BridgeError
@@ -489,6 +490,9 @@ class BridgeServerController:
 
         for state in pending:
             state.finish(error=BridgeError("NOT_READY", "bridge server stopped"))
+
+        with contextlib.suppress(RuntimeError):
+            stop_perf_probe_for_window(self.window)
 
         with contextlib.suppress(RuntimeError):
             self.window.removeEventFilter(self._watcher)

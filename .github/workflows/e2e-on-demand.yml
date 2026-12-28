@@ -61,6 +61,19 @@ on:
         required: false
         type: boolean
         default: false
+      run_perf:
+        description: "Run out-of-process performance regression suites (source runs only)"
+        required: false
+        type: boolean
+        default: false
+      perf_mode:
+        description: "Performance suite mode (observe records metrics; enforce gates invariants)"
+        required: false
+        type: choice
+        default: "observe"
+        options:
+          - observe
+          - enforce
 
 permissions:
   contents: read
@@ -85,4 +98,6 @@ jobs:
       vq_ref: ${{ inputs.vq_ref || 'master' }}
       pytest_args: ${{ inputs.pytest_args }}
       collect_coverage: ${{ inputs.collect_coverage }}
+      run_perf: ${{ inputs.run_perf }}
+      perf_mode: ${{ inputs.perf_mode }}
       summary_title: "E2E On-Demand Summary"

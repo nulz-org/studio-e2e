@@ -13,6 +13,12 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from harness.app_launcher import REPO_ROOT, LaunchConfig, StudioSession, launch_studio
+from harness.perf_report import (
+    JSON_REPORT_NAME,
+    MARKDOWN_REPORT_NAME,
+    PerfMode,
+    PerfScenarioRecorder,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -151,6 +157,34 @@ def register_pytest_options(parser: pytest.Parser) -> None:
         default=os.environ.get("NULZ_E2E_VQ_DIR"),
         help="Path to local nulz-org/vq checkout.",
     )
+    group.addoption(
+        "--perf-mode",
+        action="store",
+        default="observe",
+        choices=("observe", "enforce"),
+        help=(
+            "Performance suite mode: observe records metrics and statuses without failing "
+            "invariant gates; enforce fails pytest on deterministic invariant or freeze violations."
+        ),
+    )
+    group.addoption(
+        "--perf-report-dir",
+        action="store",
+        default=None,
+        help=(
+            "Directory where perf-report.json and perf-report.md are written "
+            "(defaults to <artifacts-dir>/perf or artifacts/perf)."
+        ),
+    )
+    group.addoption(
+        "--perf-append-report",
+        action="store_true",
+        default=False,
+        help=(
+            "Preserve existing scenario entries in --perf-report-dir instead of resetting "
+            "once at session start."
+        ),
+    )
 
 
 def _resolve_visual_report_dir(config: pytest.Config) -> Path:
@@ -172,6 +206,24 @@ def _reset_visual_report_dir(report_dir: Path) -> None:
     for child in report_dir.iterdir():
         if child.is_dir() and not child.is_symlink() and (child / "report.html").is_file():
             shutil.rmtree(child)
+
+
+def _resolve_perf_report_dir(config: pytest.Config) -> Path:
+    raw = config.getoption("--perf-report-dir")
+    if raw is not None and str(raw).strip():
+        return Path(raw).expanduser().resolve()
+    raw_artifacts = config.getoption("--artifacts-dir")
+    if raw_artifacts is not None and str(raw_artifacts).strip():
+        return (Path(raw_artifacts).expanduser().resolve() / "perf").resolve()
+    return (REPO_ROOT / "artifacts" / "perf").resolve()
+
+
+def _reset_perf_report_dir(report_dir: Path) -> None:
+    """Clear stale perf report outputs without touching unrelated files."""
+    for filename in (JSON_REPORT_NAME, MARKDOWN_REPORT_NAME):
+        candidate = report_dir / filename
+        if candidate.is_file() or candidate.is_symlink():
+            candidate.unlink()
 
 
 @pytest.fixture
@@ -249,6 +301,51 @@ def visual_report_dir(
 @pytest.fixture
 def visual_always_report(request: pytest.FixtureRequest) -> bool:
     return bool(request.config.getoption("--visual-always-report"))
+
+
+@pytest.fixture
+def perf_mode(request: pytest.FixtureRequest) -> PerfMode:
+    raw = str(request.config.getoption("--perf-mode")).strip().lower()
+    return "enforce" if raw == "enforce" else "observe"
+
+
+@pytest.fixture(scope="session")
+def perf_append_report(request: pytest.FixtureRequest) -> bool:
+    return bool(request.config.getoption("--perf-append-report"))
+
+
+@pytest.fixture(scope="session")
+def perf_report_session_init(
+    request: pytest.FixtureRequest,
+    perf_append_report: bool,  # noqa: FBT001
+) -> Path:
+    report_dir = _resolve_perf_report_dir(request.config)
+    if not perf_append_report and report_dir.is_dir():
+        _reset_perf_report_dir(report_dir)
+    return report_dir
+
+
+@pytest.fixture
+def perf_report_dir(
+    request: pytest.FixtureRequest,
+    perf_report_session_init: Path,
+) -> Path:
+    del perf_report_session_init
+    return _resolve_perf_report_dir(request.config)
+
+
+@pytest.fixture
+def perf_recorder(
+    perf_mode: PerfMode,
+    perf_report_dir: Path,
+    qpa_platform: str | None,
+) -> PerfScenarioRecorder:
+    """Fixture recording performance scenario results into JSON/Markdown reports."""
+    return PerfScenarioRecorder(
+        mode=perf_mode,
+        report_dir=perf_report_dir,
+        qpa_platform=qpa_platform,
+    )
 
 
 @pytest.fixture
