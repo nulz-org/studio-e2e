@@ -7,6 +7,7 @@ import importlib.util
 import json
 import struct
 import sys
+from array import array
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -27,6 +28,7 @@ from harness.perf_client import (
 from harness.perf_report import (
     JSON_REPORT_NAME,
     MARKDOWN_REPORT_NAME,
+    PerfCheck,
     PerfScenarioRecorder,
     PerfScenarioResult,
     aggregate_status,
@@ -264,7 +266,9 @@ def test_perf_report_observe_enforce_and_multi_suite_merge(tmp_path: Path) -> No
         unit="ms/s",
     )
     assert chk_fail_obs.status == "fail_if_enforced"
+    assert chk_fail_obs.gate == "observe"
     assert chk_warn.status == "warn"
+    assert chk_warn.gate == "warn"
     assert aggregate_status((chk_warn, chk_fail_obs)) == "fail_if_enforced"
 
     res_core = obs_rec.record(
@@ -319,10 +323,46 @@ def test_perf_report_observe_enforce_and_multi_suite_merge(tmp_path: Path) -> No
     assert "core.can_stream_recording_on" in md_text
     assert "vq.can_v3_stream_mlg" in md_text
     assert "fail_if_enforced" in md_text
+    assert "| Gate |" in md_text
     assert "nulz-org/vq#342" in md_text
 
-    # Enforce mode persists report and raises AssertionError on failing invariant.
+    # Legacy JSON without an explicit gate field derives gate safely from status.
+    legacy_obs = PerfCheck.from_dict(
+        {"name": "legacy", "status": "fail_if_enforced", "actual": 1, "threshold": "== 0"}
+    )
+    legacy_warn = PerfCheck.from_dict(
+        {"name": "legacy_w", "status": "warn", "actual": 1, "threshold": "< 1"}
+    )
+    legacy_pass = PerfCheck.from_dict(
+        {"name": "legacy_p", "status": "pass", "actual": 0, "threshold": "== 0"}
+    )
+    assert legacy_obs.gate == "observe"
+    assert legacy_warn.gate == "warn"
+    assert legacy_pass.gate == "enforce"
+
+    # Enforce mode persists report and raises AssertionError on failing promoted invariant,
+    # while keeping explicitly staged (enforced=False) checks in observe/fail_if_enforced.
     enf_rec = PerfScenarioRecorder(mode="enforce", report_dir=tmp_path / "perf-enforce")
+    staged_chk = enf_rec.check(
+        "rom_tree_filter_rebuild_coalescing",
+        passed=False,
+        actual=8,
+        threshold="<= 2 / 8 chars",
+        enforced=False,
+        issue_ref="nulz-org/studio#95",
+    )
+    assert staged_chk.gate == "observe"
+    assert staged_chk.status == "fail_if_enforced"
+    staged_res = enf_rec.record(
+        scenario_id="core.rom_editor_1mb",
+        suite="core",
+        title="Staged ROM editor scenario",
+        duration_s=2.0,
+        metrics={},
+        checks=(staged_chk,),
+    )
+    assert staged_res.status == "fail_if_enforced"
+
     fail_chk = enf_rec.check(
         "segment_widgets_reused_in_place",
         passed=False,
@@ -330,6 +370,7 @@ def test_perf_report_observe_enforce_and_multi_suite_merge(tmp_path: Path) -> No
         threshold="== 0 replacements",
         issue_ref="nulz-org/studio#96",
     )
+    assert fail_chk.gate == "enforce"
     assert fail_chk.status == "fail"
     with pytest.raises(AssertionError, match="segment_widgets_reused_in_place"):
         enf_rec.record(
@@ -413,9 +454,14 @@ def test_bridge_perf_sys_is_toolkit_free_and_cross_platform() -> None:
             stale_discards=0,
             data_epoch=2,
             active_source_port=object(),
+            _snapshot_listeners=[],
             inbox=SimpleNamespace(try_stats=lambda _p=None: fake_stats),
             history=SimpleNamespace(
-                version=42, earliest_time=1.0, latest_time=31.0, window_seconds=30.0
+                version=42,
+                earliest_time=1.0,
+                latest_time=31.0,
+                window_seconds=30.0,
+                _times=array("d", [1.0, 31.0]),
             ),
             clock=SimpleNamespace(monotonic=lambda: 100.0),
             model=SimpleNamespace(
@@ -440,8 +486,10 @@ def test_bridge_perf_sys_is_toolkit_free_and_cross_platform() -> None:
         )
     )
     snap = mod.snapshot_controller_state(fake_win)
+    assert snap["snapshot_listener_count"] == 0
     assert snap["inbox"]["frame_limit_drops"] == 1
     assert snap["history"]["span_s"] == 30.0
+    assert snap["history"]["uses_array_storage"] is True
     assert snap["model"]["telemetry_frame_hz"] == 2000.0
     assert snap["recording"]["aborted"] is True
     assert snap["recording"]["raw_aborted"] is False

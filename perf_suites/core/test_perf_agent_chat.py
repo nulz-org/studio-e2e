@@ -195,6 +195,7 @@ def test_perf_agent_chat_streaming_burst(
         unique_seg_widgets = int(chat_stats.get("unique_segment_widgets") or 0)
         max_seg_count = int(chat_stats.get("max_segment_count") or 0)
 
+        # Segment widget reuse and freeze ceiling remain in observe until studio#96 lands.
         checks = [
             perf_recorder.check(
                 "rendered_content_parity",
@@ -210,6 +211,7 @@ def test_perf_agent_chat_streaming_burst(
                 ),
                 actual=replacements,
                 threshold="== 0 replacements (observed >= 2 segment ticks, >= 1 growing tick)",
+                enforced=False,
                 unit="replacements",
                 detail=(
                     f"ticks_with_segments={ticks_with_segments}, "
@@ -224,6 +226,7 @@ def test_perf_agent_chat_streaming_burst(
                 actual=probe.lag.max,
                 threshold=f"< {_FREEZE_CEILING_MS:.0f} ms",
                 kind="guardrail",
+                enforced=False,
                 unit="ms",
                 issue_ref="nulz-org/studio#96",
             ),

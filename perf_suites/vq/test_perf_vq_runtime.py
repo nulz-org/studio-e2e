@@ -48,6 +48,8 @@ _MAX_MLG_FIELDS_WITHOUT_WATCH = 200
 _MAX_BOUNDED_MLG_ROW_RATE_HZ = 105.0
 _PROBE_WINDOW_S = 5.0
 _FREEZE_CEILING_MS = 500.0
+_LAG_P95_CEILING_MS = 150.0
+_CPU_WARN_VQ_STREAM_MS_PER_S = 650.0
 _ROM_ACTION_CEILING_MS = 2000.0
 _ROM_LAG_CEILING_MS = 1000.0
 _MAX_COALESCED_INTERMEDIATE_REBUILDS = 2
@@ -236,6 +238,7 @@ def test_perf_vq_high_rate_can_and_mlg_schema(
 
             final_model = probe.final.get("model") or {}
             frame_hz = float(final_model.get("telemetry_frame_hz") or 0.0)
+            listener_count = _opt_int(probe.final.get("snapshot_listener_count"))
             (
                 drops_ok,
                 drops_actual,
@@ -303,13 +306,36 @@ def test_perf_vq_high_rate_can_and_mlg_schema(
                     issue_ref="nulz-org/studio#97",
                 ),
                 perf_recorder.check(
+                    "snapshot_listeners_on_demand",
+                    passed=listener_count == 0,
+                    actual=listener_count if listener_count is not None else "unavailable",
+                    threshold="== 0 active listeners (no ROM / Live Tuning)",
+                    unit="listeners",
+                    issue_ref="nulz-org/studio#97",
+                ),
+                perf_recorder.check(
                     "gui_freeze_ceiling",
-                    passed=probe.lag.max < _FREEZE_CEILING_MS,
+                    passed=(
+                        probe.lag.p95 < _LAG_P95_CEILING_MS and probe.lag.max < _FREEZE_CEILING_MS
+                    ),
                     actual=probe.lag.max,
-                    threshold=f"< {_FREEZE_CEILING_MS:.0f} ms",
+                    threshold=(
+                        f"p95 < {_LAG_P95_CEILING_MS:.0f} ms & max < {_FREEZE_CEILING_MS:.0f} ms"
+                    ),
                     kind="guardrail",
                     unit="ms",
+                    detail=f"p95={probe.lag.p95:.2f} ms",
                     issue_ref="nulz-org/studio#88",
+                ),
+                perf_recorder.check(
+                    "cpu_budget_warning",
+                    passed=probe.cpu_ms_per_s < _CPU_WARN_VQ_STREAM_MS_PER_S,
+                    actual=round(probe.cpu_ms_per_s, 1),
+                    threshold=f"< {_CPU_WARN_VQ_STREAM_MS_PER_S:.0f} ms/s (soft)",
+                    kind="guardrail",
+                    warn_only=True,
+                    unit="ms/s",
+                    issue_ref="nulz-org/studio#97",
                 ),
             ]
             perf_recorder.record(
@@ -319,6 +345,7 @@ def test_perf_vq_high_rate_can_and_mlg_schema(
                 duration_s=duration_s,
                 metrics={
                     "telemetry_frame_hz": round(frame_hz, 2),
+                    "snapshot_listener_count": listener_count,
                     "mlg_field_count": mlg_fields,
                     "mlg_watch_field_count": mlg_watch_fields,
                     "mlg_row_rate_hz": mlg_row_rate,
@@ -476,12 +503,14 @@ def test_perf_vq_1mb_sh7058_rom_editor(
         filter_threshold = (
             f"<= {_MAX_COALESCED_INTERMEDIATE_REBUILDS} / 8 chars & filter reduces rows"
         )
+        # Pending upstream ROM editor / filter coalescing fixes (studio#95, studio#91).
         checks = [
             perf_recorder.check(
                 "vq_rom_tree_filter_rebuild_coalescing",
                 passed=rom_tree_ok,
                 actual=int(rom_tree_filter["intermediate_rebuilds"]),
                 threshold=filter_threshold,
+                enforced=False,
                 unit="rebuilds",
                 detail=rom_tree_detail,
                 issue_ref="nulz-org/studio#95",
@@ -491,6 +520,7 @@ def test_perf_vq_1mb_sh7058_rom_editor(
                 passed=params_ok,
                 actual=int(params_filter["intermediate_rebuilds"]),
                 threshold=filter_threshold,
+                enforced=False,
                 unit="rebuilds",
                 detail=params_detail,
                 issue_ref="nulz-org/studio#91",
@@ -501,6 +531,7 @@ def test_perf_vq_1mb_sh7058_rom_editor(
                 actual=round(max_action_ms, 2),
                 threshold=f"< {_ROM_ACTION_CEILING_MS:.0f} ms",
                 kind="guardrail",
+                enforced=False,
                 unit="ms",
                 issue_ref="nulz-org/studio#95",
             ),
@@ -510,6 +541,7 @@ def test_perf_vq_1mb_sh7058_rom_editor(
                 actual=round(max_lag_ms, 2),
                 threshold=f"< {_ROM_LAG_CEILING_MS:.0f} ms",
                 kind="guardrail",
+                enforced=False,
                 unit="ms",
                 issue_ref="nulz-org/studio#95",
             ),

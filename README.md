@@ -34,8 +34,8 @@ make check
 make test-unit
 make test-e2e QPA_PLATFORM=offscreen
 make test-plugins VQ_DIR=../vq
-make test-perf PERF_MODE=observe
-make test-perf-vq VQ_DIR=../vq PERF_MODE=observe
+make test-perf PERF_MODE=enforce
+make test-perf-vq VQ_DIR=../vq PERF_MODE=enforce
 make test-visual VISUAL_MODE=sanity
 ```
 
@@ -55,7 +55,7 @@ HTML diff reports are written to `artifacts/visual-report/` locally or `artifact
 
 ## Performance Regression
 
-Performance suites under `perf_suites/core/` and `perf_suites/vq/` run independently of `make test-e2e` and `make test-plugins`. Use `PERF_MODE=observe` (default) to record baseline metrics and invariant statuses into `artifacts/perf/perf-report.json` and `artifacts/perf/perf-report.md`, or `PERF_MODE=enforce` to fail on violated invariants and freeze guardrails.
+Performance suites under `perf_suites/core/` and `perf_suites/vq/` run independently of `make test-e2e` and `make test-plugins`. Use `PERF_MODE=enforce` (default) to gate promoted deterministic invariants and freeze guardrails while keeping pending upstream checks in `observe`, or `PERF_MODE=observe` to record baseline metrics into `artifacts/perf/perf-report.json` and `artifacts/perf/perf-report.md` without failing pytest.
 
 ## Coverage
 

@@ -7,6 +7,7 @@ import ctypes
 import os
 import sys
 import time
+from array import array
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -239,6 +240,8 @@ def _snapshot_history(ctrl: object) -> dict[str, Any]:
         if earliest is not None and latest is not None
         else 0.0
     )
+    raw_times = getattr(hist, "_times", None)
+    uses_array_storage = isinstance(raw_times, array) if raw_times is not None else None
     return {
         "version": safe_int(getattr(hist, "version", None)),
         "length": length,
@@ -246,6 +249,7 @@ def _snapshot_history(ctrl: object) -> dict[str, Any]:
         "latest_time": latest,
         "span_s": span,
         "window_seconds": safe_float(getattr(hist, "window_seconds", None)),
+        "uses_array_storage": uses_array_storage,
     }
 
 
@@ -334,11 +338,14 @@ def snapshot_controller_state(win: object) -> dict[str, Any]:
     ctrl = getattr(win, "controller", None)
     if ctrl is None:
         return {}
+    raw_listeners = getattr(ctrl, "_snapshot_listeners", None)
+    listener_count = len(raw_listeners) if isinstance(raw_listeners, (list, tuple)) else None
     return {
         "source_state": str(getattr(ctrl, "source_state", "") or ""),
         "source_drops": safe_int(getattr(ctrl, "source_drops", None)),
         "stale_discards": safe_int(getattr(ctrl, "stale_discards", None)),
         "data_epoch": safe_int(getattr(ctrl, "data_epoch", None)),
+        "snapshot_listener_count": listener_count,
         "inbox": _snapshot_inbox(ctrl),
         "history": _snapshot_history(ctrl),
         "model": _snapshot_model(ctrl),

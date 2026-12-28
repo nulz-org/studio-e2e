@@ -154,6 +154,9 @@ class VirtualEcuControlClient:
     def drop_data_clients(self) -> dict[str, Any]:
         return self.command("drop_data_clients")
 
+    def set_broadcast_paused(self, *, paused: bool) -> dict[str, Any]:
+        return self.command("set_broadcast_paused", paused=bool(paused))
+
     def set_identity(self, **values: str) -> dict[str, Any]:
         return self.command("set_identity", **values)
 

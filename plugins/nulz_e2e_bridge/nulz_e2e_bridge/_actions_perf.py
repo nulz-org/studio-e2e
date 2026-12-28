@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import time
 import weakref
+from array import array
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -17,6 +18,7 @@ from ._perf_sys import (
     compute_state_deltas,
     read_current_rss_bytes,
     read_process_cpu,
+    safe_float,
     safe_int,
     snapshot_controller_state,
     summarize_lag_samples,
@@ -260,6 +262,131 @@ def _snapshot_rom_params(win: QWidget) -> dict[str, Any]:
         "available": bool(cards),
         "card_count": len(cards),
         "cards": cards,
+    }
+
+
+def _widget_card_id(widget: QWidget) -> str:
+    spec = getattr(widget, "spec", None)
+    raw_id = getattr(spec, "id", None)
+    return str(raw_id) if raw_id else str(id(widget))
+
+
+def _card_pending_deadline(widget: QWidget) -> float | None:
+    pending_fn = getattr(widget, "pending_refresh_deadline", None)
+    if not callable(pending_fn):
+        return None
+    with contextlib.suppress(Exception):
+        return safe_float(pending_fn())
+    return None
+
+
+def _card_in_viewport(widget: QWidget) -> bool:
+    parent = widget.parent()
+    vis_fn = getattr(parent, "visible_viewport_rect", None)
+    if not callable(vis_fn):
+        return True
+    with contextlib.suppress(Exception):
+        vis_rect = vis_fn()
+        if vis_rect is not None:
+            return bool(widget.geometry().intersects(vis_rect))
+    return True
+
+
+def _snapshot_telemetry_widgets(win: QWidget) -> dict[str, Any]:
+    time_plots: list[dict[str, Any]] = []
+    sparklines: list[dict[str, Any]] = []
+    scales: list[dict[str, Any]] = []
+    channel_tables: list[dict[str, Any]] = []
+    pending_deadline_cards = 0
+    for child in win.findChildren(QWidget):
+        if not _is_alive(child):
+            continue
+        cls_name = type(child).__name__
+        visible = bool(child.isVisible())
+        collapsed = bool(getattr(child, "is_collapsed", False))
+        in_viewport = _card_in_viewport(child)
+        active_visible = visible and not collapsed and in_viewport
+        pending_deadline = _card_pending_deadline(child)
+        if active_visible and pending_deadline is not None:
+            pending_deadline_cards += 1
+        if cls_name == "TimePlotWidgetCard":
+            canvas = getattr(child, "_canvas", None)
+            panes = getattr(canvas, "_panes", ()) or ()
+            cached_win = getattr(child, "_cached_window", None)
+            win_times = getattr(cached_win, "times", None)
+            time_plots.append(
+                {
+                    "id": _widget_card_id(child),
+                    "visible": visible,
+                    "collapsed": collapsed,
+                    "in_viewport": in_viewport,
+                    "pane_count": len(panes) if isinstance(panes, (tuple, list)) else 0,
+                    "traces_pixmap_ready": getattr(canvas, "_traces_pixmap", None) is not None,
+                    "traces_t_end": safe_float(getattr(canvas, "_traces_t_end", None)),
+                    "window_uses_array": isinstance(win_times, array),
+                    "canvas_now_mono": safe_float(getattr(canvas, "_now_mono", None)),
+                    "has_pending_deadline": pending_deadline is not None,
+                }
+            )
+        elif cls_name == "NumberWidgetCard":
+            spec = getattr(child, "spec", None)
+            opts = getattr(spec, "options", None)
+            show_spark = (
+                opts.get("face", "history") != "plain" and bool(opts.get("sparkline", True))
+                if isinstance(opts, dict)
+                else True
+            )
+            if not show_spark:
+                continue
+            cached = getattr(child, "_cached_series", ())
+            raw_vals = getattr(cached, "values", cached)
+            points = len(raw_vals) if isinstance(raw_vals, (tuple, list, array)) else 0
+            sparklines.append(
+                {
+                    "id": _widget_card_id(child),
+                    "visible": visible,
+                    "collapsed": collapsed,
+                    "in_viewport": in_viewport,
+                    "sparkline_points": points,
+                    "last_spark_at": safe_float(getattr(child, "_last_spark_at", None)),
+                    "last_refresh_bucket": safe_int(getattr(child, "_last_refresh_bucket", None)),
+                    "has_pending_deadline": pending_deadline is not None,
+                }
+            )
+        elif cls_name == "ScaleWidgetCard":
+            scales.append(
+                {
+                    "id": _widget_card_id(child),
+                    "visible": visible,
+                    "collapsed": collapsed,
+                    "in_viewport": in_viewport,
+                    "last_refresh_bucket": safe_int(getattr(child, "_last_refresh_bucket", None)),
+                    "has_pending_deadline": pending_deadline is not None,
+                }
+            )
+        elif cls_name == "ChannelTableWidgetCard":
+            channel_tables.append(
+                {
+                    "id": _widget_card_id(child),
+                    "visible": visible,
+                    "collapsed": collapsed,
+                    "in_viewport": in_viewport,
+                    "last_refresh_bucket": safe_int(getattr(child, "_last_refresh_bucket", None)),
+                    "last_refresh_at": safe_float(getattr(child, "_last_refresh_at", None)),
+                    "has_pending_deadline": pending_deadline is not None,
+                }
+            )
+    return {
+        "available": bool(time_plots or sparklines or scales or channel_tables),
+        "time_plot_count": len(time_plots),
+        "time_plots": time_plots,
+        "sparkline_count": len(sparklines),
+        "sparklines": sparklines,
+        "scale_count": len(scales),
+        "scales": scales,
+        "channel_table_count": len(channel_tables),
+        "channel_tables": channel_tables,
+        "pending_deadline_cards": pending_deadline_cards,
     }
 
 
@@ -507,7 +634,14 @@ def handle_perf_probe_snapshot(win: QWidget, params: dict[str, Any]) -> dict[str
 
 def handle_perf_widget_snapshot(win: QWidget, params: dict[str, Any]) -> dict[str, Any]:
     target = str(params.get("target", "all") or "all").strip().lower()
-    valid_targets = {"all", "agent_chat", "rom_tree", "channel_catalog", "rom_params"}
+    valid_targets = {
+        "all",
+        "agent_chat",
+        "rom_tree",
+        "channel_catalog",
+        "rom_params",
+        "telemetry_widgets",
+    }
     if target not in valid_targets:
         raise BridgeError(
             "BAD_REQUEST",
@@ -522,4 +656,6 @@ def handle_perf_widget_snapshot(win: QWidget, params: dict[str, Any]) -> dict[st
         result["channel_catalog"] = _snapshot_channel_catalog(win)
     if target in {"all", "rom_params"}:
         result["rom_params"] = _snapshot_rom_params(win)
+    if target in {"all", "telemetry_widgets"}:
+        result["telemetry_widgets"] = _snapshot_telemetry_widgets(win)
     return result
