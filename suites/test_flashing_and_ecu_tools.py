@@ -311,15 +311,21 @@ def test_ecu_tools_dialog_readonly_ltv_mode(
         client.trigger_action(ui_id="menu.tools.ecu_tools", async_dispatch=True)
         client.wait_for_modal(ui_id="dialog.ecu_tools")
 
+        client.select_combo(
+            {"ui_id": "dialog.ecu_tools.session"},
+            text="Live / Replay Telemetry Model (read-only LTV)",
+        )
         session_combo = client.get_widget_info({"ui_id": "dialog.ecu_tools.session"})
         assert "read-only LTV" in str(session_combo.get("current_text", ""))
 
         assert (
             client.get_widget_info({"ui_id": "dialog.ecu_tools.info_btn"}).get("enabled") is False
         )
+        client.click_tab({"ui_id": "dialog.ecu_tools.tabs"}, text="Reset")
         assert (
             client.get_widget_info({"ui_id": "dialog.ecu_tools.reset_btn"}).get("enabled") is False
         )
+        client.click_tab({"ui_id": "dialog.ecu_tools.tabs"}, text="Learning Table Values")
         assert client.get_widget_info({"ui_id": "dialog.ecu_tools.ltv_btn"}).get("enabled") is True
 
         initial_status = str(
