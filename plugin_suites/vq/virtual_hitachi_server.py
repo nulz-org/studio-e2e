@@ -48,7 +48,7 @@ class VirtualHitachiServer(VirtualEcuServer):
         )
 
     def broadcast_stock_can_frames(self) -> list[tuple[int, bytes]]:
-        """Emit and broadcast valid frames for all 16 ``VQ_STOCK_CAN_IDS`` to subscribers."""
+        """Emit and broadcast valid frames for all 22 ``VQ_STOCK_CAN_IDS`` to subscribers."""
         with self._lock:
             frames: list[tuple[int, bytes]] = list(self.core.emit_stock_can_frames())
         for can_id, data in frames:

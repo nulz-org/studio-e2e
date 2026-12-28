@@ -1,6 +1,6 @@
 """Standalone virtual Hitachi SH7058/SH7059 ECM + RE5R05A MPC555 TCM simulator.
 
-Provides VQ CAN v3 broadcast telemetry (``0x6F0..0x6F9``), all 16 stock Nissan CAN IDs,
+Provides VQ CAN v3 broadcast telemetry (``0x6F0..0x6F9``), all 22 stock Nissan CAN IDs,
 ``vq.ramtune_v1`` (``0x6FF``/``0x6FE``), ``vq.watch_v3`` (``0x6FF``/``0x6F9``), Nissan NCS
 (``0x10``/``0x21``/``0x22``/``0x23``/``0x2C``/``0x30``/``0x3B``/``0xAC``), Hitachi bootloader
 and opt-in ``10 FA`` ST M95320 EEPROM RAM-kernel (``0x7E0``/``0x7E8``), ABS/Meter/BCM/IPDM
@@ -166,26 +166,49 @@ class VirtualHitachiVqState:
     knock_retard_deg: float = 0.0
     knock_high_det: bool = False
     launch_phase: int = 0
-    gear_raw: int = 0x20
+    gear_raw: int = 4
+    at_check_lamp: bool = False
+    atf_warn_lamp: bool = False
+    od_off_lamp: bool = False
     steering_angle_deg: float = 0.0
     steering_rate_raw: int = 0
-    can_limited_request: int = 0
-    can_parallel_torque: int = 0
-    tcm_word_a: int = 0
-    tcm_word_b: int = 0
+    can_limited_request: float = 0.0
+    can_parallel_torque: float = 0.0
+    wot_160: bool | None = None
+    app_fault_160: bool = False
+    closed_throttle_160: bool | None = None
+    app_160_status_b4: int = 0
+    torque_cut_enable_160: bool = True
+    ecm_160_status_b6: int = 0
+    tcm_word_a: float | None = 0.0
+    tcm_word_b: float = 0.0
     tcm_target_gear: int | None = None
     tcm_gear: int | None = None
     tcm_status: int = 0
+    tcm_174_alive: int = 0
+    tcm_drive_load: int = 2
     tcm_output_speed: int = 0
     tcm_turbine_speed: int = 0
+    tcm_176_alive: int = 0
     tcm_gear_phase: int = 0
     tcm_reduction: int = 0
     tcm_shift_flag: bool = False
     tcm_shift_raw: int = 0
-    can_actual_torque: int = 0
-    can_request: int = 0
+    can_actual_torque: float = 0.0
+    can_request: float = 0.0
+    ecm_180_torque_ctrl_status: int = 2
+    ecm_182_engine_running: bool = True
     throttle_monitor_182: int = 0
+    ecm_182_shift_tcc_inhibit: bool = False
+    cold_fast_idle_garage_gate: bool = False
+    attesa_snow_lock: bool = False
+    ecm_1f9_status: bool = False
     ascd_button: int = 32
+    tcs_gear_keep: bool = False
+    vdc_tcs_active_b3: bool = False
+    vdc_tcs_active_b5: bool = False
+    tcs_signal_1: bool = False
+    tcs_signal_2: bool = False
     wheel_speed_fl_kmh: float | None = None
     wheel_speed_fr_kmh: float | None = None
     wheel_speed_rl_kmh: float | None = None
@@ -193,10 +216,24 @@ class VirtualHitachiVqState:
     lateral_g: float = 0.0
     yaw_rate_deg_s: float = 0.0
     brake_pressure_raw: int = 0
+    manual_mode_sw: bool = False
+    non_manual_mode_sw: bool | None = None
+    lever_upshift_sw: bool = False
+    lever_downshift_sw: bool = False
+    paddle_upshift_sw: bool = False
+    paddle_downshift_sw: bool = False
+    powershift_sw: bool = False
+    od_cancel_sw: bool = False
+    first_pos_sw: bool = False
     vdc_status_raw: int = 0
+    abs_active: bool = False
     brake_switch: bool = False
+    bcm_brake_switch: bool | None = None
     mil_on_551: bool | None = None
     dashboard_state: int = 0x02
+    atf_temp_c: float = 80.0
+    tcm_diag_mux_tag: int = 0x10
+    tcm_diag_mux_data: int = ord("R")
     ecm_dtcs: list[tuple[int, int]] = field(default_factory=list)
     tcm_can_dtcs: list[tuple[int, int]] = field(default_factory=list)
     tcm_kline_dtcs: list[tuple[int, int]] = field(default_factory=list)
@@ -301,11 +338,11 @@ class VirtualHitachiVqCore:
         st.in_bootloader = not (boot_ok and (tail_ok or not tail_erased))
 
     def emit_stock_can_frames(self) -> list[tuple[int, bytes]]:
-        """Emit valid frames for all 16 ``VQ_STOCK_CAN_IDS`` from current state."""
+        """Emit valid frames for all 22 ``VQ_STOCK_CAN_IDS`` from current state."""
         return encode_stock_can_frames(self.state)
 
     def broadcast_frames(self) -> list[tuple[int, bytes]]:
-        """Return VQ CAN v3 (``0x6F0..0x6F9``) and all 16 stock Nissan CAN frames."""
+        """Return VQ CAN v3 (``0x6F0..0x6F9``) and all 22 stock Nissan CAN frames."""
         self.state.stats["broadcast_ticks"] += 1
         return encode_vq_v3_frames(
             self.state,

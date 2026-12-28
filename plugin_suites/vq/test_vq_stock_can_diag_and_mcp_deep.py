@@ -1,4 +1,4 @@
-"""Deep E2E tests for VQ stock CAN (16 IDs), NCS services, chassis DTCs, events, dyno, and MCP."""
+"""Deep E2E tests for VQ stock CAN (22 IDs), NCS services, chassis DTCs, events, dyno, and MCP."""
 
 from __future__ import annotations
 
@@ -308,7 +308,7 @@ def _add_road_dyno_widget(client: BridgeClient, title: str) -> str:
     return str(new_id)
 
 
-def test_vq_stock_can_16_ids_and_live_decoded_channels(
+def test_vq_stock_can_22_ids_and_live_decoded_channels(
     studio_launcher: Callable[..., StudioSession],
     vq_plugin_dir: Path,
 ) -> None:
@@ -319,6 +319,7 @@ def test_vq_stock_can_16_ids_and_live_decoded_channels(
             ctrl.command(
                 "set_vq_state",
                 rpm=3200.0,
+                throttle_pct=50.0,
                 vehicle_speed_kmh=84.5,
                 wheel_speed_fl_kmh=84.0,
                 wheel_speed_fr_kmh=84.5,
@@ -329,26 +330,57 @@ def test_vq_stock_can_16_ids_and_live_decoded_channels(
                 yaw_rate_deg_s=-12.4,
                 brake_pressure_raw=320,
                 brake_switch=True,
+                abs_active=True,
+                bcm_brake_switch=True,
                 vdc_status_raw=5,
                 tcm_output_speed=2100,
                 tcm_turbine_speed=2800,
                 tcm_gear=3,
                 tcm_target_gear=4,
-                can_actual_torque=240,
-                can_request=260,
-                can_limited_request=255,
-                can_parallel_torque=230,
+                tcm_status=3,
+                tcm_174_alive=11,
+                tcm_drive_load=2,
+                tcm_176_alive=13,
+                can_actual_torque=240.0,
+                can_request=260.5,
+                can_limited_request=255.0,
+                can_parallel_torque=-40.0,
+                tcm_word_a=180.5,
+                tcm_word_b=510.0,
+                app_160_status_b4=2,
+                torque_cut_enable_160=True,
+                ecm_160_status_b6=10,
+                ecm_180_torque_ctrl_status=2,
+                ecm_182_engine_running=True,
                 throttle_monitor_182=42,
+                ecm_182_shift_tcc_inhibit=True,
+                cold_fast_idle_garage_gate=True,
+                attesa_snow_lock=True,
+                ecm_1f9_status=True,
+                tcs_gear_keep=True,
+                vdc_tcs_active_b3=True,
+                vdc_tcs_active_b5=True,
+                tcs_signal_1=True,
+                tcs_signal_2=True,
+                powershift_sw=True,
+                paddle_upshift_sw=True,
+                gear_raw=4,
+                at_check_lamp=True,
+                atf_warn_lamp=False,
+                od_off_lamp=True,
                 ascd_button=64,
                 dashboard_state=0x06,
                 mil_on_551=True,
+                atf_temp_c=85.0,
+                tcm_diag_mux_tag=0x10,
+                tcm_diag_mux_data=0x52,
             )
 
         _session, mcp = _connect_live_virtual_can(studio_launcher, vq_plugin_dir, server)
         frames = server.broadcast_stock_can_frames()
         emitted_ids = {can_id for can_id, _payload in frames}
         assert emitted_ids == set(VQ_STOCK_CAN_IDS)
-        assert len(frames) == 16
+        assert len(frames) == 22
 
         _wait_for_live_values(
             mcp,
@@ -365,23 +397,124 @@ def test_vq_stock_can_16_ids_and_live_decoded_channels(
                 "tcm_speed_ratio": (0.75, 0.01),
                 "tcm_gear": (3.0, 0.01),
                 "tcm_target_gear": (4.0, 0.01),
-                "can_actual_torque": (240.0, 1.0),
-                "can_request": (260.0, 1.0),
-                "can_limited_request": (255.0, 1.0),
-                "can_parallel_torque": (230.0, 1.0),
+                "tcm_status": (3.0, 0.01),
+                "tcm_174_alive": (11.0, 0.01),
+                "tcm_drive_load": (2.0, 0.01),
+                "tcm_176_alive": (13.0, 0.01),
+                "can_actual_torque": (240.0, 0.25),
+                "can_request": (260.5, 0.25),
+                "can_limited_request": (255.0, 0.25),
+                "can_parallel_torque": (-40.0, 0.25),
+                "tcm_word_a": (180.5, 0.25),
+                "tcm_word_b": (510.0, 0.25),
+                "app_160_pct": (50.0, 0.2),
+                "app_160_redundant_pct": (50.0, 0.2),
+                "wot_160": (0.0, 0.01),
+                "closed_throttle_160": (0.0, 0.01),
+                "app_160_status_b4": (2.0, 0.01),
+                "torque_cut_enable_160": (1.0, 0.01),
+                "ecm_160_status_b6": (10.0, 0.01),
+                "ecm_180_torque_ctrl_status": (2.0, 0.01),
+                "ecm_182_engine_running": (1.0, 0.01),
                 "throttle_monitor_182": (42.0, 0.5),
+                "ecm_182_shift_tcc_inhibit": (1.0, 0.01),
+                "cold_fast_idle_garage_gate": (1.0, 0.01),
+                "attesa_snow_lock": (1.0, 0.01),
+                "ecm_1f9_status": (1.0, 0.01),
+                "tcs_gear_keep": (1.0, 0.01),
+                "vdc_tcs_active_b3": (1.0, 0.01),
+                "vdc_tcs_active_b5": (1.0, 0.01),
+                "tcs_signal_1": (1.0, 0.01),
+                "tcs_signal_2": (1.0, 0.01),
+                "non_manual_mode_sw": (1.0, 0.01),
+                "paddle_upshift_sw": (1.0, 0.01),
+                "powershift_sw": (1.0, 0.01),
                 "brake_pressure_raw": (320.0, 1.0),
                 "vdc_status_raw": (5.0, 0.5),
+                "abs_active": (1.0, 0.01),
                 "brake_switch": (1.0, 0.01),
+                "bcm_brake_switch": (1.0, 0.01),
+                "at_check_lamp": (1.0, 0.01),
+                "atf_warn_lamp": (0.0, 0.01),
+                "od_off_lamp": (1.0, 0.01),
                 "mil_on_551": (1.0, 0.01),
+                "atf_temp_c": (85.0, 0.5),
+                "tcm_diag_mux_data": (82.0, 0.01),
             },
             timeout=10.0,
         )
         enum_snap = _parse_mcp_json(
-            mcp.call_tool("get_live_snapshot", {"channels": ["ascd_button", "dashboard_state"]})
+            mcp.call_tool(
+                "get_live_snapshot",
+                {
+                    "channels": [
+                        "ascd_button",
+                        "dashboard_state",
+                        "gear",
+                        "tcm_gear_state",
+                        "tcm_target_gear_state",
+                        "tcm_diag_mux_tag",
+                    ]
+                },
+            )
         )["values"]
         assert enum_snap["ascd_button"] == "0x40"
         assert enum_snap["dashboard_state"] == "0x06"
+        assert enum_snap["gear"] == "D"
+        assert enum_snap["tcm_gear_state"] == "3"
+        assert enum_snap["tcm_target_gear_state"] == "4"
+        assert enum_snap["tcm_diag_mux_tag"] == "CALID_0"
+
+        torque_rows = _parse_mcp_json(
+            mcp.call_tool("list_channels", {"group": "Torque", "include_descriptions": True})
+        )["channels"]
+        trans_rows = _parse_mcp_json(
+            mcp.call_tool("list_channels", {"group": "Transmission", "include_descriptions": True})
+        )["channels"]
+        by_key = {row["key"]: row for row in (*torque_rows, *trans_rows)}
+        for torque_key in (
+            "can_limited_request",
+            "can_parallel_torque",
+            "tcm_word_a",
+            "tcm_word_b",
+            "can_actual_torque",
+            "can_request",
+        ):
+            assert by_key[torque_key]["unit"] == "Nm"
+            assert by_key[torque_key]["digits"] == 1
+        assert by_key["tcm_output_speed"]["unit"] == "RPM"
+        assert by_key["tcm_turbine_speed"]["unit"] == "RPM"
+
+        with VirtualEcuControlClient(server.host, server.port) as ctrl:
+            ctrl.command("set_vq_state", tcm_gear=10, tcm_target_gear=9, tcm_word_a=None)
+        server.broadcast_stock_can_frames()
+        _wait_until(
+            lambda: (
+                _parse_mcp_json(
+                    mcp.call_tool(
+                        "get_live_snapshot",
+                        {
+                            "channels": [
+                                "tcm_gear_state",
+                                "tcm_target_gear_state",
+                                "tcm_gear",
+                                "tcm_target_gear",
+                                "tcm_word_a",
+                            ]
+                        },
+                    )
+                )["values"]
+                == {
+                    "tcm_gear_state": "P/N",
+                    "tcm_target_gear_state": "R",
+                    "tcm_gear": None,
+                    "tcm_target_gear": None,
+                    "tcm_word_a": None,
+                }
+            ),
+            timeout=10.0,
+            description="0x174 non-numeric gear state (P/N, R) and sentinel None resets",
+        )
     finally:
         server.stop()
 

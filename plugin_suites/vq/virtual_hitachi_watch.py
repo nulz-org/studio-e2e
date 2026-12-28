@@ -30,15 +30,21 @@ VQ_STOCK_CAN_IDS: tuple[int, ...] = (
     0x177,
     0x180,
     0x182,
+    0x1A5,
+    0x1F9,
     0x239,
+    0x245,
     0x280,
     0x284,
     0x285,
     0x2A0,
     0x2B4,
+    0x2DE,
     0x354,
+    0x35D,
     0x421,
     0x551,
+    0x560,
 )
 
 EXTRA_DIAG_MODULES: dict[str, tuple[int, int, bytes]] = {
@@ -48,7 +54,17 @@ EXTRA_DIAG_MODULES: dict[str, tuple[int, int, bytes]] = {
     "ipdm": (0x74D, 0x76D, b"284B7JK00A"),
 }
 
-_SELECTOR_TO_GEAR: dict[int, int] = {0x80: 1, 0x88: 2, 0x90: 3, 0x98: 4, 0xA0: 5}
+_SELECTOR_TO_GEAR: dict[int, int] = {
+    8: 1,
+    9: 2,
+    10: 3,
+    11: 4,
+    16: 1,
+    17: 2,
+    18: 3,
+    19: 4,
+    20: 5,
+}
 MODULE_ALIASES: dict[str, str] = {
     "abs": "abs",
     "nissan.vq.abs": "abs",
@@ -71,6 +87,7 @@ _FLOAT_FIELDS: frozenset[str] = frozenset(
         "vbat_v",
         "coolant_c",
         "iat_c",
+        "atf_temp_c",
         "vehicle_speed_kmh",
         "maf_total_gs",
         "bfs_ms",
@@ -80,6 +97,12 @@ _FLOAT_FIELDS: frozenset[str] = frozenset(
         "afr_b1",
         "afr_b2",
         "knock_retard_deg",
+        "can_limited_request",
+        "can_parallel_torque",
+        "tcm_word_a",
+        "tcm_word_b",
+        "can_actual_torque",
+        "can_request",
         "steering_angle_deg",
         "lateral_g",
         "yaw_rate_deg_s",
@@ -98,6 +121,7 @@ _FLOAT_FIELDS: frozenset[str] = frozenset(
         "exhaust_vtc_duty_b2",
     }
 )
+_NULLABLE_FLOAT_FIELDS: frozenset[str] = frozenset({"tcm_word_a"})
 _INT_FIELDS: frozenset[str] = frozenset(
     {
         "alpha_n_flow",
@@ -107,29 +131,64 @@ _INT_FIELDS: frozenset[str] = frozenset(
         "launch_phase",
         "gear_raw",
         "steering_rate_raw",
-        "can_limited_request",
-        "can_parallel_torque",
-        "tcm_word_a",
-        "tcm_word_b",
+        "app_160_status_b4",
+        "ecm_160_status_b6",
         "tcm_target_gear",
         "tcm_gear",
         "tcm_status",
+        "tcm_174_alive",
+        "tcm_drive_load",
         "tcm_output_speed",
         "tcm_turbine_speed",
+        "tcm_176_alive",
         "tcm_gear_phase",
         "tcm_reduction",
         "tcm_shift_raw",
-        "can_actual_torque",
-        "can_request",
+        "ecm_180_torque_ctrl_status",
         "throttle_monitor_182",
         "ascd_button",
         "brake_pressure_raw",
         "vdc_status_raw",
         "dashboard_state",
+        "tcm_diag_mux_tag",
+        "tcm_diag_mux_data",
     }
 )
 _BOOL_FIELDS: frozenset[str] = frozenset(
-    {"knock_high_det", "brake_switch", "tcm_shift_flag", "mil_on_551"}
+    {
+        "knock_high_det",
+        "at_check_lamp",
+        "atf_warn_lamp",
+        "od_off_lamp",
+        "wot_160",
+        "app_fault_160",
+        "closed_throttle_160",
+        "torque_cut_enable_160",
+        "tcm_shift_flag",
+        "ecm_182_engine_running",
+        "ecm_182_shift_tcc_inhibit",
+        "cold_fast_idle_garage_gate",
+        "attesa_snow_lock",
+        "ecm_1f9_status",
+        "tcs_gear_keep",
+        "vdc_tcs_active_b3",
+        "vdc_tcs_active_b5",
+        "tcs_signal_1",
+        "tcs_signal_2",
+        "manual_mode_sw",
+        "non_manual_mode_sw",
+        "lever_upshift_sw",
+        "lever_downshift_sw",
+        "paddle_upshift_sw",
+        "paddle_downshift_sw",
+        "powershift_sw",
+        "od_cancel_sw",
+        "first_pos_sw",
+        "abs_active",
+        "brake_switch",
+        "bcm_brake_switch",
+        "mil_on_551",
+    }
 )
 
 
@@ -195,6 +254,8 @@ def apply_vq_state_patch(st: Any, msg: dict[str, Any]) -> None:
     for key in _FLOAT_FIELDS:
         if msg.get(key) is not None:
             setattr(st, key, float(msg[key]))
+        elif key in msg and key in _NULLABLE_FLOAT_FIELDS:
+            setattr(st, key, None)
     for key in _INT_FIELDS:
         if msg.get(key) is not None:
             setattr(st, key, int(msg[key]))
@@ -208,10 +269,30 @@ def apply_vq_state_patch(st: Any, msg: dict[str, Any]) -> None:
         st.active_map_index = selected - 1
 
 
-def _pack_12bit_pair(a: int, b: int) -> tuple[int, int, int]:
-    hi = max(0, min(0xFFF, int(a)))
-    lo = max(0, min(0xFFF, int(b)))
-    return ((hi >> 4) & 0xFF, ((hi & 0x0F) << 4) | ((lo >> 8) & 0x0F), lo & 0xFF)
+def _pack_msb0(buf: bytearray, bit_offset: int, bit_length: int, value: int) -> None:
+    """Pack an unsigned integer using ``nulz_telemetry`` ``msb0`` bit numbering."""
+    masked = int(value) & ((1 << bit_length) - 1)
+    for idx in range(bit_length):
+        bit = (masked >> (bit_length - 1 - idx)) & 1
+        pos = bit_offset + idx
+        byte_idx = pos >> 3
+        bit_in_byte = 7 - (pos & 7)
+        if bit:
+            buf[byte_idx] |= 1 << bit_in_byte
+        else:
+            buf[byte_idx] &= ~(1 << bit_in_byte)
+
+
+def _encode_torque_nm(
+    value: float | None,
+    *,
+    inactive_raw: int = 0xFFF,
+    max_valid_raw: int = 0xFFE,
+) -> int:
+    """Encode signed torque in Nm to 12-bit stock CAN word (0.5 Nm/LSB, -400.0 Nm offset)."""
+    if value is None:
+        return inactive_raw
+    return _clamp((float(value) + 400.0) * 2.0, 0, max_valid_raw)
 
 
 def encode_watch_control_frame(opcode: int, args: tuple[int, ...] = ()) -> bytes:
@@ -504,7 +585,7 @@ class VirtualDiagModule:
 
 
 def encode_stock_can_frames(st: Any) -> list[tuple[int, bytes]]:
-    """Emit all 16 standard ``VQ_STOCK_CAN_IDS`` frames matching ``vq-telemetry-def.json``."""
+    """Emit all 22 standard ``VQ_STOCK_CAN_IDS`` frames matching ``vq-telemetry-def.json``."""
     pack = struct.pack
     rpm_raw = _clamp(st.rpm * 8.0, 0, 0xFFFE)
     vss_raw = _clamp(st.vehicle_speed_kmh * 100.0, 0, 0xFFFE)
@@ -517,55 +598,127 @@ def encode_stock_can_frames(st: Any) -> list[tuple[int, bytes]]:
     tgt_gear = gear if st.tcm_target_gear is None else int(st.tcm_target_gear)
     mil_active = bool(st.ecm_dtcs) if st.mil_on_551 is None else bool(st.mil_on_551)
     mil_byte = 0x20 if mil_active else 0x00
+    wot_160 = st.throttle_pct >= 90.0 if st.wot_160 is None else bool(st.wot_160)
+    closed_160 = (
+        st.throttle_pct <= 0.5 if st.closed_throttle_160 is None else bool(st.closed_throttle_160)
+    )
+    non_manual = (
+        not st.manual_mode_sw if st.non_manual_mode_sw is None else bool(st.non_manual_mode_sw)
+    )
+    bcm_brake = st.brake_switch if st.bcm_brake_switch is None else bool(st.bcm_brake_switch)
 
-    p160_0, p160_1, p160_2 = _pack_12bit_pair(st.can_limited_request, st.can_parallel_torque)
-    p174_0, p174_1, p174_2 = _pack_12bit_pair(st.tcm_word_a, st.tcm_word_b)
-    p180_2, p180_3, p180_4 = _pack_12bit_pair(st.can_actual_torque, st.can_request)
+    b160 = bytearray(8)
+    _pack_msb0(b160, 0, 12, _encode_torque_nm(st.can_limited_request))
+    _pack_msb0(b160, 12, 12, _encode_torque_nm(st.can_parallel_torque))
+    _pack_msb0(b160, 24, 10, app_raw)
+    _pack_msb0(b160, 34, 1, 1 if wot_160 else 0)
+    _pack_msb0(b160, 35, 1, 1 if st.app_fault_160 else 0)
+    _pack_msb0(b160, 36, 1, 1 if closed_160 else 0)
+    _pack_msb0(b160, 38, 2, st.app_160_status_b4 & 0x03)
+    _pack_msb0(b160, 40, 10, 1023 - app_raw)
+    _pack_msb0(b160, 51, 1, 1 if st.torque_cut_enable_160 else 0)
+    _pack_msb0(b160, 52, 4, st.ecm_160_status_b6 & 0x0F)
 
-    lat_raw = _clamp((163.84 - st.lateral_g) / 0.005, 0, 0xFFFF)
-    yaw_raw = _clamp((6553.6 - st.yaw_rate_deg_s) / 0.2, 0, 0xFFFF)
+    b174 = bytearray(8)
+    _pack_msb0(
+        b174,
+        0,
+        12,
+        _encode_torque_nm(st.tcm_word_a, inactive_raw=0xFFE, max_valid_raw=0xFFD),
+    )
+    _pack_msb0(b174, 12, 12, _encode_torque_nm(st.tcm_word_b))
+    _pack_msb0(b174, 24, 4, tgt_gear & 0x0F)
+    _pack_msb0(b174, 28, 4, gear & 0x0F)
+    _pack_msb0(b174, 32, 3, st.tcm_status & 0x07)
+    _pack_msb0(b174, 36, 4, st.tcm_174_alive & 0x0F)
+    _pack_msb0(b174, 40, 2, st.tcm_drive_load & 0x03)
+
+    b176 = bytearray(
+        pack(
+            ">HH4x",
+            _clamp(st.tcm_output_speed, 0, 0xFFFF),
+            _clamp(st.tcm_turbine_speed, 0, 0xFFFF),
+        )
+    )
+    _pack_msb0(b176, 52, 4, st.tcm_176_alive & 0x0F)
+
+    b180 = bytearray(8)
+    b180[0:2] = pack(">H", rpm_raw)
+    _pack_msb0(b180, 16, 12, _encode_torque_nm(st.can_actual_torque))
+    _pack_msb0(b180, 28, 12, _encode_torque_nm(st.can_request))
+    _pack_msb0(b180, 40, 10, app_raw)
+    _pack_msb0(b180, 56, 3, st.ecm_180_torque_ctrl_status & 0x07)
+
+    b182 = bytearray(8)
+    _pack_msb0(b182, 8, 1, 1 if st.ecm_182_engine_running else 0)
+    b182[4] = st.throttle_monitor_182 & 0xFF
+    _pack_msb0(b182, 43, 1, 1 if st.ecm_182_shift_tcc_inhibit else 0)
+    _pack_msb0(b182, 50, 1, 1 if st.cold_fast_idle_garage_gate else 0)
+
+    b1a5 = bytearray(8)
+    _pack_msb0(b1a5, 26, 2, 3 if st.attesa_snow_lock else 0)
+
+    b1f9 = bytearray(8)
+    _pack_msb0(b1f9, 4, 1, 1 if st.ecm_1f9_status else 0)
+    b1f9[2:4] = pack(">H", rpm_raw)
+
+    b245 = bytearray(8)
+    _pack_msb0(b245, 27, 2, 0 if st.tcs_gear_keep else 3)
+    _pack_msb0(b245, 30, 1, 1 if st.vdc_tcs_active_b3 else 0)
+    _pack_msb0(b245, 41, 1, 1 if st.vdc_tcs_active_b5 else 0)
+    _pack_msb0(b245, 45, 1, 1 if st.tcs_signal_2 else 0)
+    _pack_msb0(b245, 46, 1, 1 if st.tcs_signal_1 else 0)
+
+    b2de = bytearray(8)
+    _pack_msb0(b2de, 7, 1, 1 if st.manual_mode_sw else 0)
+    _pack_msb0(b2de, 6, 1, 1 if non_manual else 0)
+    _pack_msb0(b2de, 5, 1, 1 if st.lever_upshift_sw else 0)
+    _pack_msb0(b2de, 4, 1, 1 if st.lever_downshift_sw else 0)
+    _pack_msb0(b2de, 3, 1, 1 if st.paddle_upshift_sw else 0)
+    _pack_msb0(b2de, 2, 1, 1 if st.paddle_downshift_sw else 0)
+    _pack_msb0(b2de, 13, 1, 1 if st.powershift_sw else 0)
+    _pack_msb0(b2de, 10, 1, 1 if st.od_cancel_sw else 0)
+    _pack_msb0(b2de, 9, 1, 1 if st.first_pos_sw else 0)
+
+    b354 = bytearray(8)
+    b354[5] = st.vdc_status_raw & 0xFF
+    _pack_msb0(b354, 49, 1, 1 if st.abs_active else 0)
+    _pack_msb0(b354, 51, 1, 1 if st.brake_switch else 0)
+
+    b35d = bytearray(8)
+    _pack_msb0(b35d, 34, 2, 1 if bcm_brake else 0)
+
+    b421 = bytearray(8)
+    _pack_msb0(b421, 0, 5, st.gear_raw & 0x1F)
+    _pack_msb0(b421, 5, 1, 1 if st.at_check_lamp else 0)
+    _pack_msb0(b421, 6, 1, 1 if st.atf_warn_lamp else 0)
+    _pack_msb0(b421, 7, 1, 1 if st.od_off_lamp else 0)
+
+    b560 = bytearray(8)
+    b560[0] = _clamp(st.atf_temp_c + 40.0, 0, 0xFF)
+    b560[1] = st.tcm_diag_mux_tag & 0xFF
+    b560[2] = st.tcm_diag_mux_data & 0xFF
+
+    lat_raw = _clamp((163.835 - st.lateral_g) / 0.005, 0, 0xFFFF)
+    yaw_raw = _clamp((6553.4 - st.yaw_rate_deg_s) / 0.2, 0, 0xFFFF)
     steer_raw = _clamp(st.steering_angle_deg / 0.1, -32768, 32767)
-    brake_b6 = 0x10 if st.brake_switch else 0x00
     shift_b5 = ((1 if st.tcm_shift_flag else 0) << 7) | ((st.tcm_shift_raw & 0x0F) << 3)
 
     return [
         (0x002, pack("<hB5x", steer_raw, st.steering_rate_raw & 0xFF)),
-        (0x160, bytes((p160_0, p160_1, p160_2, 0, 0, 0, 0, 0))),
-        (
-            0x174,
-            bytes(
-                (
-                    p174_0,
-                    p174_1,
-                    p174_2,
-                    ((tgt_gear & 0x0F) << 4) | (gear & 0x0F),
-                    (st.tcm_status & 0x07) << 5,
-                    0,
-                    0,
-                    0,
-                )
-            ),
-        ),
-        (
-            0x176,
-            pack(
-                ">HH4x",
-                _clamp(st.tcm_output_speed, 0, 0xFFFF),
-                _clamp(st.tcm_turbine_speed, 0, 0xFFFF),
-            ),
-        ),
+        (0x160, bytes(b160)),
+        (0x174, bytes(b174)),
+        (0x176, bytes(b176)),
         (
             0x177,
             bytes((0, 0, st.tcm_gear_phase & 0x07, 0, st.tcm_reduction & 0xFF, shift_b5, 0, 0)),
         ),
-        (
-            0x180,
-            pack(">H", rpm_raw)
-            + bytes((p180_2, p180_3, p180_4))
-            + pack(">HB", (app_raw << 6) & 0xFFFF, 0),
-        ),
-        (0x182, bytes((0, 0, 0, 0, st.throttle_monitor_182 & 0xFF, 0, 0, 0))),
+        (0x180, bytes(b180)),
+        (0x182, bytes(b182)),
+        (0x1A5, bytes(b1a5)),
+        (0x1F9, bytes(b1f9)),
         (0x239, bytes((0, 0, 0, st.ascd_button & 0xFF, 0, 0, 0, 0))),
+        (0x245, bytes(b245)),
         (0x280, pack(">IHH", 0, vss_raw, 0)),
         (
             0x284,
@@ -583,8 +736,10 @@ def encode_stock_can_frames(st: Any) -> list[tuple[int, bytes]]:
         ),
         (0x2A0, pack(">BHH3x", 0, lat_raw, yaw_raw)),
         (0x2B4, pack(">H6x", _clamp(st.brake_pressure_raw, 0, 0xFFFF))),
-        (0x354, bytes((0, 0, 0, 0, 0, st.vdc_status_raw & 0xFF, brake_b6, 0))),
-        (0x421, bytes((st.gear_raw & 0xFF, 0, 0, 0, 0, 0, 0, 0))),
+        (0x2DE, bytes(b2de)),
+        (0x354, bytes(b354)),
+        (0x35D, bytes(b35d)),
+        (0x421, bytes(b421)),
         (
             0x551,
             bytes(
@@ -600,6 +755,7 @@ def encode_stock_can_frames(st: Any) -> list[tuple[int, bytes]]:
                 )
             ),
         ),
+        (0x560, bytes(b560)),
     ]
 
 
@@ -611,7 +767,7 @@ def encode_vq_v3_frames(
     protocol_version: int,
     schema_crc16: int,
 ) -> list[tuple[int, bytes]]:
-    """Encode ``0x6F0..0x6F8``, 16 stock Nissan CAN frames, and active ``0x6F9`` watch frames."""
+    """Encode ``0x6F0..0x6F8``, 22 stock Nissan CAN frames, and active ``0x6F9`` watch frames."""
     st.seq8 = (st.seq8 + 1) & 0xFF
     b, pack = base_can_id, struct.pack
     stft_zero, cvtc_in, cvtc_ex = 25600, 148, 128
