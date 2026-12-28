@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QMenu,
+    QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QTabBar,
@@ -99,6 +100,9 @@ def _widget_text(widget: QWidget) -> str:
             if isinstance(raw, str):
                 return raw
         return widget.text()
+    if isinstance(widget, QMessageBox):
+        parts = [part for part in (widget.text(), widget.informativeText()) if part]
+        return "\n".join(parts)
     if isinstance(widget, (QPlainTextEdit, QTextEdit)):
         return widget.toPlainText()
     return ""

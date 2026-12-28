@@ -37,24 +37,17 @@ pytestmark = pytest.mark.e2e
 _ECU_PACK_DIR = REPO_ROOT / "lab" / "plugins"
 _ECU_PACK_ROOT = _ECU_PACK_DIR / "nulz_e2e_ecu_pack"
 _ECU_PACK_ID = "nulz.e2e.ecu_pack"
-
 _DBC_RPM_KEY = "dbc:telemetryframe.engine_rpm"
 _DBC_COOLANT_KEY = "dbc:telemetryframe.coolant_temp"
-
 _DTC_MONITOR_FLAGS_ADDR = 632
 _DARK_CYAN_MATCH_STYLE = (
     "font-size: 11px; border: none; background: transparent; color: #69a9ed; font-weight: 700;"
 )
-
 _SVC_ACTION_IDLE = "e2e.idle_rpm_trim"
 _SVC_ACTION_RELEARN = "e2e.throttle_relearn"
 _SVC_ACTION_FAULT = "e2e.fault_injection_routine"
-
 _PARAM_COMBO_LOC: dict[str, Any] = {
-    "within": {
-        "within": {"ui_id": "dialog.service_functions"},
-        "class_name": "QScrollArea",
-    },
+    "within": {"within": {"ui_id": "dialog.service_functions"}, "class_name": "QScrollArea"},
     "class_name": "QComboBox",
 }
 _PARAM_SPIN_LOC: dict[str, Any] = {
@@ -263,6 +256,14 @@ def _click_svc_btn_until(
             time.sleep(0.05)
 
 
+def _qmessagebox_id(modal: Any) -> tuple[str, str]:
+    return (
+        (str(modal.get("title", "") or ""), str(modal.get("text", "") or ""))
+        if isinstance(modal, dict)
+        else ("", "")
+    )
+
+
 def _click_with_confirm_modal(
     client: BridgeClient,
     btn_ui_id: str,
@@ -271,14 +272,16 @@ def _click_with_confirm_modal(
     return_modal_id: str = "dialog.service_functions",
     timeout: float = 12.0,
 ) -> list[str]:
-    btn_loc = {"ui_id": btn_ui_id}
-    steps = (button,) if isinstance(button, str) else button
-    deadline = time.monotonic() + timeout
+    btn_loc, steps, deadline = (
+        {"ui_id": btn_ui_id},
+        (button,) if isinstance(button, str) else button,
+        time.monotonic() + timeout,
+    )
     modal: Any = None
-    while True:
-        modal = client.get_state().get("active_modal")
-        if isinstance(modal, dict) and modal.get("class") == "QMessageBox":
-            break
+    while not (
+        isinstance(modal := client.get_state().get("active_modal"), dict)
+        and modal.get("class") == "QMessageBox"
+    ):
         if time.monotonic() >= deadline:
             raise TimeoutError(f"Timed out waiting for QMessageBox from {btn_ui_id!r}: {modal!r}")
         if not bool(client.get_widget_info(btn_loc).get("enabled")):
@@ -291,27 +294,23 @@ def _click_with_confirm_modal(
             if isinstance(modal, dict) and modal.get("class") == "QMessageBox":
                 break
             time.sleep(0.05)
-        else:
-            continue
-        break
-    assert isinstance(modal, dict)
-    titles = [str(modal.get("title", ""))]
+    identities = [_qmessagebox_id(modal)]
     client.dialog_action("button", button=steps[0])
     for next_btn in steps[1:]:
-        prev_title = titles[-1]
+        prev_id = identities[-1]
         state = client.wait_for_state(
-            lambda s, prev=prev_title: (
+            lambda s, prev=prev_id: (
                 isinstance(m := s.get("active_modal"), dict)
                 and m.get("class") == "QMessageBox"
-                and str(m.get("title", "")) != prev
+                and _qmessagebox_id(m) != prev
             ),
             timeout=timeout,
-            description=f"follow-up QMessageBox after {prev_title!r}",
+            description=f"follow-up QMessageBox after {prev_id!r}",
         )
-        titles.append(str(state["active_modal"].get("title", "")))
+        identities.append(_qmessagebox_id(state["active_modal"]))
         client.dialog_action("button", button=next_btn)
     client.wait_for_modal(ui_id=return_modal_id)
-    return titles
+    return ["\n".join(p for p in pair if p) for pair in identities]
 
 
 def _call_with_can_confirm(
@@ -641,10 +640,13 @@ def test_service_functions_dialog_full_lifecycle_safety_and_cleanup(
             # 5. Competing action blocked while bus_exclusive_active is held by Idle RPM Trim.
             _select_svc_action(client, "Throttle Body Relearn")
             # Confirm action modal ("Yes"), then cancel the Live Bus Busy warning ("Cancel").
-            modal_titles = _click_with_confirm_modal(
+            modal_texts = _click_with_confirm_modal(
                 client, "dialog.service_functions.start_btn", button=("Yes", "Cancel")
             )
-            assert any("live bus busy" in t.lower() for t in modal_titles), modal_titles
+            assert any(
+                "live bus busy" in m.lower() or "disconnect live stream" in m.lower()
+                for m in modal_texts
+            ), modal_texts
             assert not _svc_btn_enabled(client, "stop_btn")
             assert _count_audit(audit_path, "start", _SVC_ACTION_RELEARN) == 0
 

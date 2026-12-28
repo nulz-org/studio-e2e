@@ -53,15 +53,15 @@ HTML diff reports are written to `artifacts/visual-report/` locally or `artifact
 ## Coverage
 
 <!-- COVERAGE_SUMMARY_START -->
-Latest measured snapshot (`nulz-org/studio@20afc61c0dad`, 2026-12-27):
+Latest measured snapshot (`nulz-org/studio@20afc61c0dad`, 2026-12-28):
 
 | Scope | Raw | Runtime-Only |
 | --- | ---: | ---: |
-| Studio Self (`unit + qt`) | 82.3% | 82.6% |
-| E2E Suites (`suites/`) | 73.3% | 74.3% |
-| E2E Plugins (`plugin_suites/`) | 39.1% | 39.7% |
-| E2E All (`e2e + plugins`) | 74.1% | 75.2% |
-| Total (`unit + qt + e2e + plugins`) | 87.3% | 87.6% |
+| Studio Self (`unit + qt`) | 82.3% | 82.5% |
+| E2E Suites (`suites/`) | 75.6% | 76.7% |
+| E2E Plugins (`plugin_suites/`) | 39.4% | 40.0% |
+| E2E All (`e2e + plugins`) | 76.4% | 77.5% |
+| Total (`unit + qt + e2e + plugins`) | 87.6% | 88.0% |
 <!-- COVERAGE_SUMMARY_END -->
 
 See [docs/coverage.md](docs/coverage.md) for the full breakdown by subsystem and lowest-covered runtime modules.
