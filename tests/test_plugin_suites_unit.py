@@ -1286,14 +1286,19 @@ def test_virtual_hitachi_eeprom_10fa_kernel_and_wdt_reboot() -> None:
     assert default_core._dispatch_ecm_pdu(b"\x10\xfa") == b"\x7f\x10\x11"
 
 
-def test_virtual_hitachi_stock_can_16_ids_and_ncs_extended() -> None:
+def test_virtual_hitachi_stock_can_22_ids_and_ncs_extended() -> None:
     from plugin_suites.vq.virtual_hitachi_ecu import VQ_STOCK_CAN_IDS, VirtualHitachiVqCore
 
     core = VirtualHitachiVqCore(cal_id="JK08A")
+    # Default 0.0 g / 0.0 deg/s encodes to the 0x7FFF zero-point on 0x2A0.
+    zero_stock = dict(core.emit_stock_can_frames())
+    assert struct.unpack_from(">HH", zero_stock[0x2A0], 1) == (0x7FFF, 0x7FFF)
+
     core.handle_control(
         "set_vq_state",
         {
             "rpm": 3200.0,
+            "throttle_pct": 50.0,
             "vehicle_speed_kmh": 72.0,
             "wheel_speed_fl_kmh": 70.0,
             "wheel_speed_fr_kmh": 71.0,
@@ -1302,11 +1307,30 @@ def test_virtual_hitachi_stock_can_16_ids_and_ncs_extended() -> None:
             "steering_angle_deg": -24.5,
             "lateral_g": 0.42,
             "yaw_rate_deg_s": 12.6,
+            "can_limited_request": 250.0,
+            "can_parallel_torque": -40.0,
+            "tcm_word_a": None,
+            "tcm_word_b": 510.0,
+            "can_actual_torque": 226.0,
+            "can_request": 10.0,
             "tcm_output_speed": 1800,
             "tcm_turbine_speed": 2400,
             "tcm_target_gear": 4,
             "tcm_gear": 3,
+            "tcm_status": 3,
+            "tcm_174_alive": 11,
+            "tcm_drive_load": 2,
+            "tcm_176_alive": 13,
+            "gear_raw": 4,
+            "at_check_lamp": True,
+            "od_off_lamp": True,
+            "abs_active": True,
             "brake_switch": True,
+            "attesa_snow_lock": True,
+            "ecm_1f9_status": True,
+            "tcs_gear_keep": True,
+            "powershift_sw": True,
+            "atf_temp_c": 85.0,
             "mil_on_551": True,
             "ascd_button": 8,
             "stft_b1": 4.0,
@@ -1321,18 +1345,29 @@ def test_virtual_hitachi_stock_can_16_ids_and_ncs_extended() -> None:
         },
     )
     stock = dict(core.emit_stock_can_frames())
-    assert set(stock.keys()) == set(VQ_STOCK_CAN_IDS) and len(stock) == 16
+    assert set(stock.keys()) == set(VQ_STOCK_CAN_IDS) and len(stock) == 22
     assert struct.unpack_from("<h", stock[0x002], 0)[0] == -245
-    assert struct.unpack_from(">HH", stock[0x176], 0) == (1800, 2400)
-    assert stock[0x174][3] == 0x43
+    assert ((stock[0x160][0] << 4) | (stock[0x160][1] >> 4)) == 1300
+    assert (((stock[0x160][1] & 0x0F) << 8) | stock[0x160][2]) == 720
+    assert ((stock[0x174][0] << 4) | (stock[0x174][1] >> 4)) == 0xFFE
+    assert (((stock[0x174][1] & 0x0F) << 8) | stock[0x174][2]) == 1820
+    assert stock[0x174][3] == 0x43 and stock[0x174][4] == 0x6B and stock[0x174][5] == 0x80
+    assert (
+        struct.unpack_from(">HH", stock[0x176], 0) == (1800, 2400)
+        and (stock[0x176][6] & 0x0F) == 13
+    )
+    assert ((stock[0x180][2] << 4) | (stock[0x180][3] >> 4)) == 1252
+    assert (((stock[0x180][3] & 0x0F) << 8) | stock[0x180][4]) == 820
+    assert (stock[0x1A5][3] & 0x30) == 0x30 and (stock[0x1F9][0] & 0x08) == 0x08
+    assert (stock[0x245][3] & 0x18) == 0x00 and (stock[0x2DE][1] & 0x04) == 0x04
     assert struct.unpack_from(">HH", stock[0x284], 0) == (14000, 14200)
     assert struct.unpack_from(">HH", stock[0x285], 0) == (14800, 15000)
     lat_raw, yaw_raw = struct.unpack_from(">HH", stock[0x2A0], 1)
-    assert 163.84 - lat_raw * 0.005 == pytest.approx(0.42, abs=0.01)
-    assert 6553.6 - yaw_raw * 0.2 == pytest.approx(12.6, abs=0.25)
-    assert (stock[0x354][6] & 0x10) == 0x10
-    assert (stock[0x551][3] & 0x20) == 0x20
-    assert stock[0x239][3] == 8
+    assert 163.835 - lat_raw * 0.005 == pytest.approx(0.42, abs=0.01)
+    assert 6553.4 - yaw_raw * 0.2 == pytest.approx(12.6, abs=0.25)
+    assert (stock[0x354][6] & 0x50) == 0x50 and (stock[0x35D][4] & 0x30) == 0x10
+    assert stock[0x421][0] == 0x25 and (stock[0x551][3] & 0x20) == 0x20
+    assert stock[0x560][:3] == bytes((125, 0x10, ord("R"))) and stock[0x239][3] == 8
 
     # NCS 0x22 standard DIDs + UDS info DIDs + 0x30 Active Tests + 0x3B Work Support.
     assert core._dispatch_ecm_pdu(b"\x30\x05\x07\x01") == b"\x7f\x30\x22"
@@ -1369,7 +1404,7 @@ def test_virtual_hitachi_stock_can_16_ids_and_ncs_extended() -> None:
     snap = core.snapshot()
     assert snap["active_tests_count"] == 1 and snap["work_support_count"] == 1
 
-    # Server broadcast_stock_can_frames emits all 16 IDs to subscribers.
+    # Server broadcast_stock_can_frames emits all 22 IDs to subscribers.
     srv = VirtualHitachiServer(broadcast_hz=0.0, core=core)
     srv.start()
     try:
