@@ -29,10 +29,10 @@ on:
         type: boolean
         default: true
       macos_runner:
-        description: "GitHub-hosted macOS arm64 runner label (macos-26 or macos-15)"
+        description: "GitHub-hosted macOS arm64 runner label (macos-15 or macos-26)"
         required: false
         type: string
-        default: "macos-26"
+        default: "macos-15"
       run_windows:
         description: "Run Windows E2E suite"
         required: false
@@ -427,7 +427,7 @@ jobs:
     name: macOS E2E
     needs: [resolve-studio-sha]
     if: ${{ inputs.run_macos }}
-    runs-on: ${{ (inputs.macos_runner == 'macos-15' || inputs.macos_runner == 'macos-26') && inputs.macos_runner || 'macos-26' }}
+    runs-on: ${{ (inputs.macos_runner == 'macos-15' || inputs.macos_runner == 'macos-26') && inputs.macos_runner || 'macos-15' }}
     timeout-minutes: 45
     steps:
       - name: Checkout studio-e2e

@@ -32,10 +32,10 @@ on:
         description: "GitHub-hosted macOS arm64 runner label for macos-e2e"
         required: false
         type: choice
-        default: "macos-26"
+        default: "macos-15"
         options:
-          - macos-26
           - macos-15
+          - macos-26
       run_windows:
         description: "Run Windows E2E suite"
         required: false
