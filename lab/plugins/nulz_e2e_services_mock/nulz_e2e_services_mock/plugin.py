@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import io
 import json
 import os
@@ -15,6 +16,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
 from nulz.brand import PLUGIN_CATALOG_ASSET_NAME
+from nulz.plugins import catalog as _catalog_mod
+from nulz.plugins.api import PLUGIN_API_VERSION as HOST_PLUGIN_API_VERSION
 from nulz.plugins.catalog import (
     CatalogEntry,
     load_cached_catalog,
@@ -43,6 +46,29 @@ PLUGIN_NAME = "nulz E2E Services Mock"
 PLUGIN_VERSION = "0.1.0"
 PLUGIN_API_VERSION = "1.0"
 CONFIG_ENV_VAR = "NULZ_E2E_MOCK_SERVICES_CONFIG"
+_RELEASE_API_VERSION_RULE_CLS: Any = getattr(_catalog_mod, "ReleaseApiVersionRule", None)
+
+
+def _supports_kwarg(fn: Any, kwarg: str) -> bool:  # noqa: ANN401
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if kwarg in params:
+        return True
+    return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
+def _host_api_kwargs(fn: Any, explicit_host_api: str | None) -> dict[str, Any]:  # noqa: ANN401
+    if _supports_kwarg(fn, "host_api_version"):
+        return {"host_api_version": explicit_host_api or HOST_PLUGIN_API_VERSION}
+    if explicit_host_api is not None:
+        fn_name = getattr(fn, "__name__", repr(fn))
+        raise RuntimeError(
+            f"Mock catalog config sets host_api_version={explicit_host_api!r}, "
+            f"which is unsupported by host function {fn_name} (requires Plugin API >= 1.3)"
+        )
+    return {}
 
 
 def _load_config(config_path: Path) -> dict[str, Any]:
@@ -274,19 +300,41 @@ def _json_safe_value(value: object) -> object:
 
 
 def _catalog_entry_from_dict(raw: Mapping[str, Any]) -> CatalogEntry:
-    return CatalogEntry(
-        plugin_id=str(raw.get("plugin_id") or ""),
-        name=str(raw.get("name") or ""),
-        description=str(raw.get("description") or ""),
-        author=str(raw.get("author") or ""),
-        github_repo=str(raw.get("github_repo") or ""),
-        asset_prefix=str(raw.get("asset_prefix") or ""),
-        asset_suffix=str(raw.get("asset_suffix") or ".zip"),
-        api_version=str(raw.get("api_version") or PLUGIN_API_VERSION),
-        capabilities=tuple(str(c) for c in (raw.get("capabilities") or ())),
-        homepage=str(raw.get("homepage") or ""),
-        tags=tuple(str(t) for t in (raw.get("tags") or ())),
+    raw_rules = raw.get("release_api_versions")
+    rule_dicts = (
+        [item for item in raw_rules if isinstance(item, dict)]
+        if isinstance(raw_rules, list)
+        else []
     )
+    rule_cls = _RELEASE_API_VERSION_RULE_CLS
+    supports_rules = callable(rule_cls) and _supports_kwarg(CatalogEntry, "release_api_versions")
+    if rule_dicts and not supports_rules:
+        raise RuntimeError(
+            "Mock catalog entry defines release_api_versions, "
+            "which requires host Studio Plugin API >= 1.3"
+        )
+    entry_kwargs: dict[str, Any] = {
+        "plugin_id": str(raw.get("plugin_id") or ""),
+        "name": str(raw.get("name") or ""),
+        "description": str(raw.get("description") or ""),
+        "author": str(raw.get("author") or ""),
+        "github_repo": str(raw.get("github_repo") or ""),
+        "asset_prefix": str(raw.get("asset_prefix") or ""),
+        "asset_suffix": str(raw.get("asset_suffix") or ".zip"),
+        "api_version": str(raw.get("api_version") or PLUGIN_API_VERSION),
+        "capabilities": tuple(str(c) for c in (raw.get("capabilities") or ())),
+        "homepage": str(raw.get("homepage") or ""),
+        "tags": tuple(str(t) for t in (raw.get("tags") or ())),
+    }
+    if supports_rules:
+        entry_kwargs["release_api_versions"] = tuple(
+            rule_cls(
+                min_version=str(item.get("min_version") or ""),
+                api_version=str(item.get("api_version") or ""),
+            )
+            for item in rule_dicts
+        )
+    return CatalogEntry(**entry_kwargs)
 
 
 class _FileBackedCatalogService:
@@ -325,6 +373,10 @@ class _FileBackedCatalogService:
         app_ver = (
             raw_app_ver.strip() if isinstance(raw_app_ver, str) and raw_app_ver.strip() else None
         )
+        raw_host_api = catalog_cfg.get("host_api_version")
+        explicit_host_api = (
+            raw_host_api.strip() if isinstance(raw_host_api, str) and raw_host_api.strip() else None
+        )
         remote_url = str(catalog_cfg.get("remote_catalog_url") or "").strip()
         if remote_url:
             return refresh_remote_catalog_cache(
@@ -334,6 +386,7 @@ class _FileBackedCatalogService:
                 cancel_event=cancel_event,
                 etag_cache=etag_cache,
                 current_app_version=app_ver,
+                **_host_api_kwargs(refresh_remote_catalog_cache, explicit_host_api),
             )
         github_repo = str(catalog_cfg.get("github_repo") or "").strip()
         if github_repo:
@@ -347,12 +400,14 @@ class _FileBackedCatalogService:
                 cancel_event=cancel_event,
                 etag_cache=etag_cache,
                 current_app_version=app_ver,
+                **_host_api_kwargs(refresh_catalog_from_github_releases, explicit_host_api),
             )
         if cache_path is not None:
             return load_cached_catalog(
                 cache_path,
                 current_app_version=app_ver,
                 include_prereleases=include_prereleases,
+                **_host_api_kwargs(load_cached_catalog, explicit_host_api),
             )
         return self.load_entries(include_prereleases=include_prereleases)
 

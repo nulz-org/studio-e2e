@@ -244,10 +244,11 @@ def build_sample_plugin_zip(  # noqa: PLR0913
     plugin_id: str = "e2e.sample.catalog",
     name: str = "E2E Sample Catalog Plugin",
     version: str = "1.0.0",
+    api_version: str = "1.0",
     description: str = "Synthetic catalog test plugin.",
     marker_value: str = "v1",
 ) -> tuple[Path, str]:
-    """Create a valid toolkit-free Plugin API v1.0 ``.zip`` package and return its SHA-256."""
+    """Create a valid toolkit-free Plugin API v1 ``.zip`` package and return its SHA-256."""
     target = Path(dest_zip)
     target.parent.mkdir(parents=True, exist_ok=True)
     pkg_name = _sanitize_identifier(plugin_id, fallback="e2e_sample_catalog")
@@ -259,14 +260,14 @@ def build_sample_plugin_zip(  # noqa: PLR0913
         f"id = {json.dumps(plugin_id)}\n"
         f"name = {json.dumps(name)}\n"
         f"version = {json.dumps(version)}\n"
-        'api_version = "1.0"\n'
+        f"api_version = {json.dumps(api_version)}\n"
         f"entrypoint = {json.dumps(f'{pkg_name}:SampleCatalogPlugin')}\n"
         'capabilities = ["logparam_alias"]\n'
         "default_enabled = true\n"
         f"description = {json.dumps(description)}\n"
     )
     plugin_source = (
-        '"""Synthetic E2E sample plugin implementing Plugin API v1.0."""\n\n'
+        f'"""Synthetic E2E sample plugin implementing Plugin API v{api_version}."""\n\n'
         "from __future__ import annotations\n\n"
         "from typing import Any\n\n"
         "from nulz_studio_sdk import PluginManifest\n\n\n"
@@ -275,7 +276,7 @@ def build_sample_plugin_zip(  # noqa: PLR0913
         f"        plugin_id={json.dumps(plugin_id)},\n"
         f"        name={json.dumps(name)},\n"
         f"        version={json.dumps(version)},\n"
-        '        api_version="1.0",\n'
+        f"        api_version={json.dumps(api_version)},\n"
         f"        description={json.dumps(description)},\n"
         '        capabilities=("logparam_alias",),\n'
         "        default_enabled=True,\n"
@@ -448,6 +449,7 @@ def install_sample_plugin_dir(  # noqa: PLR0913
     plugin_id: str = "e2e.sample.catalog",
     name: str = "E2E Sample Catalog Plugin",
     version: str = "1.0.0",
+    api_version: str = "1.0",
     release_tag: str = "v1.0.0",
     repo: str = "nulz-org/e2e-sample-plugin",
     marker_value: str = "v1",
@@ -470,6 +472,7 @@ def install_sample_plugin_dir(  # noqa: PLR0913
             plugin_id=plugin_id,
             name=name,
             version=version,
+            api_version=api_version,
             marker_value=marker_value,
         )
         dest_dir.mkdir(parents=True, exist_ok=False)
@@ -491,7 +494,7 @@ def install_sample_plugin_dir(  # noqa: PLR0913
     meta_payload = {
         "plugin_id": plugin_id,
         "version": version,
-        "api_version": "1.0",
+        "api_version": api_version,
         "github_repo": repo,
         "asset_prefix": asset_prefix,
         "asset_suffix": asset_suffix,
@@ -651,6 +654,7 @@ from ._scenarios import (  # noqa: E402
     build_long_release_notes_markdown,
     build_multi_release_catalog_scenario,
     build_multi_release_updater_scenario,
+    build_release_compat_catalog_scenario,
 )
 
 __all__ = [
@@ -665,6 +669,7 @@ __all__ = [
     "build_macos_app_zip_updater_scenario",
     "build_multi_release_catalog_scenario",
     "build_multi_release_updater_scenario",
+    "build_release_compat_catalog_scenario",
     "build_sample_plugin_zip",
     "build_sha256sums_text",
     "build_updater_scenario",
