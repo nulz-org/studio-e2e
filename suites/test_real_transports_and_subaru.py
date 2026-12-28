@@ -1054,9 +1054,11 @@ print(json.dumps({{
     "obd_values": dict(obd_sample.values),
     "obd_dtcs": obd_dtcs,
     "can_ecu_id": can_init.ecu_id,
+    "can_init_resp_byte": can_init.raw[0],
     "can_values": dict(can_sample.values),
     "can_dtcs": can_dtcs,
     "kline_ecu_id": kline_init.ecu_id,
+    "kline_init_resp_byte": kline_init.raw[0],
     "kline_values": dict(kline_sample.values),
     "kline_cleared": cleared,
     "kline_after_dtcs": after_dtcs,
@@ -1071,6 +1073,7 @@ print(json.dumps({{
     assert "P0300" in data["obd_dtcs"]
 
     assert data["can_ecu_id"] == "E2E5594E01"
+    assert data["can_init_resp_byte"] == 0xEA
     assert abs(data["can_values"]["ssm:P11"] - 3200.0) <= 1.0
     assert abs(data["can_values"]["ssm:P8"] - 91.0) <= 1.0
     assert abs(data["can_values"]["ssm:P9"] - 84.0) <= 1.0
@@ -1078,10 +1081,272 @@ print(json.dumps({{
     assert "P0300" in data["can_dtcs"]
 
     assert data["kline_ecu_id"] == "E2E5594E01"
+    assert data["kline_init_resp_byte"] == 0xFF
     assert abs(data["kline_values"]["ssm:P11"] - 3200.0) <= 1.0
     assert abs(data["kline_values"]["ssm:P8"] - 91.0) <= 1.0
     assert data["kline_cleared"] is True
     assert data["kline_after_dtcs"] == []
+
+
+def _official_romraider_logger_xml_bytes() -> bytes:
+    return (
+        b'\xef\xbb\xbf<?xml version="1.0" encoding="UTF-8"?>\r\n'
+        b'<!DOCTYPE logger SYSTEM "logger.dtd"[]>\r\n'
+        b'<logger version="370">\r\n'
+        b"  <protocols>\r\n"
+        b'    <protocol id="SSM">\r\n'
+        b"      <parameters>\r\n"
+        b'        <parameter id="P2" name="Coolant Temperature" ecubyteindex="8" ecubit="6" '
+        b'target="1">\r\n'
+        b"          <address>0x000008</address>\r\n"
+        b"          <conversions>\r\n"
+        b'            <conversion units="Degrees C" expr="x-40" format="0" />\r\n'
+        b'            <conversion units="Degrees F" expr="32+9*(x-40)/5" format="0" />\r\n'
+        b"          </conversions>\r\n"
+        b"        </parameter>\r\n"
+        b'        <parameter id="P7" name="Manifold Absolute Pressure" ecubyteindex="8" '
+        b'ecubit="1" target="1">\r\n'
+        b"          <address>0x00000D</address>\r\n"
+        b"          <conversions>\r\n"
+        b'            <conversion units="kPa" expr="x" format="0" />\r\n'
+        b'            <conversion units="bar" expr="x/100" format="0.000" />\r\n'
+        b'            <conversion units="psi" expr="x*37/255" format="0.00" />\r\n'
+        b"          </conversions>\r\n"
+        b"        </parameter>\r\n"
+        b'        <parameter id="P24" name="Atmospheric Pressure" ecubyteindex="8" '
+        b'ecubit="0" target="1">\r\n'
+        b"          <address>0x000023</address>\r\n"
+        b"          <conversions>\r\n"
+        b'            <conversion units="kPa" expr="x" format="0" />\r\n'
+        b'            <conversion units="bar" expr="x/100" format="0.000" />\r\n'
+        b'            <conversion units="psi" expr="x*37/255" format="0.00" />\r\n'
+        b"          </conversions>\r\n"
+        b"        </parameter>\r\n"
+        b'        <parameter id="P25" name="Manifold Relative Pressure" ecubyteindex="9" '
+        b'ecubit="7" target="1">\r\n'
+        b"          <address>0x000024</address>\r\n"
+        b"          <conversions>\r\n"
+        b'            <conversion units="kPa" expr="x-128" format="0" />\r\n'
+        b'            <conversion units="bar" expr="(x-128)/100" format="0.000" />\r\n'
+        b'            <conversion units="psi" expr="(x-128)*37/255" format="0.00" />\r\n'
+        b'            <conversion units="hPa" expr="(x-128)*10" format="0" />\r\n'
+        b"          </conversions>\r\n"
+        b"        </parameter>\r\n"
+        b"      </parameters>\r\n"
+        b"      <switches>\r\n"
+        b'        <switch id="S1" name="AT Vehicle ID" byte="0x000061" bit="6" '
+        b'ecubyteindex="10" target="1" />\r\n'
+        b'        <switch id="S2" name="Bit Zero Switch" byte="0x000061" bit="0" '
+        b'ecubyteindex="10" target="1" />\r\n'
+        b'        <switch id="S99" name="Unsupported Bit5" byte="0x000070" bit="5" '
+        b'ecubyteindex="10" target="1" />\r\n'
+        b'        <switch id="S100" name="Out Of Range Cap" byte="0x000071" bit="3" '
+        b'ecubyteindex="40" target="1" />\r\n'
+        b'        <switch id="S10" name="Explicit EcuBit" byte="0x000061" bit="7" '
+        b'ecubyteindex="10" ecubit="4" target="1" />\r\n'
+        b'        <switch id="S101" name="Unfiltered Switch" byte="0x000061" bit="2" '
+        b'target="1" />\r\n'
+        b"      </switches>\r\n"
+        b"    </protocol>\r\n"
+        b"  </protocols>\r\n"
+        b"</logger>\r\n"
+    )
+
+
+def _seed_ssm_memory_over_can(host: str, port: int, writes: dict[int, int]) -> None:
+    with VirtualEcuCanLink(host, port) as link:
+        for addr, val in writes.items():
+            payload = bytes((0xB8, (addr >> 16) & 0xFF, (addr >> 8) & 0xFF, addr & 0xFF, val))
+            frame = bytes((len(payload),)) + payload
+            link.send_frame(0x7E0, frame.ljust(8, b"\x00"))
+            deadline = time.monotonic() + 2.0
+            got_ack = False
+            while time.monotonic() < deadline:
+                rx = link.recv_frame(timeout_s=0.1)
+                if rx is not None and rx[0] == 0x7E8 and rx[1][1:3] == bytes((0xF8, val)):
+                    got_ack = True
+                    break
+            assert got_ack, f"SSM2 0xB8 seed write to 0x{addr:06X} timed out"
+
+
+def test_ssm2_can_0xaa_fallback_and_romraider_logger_xml(
+    studio_dir: Path,
+    studio_python: Path,
+    studio_bin: Path | None,
+    tmp_path: Path,
+) -> None:
+    if studio_bin is not None:
+        _skip("SSM2 CAN init/fallback and RomRaider logger XML check requires source checkout")
+
+    logger_path = tmp_path / "logger_STD_EN_v370.xml"
+    logger_path.write_bytes(_official_romraider_logger_xml_bytes())
+    xxe_path = tmp_path / "logger_xxe.xml"
+    xxe_path.write_bytes(
+        b'<!DOCTYPE logger [<!ENTITY xxe "bad">]><logger><protocols>&xxe;</protocols></logger>'
+    )
+
+    with VirtualEcuProcess(broadcast_hz=0.0) as ecu, ecu.control_client() as ctrl:
+        ctrl.set_telemetry(coolant_c=85.0)
+        _seed_ssm_memory_over_can(
+            ecu.host,
+            ecu.port,
+            {
+                0x00000D: 151,  # P7 MAP: 151 kPa absolute
+                0x000023: 101,  # P24 Baro: 101 kPa absolute
+                0x000024: 178,  # P25 MRP: 178 - 128 = +50 kPa(g)
+                0x000061: 0x41,  # S1 (bit 6)=1, S2 (bit 0)=1, S10 (bit 7)=0, S101 (bit 2)=0
+            },
+        )
+        ctrl.clear_tx_log()
+
+        script = f"""
+import json
+from pathlib import Path
+from nulz import units as dashboard_units
+from nulz.controller import DashboardController
+from nulz.plugins.builtins import create_plugin_host
+from nulz.protocols.logger_xml import RomRaiderLoggerXmlProvider
+from nulz.protocols.ssm import SsmProtocol
+from nulz.transport.base import TransportConfig
+from lab.virtual_ecu.client import VirtualEcuControlClient
+
+ecu_addr = {ecu.address!r}
+plugins_dir = Path({str(_LAB_PLUGINS_DIR)!r})
+logger_path = Path({str(logger_path)!r})
+xxe_path = Path({str(xxe_path)!r})
+
+provider = RomRaiderLoggerXmlProvider()
+xxe_rejected = False
+try:
+    provider.load_file(xxe_path)
+except ValueError:
+    xxe_rejected = True
+
+host = create_plugin_host(
+    include_entry_points=False,
+    plugin_dirs=(plugins_dir,),
+    enabled_ids=("subaru", {_ECU_PACK_ID!r}),
+)
+dash = DashboardController(plugin_host=host)
+defn = dash.load_logger_xml(logger_path, ecu_id="E2E5594E01")
+p7_units = [c.units for c in defn.param_by_id("P7").conversions]
+p24_units = [c.units for c in defn.param_by_id("P24").conversions]
+p25_units = [c.units for c in defn.param_by_id("P25").conversions]
+p2_units = [c.units for c in defn.param_by_id("P2").conversions]
+
+disp_f, conv_f = dashboard_units.resolve_display_unit("Degrees C", unit_system="imperial")
+unit_checks = {{
+    "norm_c": dashboard_units.normalize_unit_key("Degrees C"),
+    "norm_f": dashboard_units.normalize_unit_key("Degrees F"),
+    "conv_85c_to_f": dashboard_units.convert_value(85.0, "Degrees C", "Degrees F"),
+    "disp_imperial_unit": disp_f,
+    "disp_imperial_85c": conv_f.apply(85.0) if conv_f is not None else None,
+}}
+
+can_prov = host.transports.get("e2e-virtual-can")
+with can_prov.open(TransportConfig(interface="virtual-can", channel=ecu_addr)) as can_conn:
+    ssm_can = SsmProtocol().create_session(can_conn, transport_mode="can", logger_def=defn)
+    ssm_can.open()
+    try:
+        happy_init = ssm_can.ecu_init(timeout_s=2.0)
+        avail_keys = sorted(p.key for p in ssm_can.available_parameters())
+        ssm_can.select_parameters(
+            ["ssm:P2", "ssm:P7", "ssm:P24", "ssm:P25", "ssm:S1", "ssm:S2", "ssm:S10"]
+        )
+        sample = ssm_can.poll_once(timeout_s=2.0)
+    finally:
+        ssm_can.close()
+
+    with VirtualEcuControlClient.from_addr(ecu_addr) as vctrl:
+        happy_tx = [
+            row["data_hex"]
+            for row in vctrl.get_stats()["tx_log"]
+            if row["can_id"] == 0x7E0
+        ]
+        fallbacks = {{}}
+        for nrc in (0x11, 0x12):
+            vctrl.set_nrc_override(sid=0xAA, nrc=nrc)
+            vctrl.clear_tx_log()
+            fb_sess = SsmProtocol().create_session(can_conn, transport_mode="can", logger_def=defn)
+            fb_sess.open()
+            try:
+                fb_init = fb_sess.ecu_init(timeout_s=2.0)
+            finally:
+                fb_sess.close()
+            fb_tx = [
+                row["data_hex"]
+                for row in vctrl.get_stats()["tx_log"]
+                if row["can_id"] == 0x7E0
+            ]
+            fallbacks[f"0x{{nrc:02x}}"] = {{
+                "resp_byte": fb_init.raw[0],
+                "ecu_id": fb_init.ecu_id,
+                "tx_hex": fb_tx,
+            }}
+        vctrl.set_nrc_override(sid=0xAA, nrc=None)
+
+print(json.dumps({{
+    "version": defn.version,
+    "xxe_rejected": xxe_rejected,
+    "p7_units": p7_units,
+    "p24_units": p24_units,
+    "p25_units": p25_units,
+    "p2_units": p2_units,
+    "unit_checks": unit_checks,
+    "happy_resp_byte": happy_init.raw[0],
+    "happy_ecu_id": happy_init.ecu_id,
+    "happy_tx": happy_tx,
+    "avail_keys": avail_keys,
+    "sample": dict(sample.values),
+    "fallbacks": fallbacks,
+}}))
+"""
+        data = _run_studio_python_json(studio_dir, studio_python, script)
+
+    assert data["version"] == "370"
+    assert data["xxe_rejected"] is True
+    assert data["p7_units"] == ["kPa", "bar", "psi"]
+    assert data["p24_units"] == ["kPa", "bar", "psi"]
+    assert data["p25_units"] == ["kPa(g)", "bar(g)", "psi(g)", "hPa"]
+    assert data["p2_units"] == ["Degrees C", "Degrees F"]
+    assert data["unit_checks"]["norm_c"] == "degc"
+    assert data["unit_checks"]["norm_f"] == "degf"
+    assert data["unit_checks"]["conv_85c_to_f"] == pytest.approx(185.0, abs=0.05)
+    assert data["unit_checks"]["disp_imperial_unit"] == "degF"
+    assert data["unit_checks"]["disp_imperial_85c"] == pytest.approx(185.0, abs=0.05)
+
+    assert data["happy_resp_byte"] == 0xEA
+    assert data["happy_ecu_id"] == "E2E5594E01"
+    assert any(hx.startswith("01AA") for hx in data["happy_tx"])
+    assert not any(hx.startswith("01BF") for hx in data["happy_tx"])
+
+    assert data["avail_keys"] == [
+        "ssm:P2",
+        "ssm:P24",
+        "ssm:P25",
+        "ssm:P7",
+        "ssm:S1",
+        "ssm:S10",
+        "ssm:S101",
+        "ssm:S2",
+    ]
+    assert data["sample"]["ssm:P2"] == pytest.approx(85.0, abs=0.5)
+    assert data["sample"]["ssm:P7"] == pytest.approx(151.0, abs=0.5)
+    assert data["sample"]["ssm:P24"] == pytest.approx(101.0, abs=0.5)
+    assert data["sample"]["ssm:P25"] == pytest.approx(50.0, abs=0.5)
+    assert data["sample"]["ssm:S1"] == pytest.approx(1.0)
+    assert data["sample"]["ssm:S2"] == pytest.approx(1.0)
+    assert data["sample"]["ssm:S10"] == pytest.approx(0.0)
+
+    for nrc_key in ("0x11", "0x12"):
+        fb = data["fallbacks"][nrc_key]
+        assert fb["resp_byte"] == 0xFF
+        assert fb["ecu_id"] == "E2E5594E01"
+        ssm_cmds = [hx[:4] for hx in fb["tx_hex"] if not hx.startswith("30")]
+        assert ssm_cmds == ["01AA", "01BF"], f"Unexpected fallback TX sequence for {nrc_key}: {fb}"
+        assert any(hx.startswith("30") for hx in fb["tx_hex"]), (
+            f"Expected ISO-TP Flow Control for multi-frame 0xFF reply ({nrc_key}): {fb}"
+        )
 
 
 def test_live_studio_python_can_slcan_pty(

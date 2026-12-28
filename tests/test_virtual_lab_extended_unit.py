@@ -24,12 +24,18 @@ from lab.mock_catalog_updater import (
     build_release_compat_catalog_scenario,
     write_mock_services_config,
 )
-from lab.virtual_ecu import VirtualEcuCanLink, VirtualEcuControlClient, VirtualEcuProcess
+from lab.virtual_ecu import (
+    VirtualEcuCanLink,
+    VirtualEcuControlClient,
+    VirtualEcuKlineLink,
+    VirtualEcuProcess,
+)
 from lab.virtual_ecu.protocol import ECU_REQUEST_CAN_ID
 from tests.test_virtual_lab_unit import (
     _isotp_exchange,
     _MockMcpServer,
     _run_mock_cli,
+    _ssm_kline_exchange,
     _wait_dbc_frame,
     ecu,  # noqa: F401
     ecu_process,  # noqa: F401
@@ -923,3 +929,32 @@ print(json.dumps({"ok": True}))
     )
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     assert json.loads(proc.stdout.strip())["ok"] is True
+
+
+def test_virtual_ecu_ssm2_can_0xaa_init_nrc_overrides_and_kline(
+    ecu: tuple[VirtualEcuProcess, VirtualEcuControlClient],  # noqa: F811
+) -> None:
+    proc, ctrl = ecu
+    with VirtualEcuCanLink(proc.host, proc.port) as can_link:
+        init_aa = _isotp_exchange(can_link, ECU_REQUEST_CAN_ID, b"\xaa")[-1]
+        init_bf = _isotp_exchange(can_link, ECU_REQUEST_CAN_ID, b"\xbf")[-1]
+        assert init_aa[0] == 0xEA
+        assert init_bf[0] == 0xFF
+        assert init_aa[1:] == init_bf[1:]
+        assert init_aa[4:9].hex().upper() == "E2E5594E01"
+
+        # NRC 0x11 and 0x12 overrides reject 0xAA while keeping 0xBF fallback operational.
+        for nrc in (0x11, 0x12):
+            ctrl.set_nrc_override(sid=0xAA, nrc=nrc)
+            assert _isotp_exchange(can_link, ECU_REQUEST_CAN_ID, b"\xaa")[-1] == bytes(
+                (0x7F, 0xAA, nrc)
+            )
+            fallback = _isotp_exchange(can_link, ECU_REQUEST_CAN_ID, b"\xbf")[-1]
+            assert fallback == init_bf
+
+        ctrl.set_nrc_override(sid=0xAA, nrc=None)
+        assert _isotp_exchange(can_link, ECU_REQUEST_CAN_ID, b"\xaa")[-1] == init_aa
+
+    with VirtualEcuKlineLink(proc.host, proc.port) as kline_link:
+        assert _ssm_kline_exchange(kline_link, b"\xbf") == init_bf
+        assert _ssm_kline_exchange(kline_link, b"\xaa") == b"\x7f\xaa\x11"

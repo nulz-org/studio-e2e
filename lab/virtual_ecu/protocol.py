@@ -103,7 +103,7 @@ _OBD2_SIDS = frozenset({0x01, 0x02, 0x03, 0x04, 0x07, 0x09, 0x0A})
 _UDS_SIDS = frozenset(
     {0x10, 0x11, 0x14, 0x19, 0x22, 0x23, 0x27, 0x31, 0x34, 0x36, 0x37, 0x3D, 0x3E}
 )
-_SSM_SIDS = frozenset({0xA0, 0xA8, 0xB8, 0xBF})
+_SSM_SIDS = frozenset({0xA0, 0xA8, 0xAA, 0xB8, 0xBF})
 
 _TELEMETRY_FIELDS: tuple[str, ...] = (
     "rpm",
@@ -329,7 +329,7 @@ class VirtualEcuCore:
         elif allow_uds_and_ssm and sid in _UDS_SIDS:
             real_resp = handle_uds_request(self.state, req)
         elif allow_uds_and_ssm and sid in _SSM_SIDS:
-            real_resp = handle_ssm_payload(self.state, req)
+            real_resp = handle_ssm_payload(self.state, req, allow_can_init=True)
         elif allow_uds_and_ssm:
             real_resp = bytes((0x7F, sid, 0x11))
 
@@ -400,7 +400,7 @@ class VirtualEcuCore:
         dst, src, payload = decode_ssm_kline_packet(raw)
         if dst != SSM_ECU_DST or src != SSM_TESTER_SRC:
             return b""
-        resp_payload = handle_ssm_payload(self.state, payload)
+        resp_payload = handle_ssm_payload(self.state, payload, allow_can_init=False)
         return encode_ssm_kline_packet(resp_payload, dst=SSM_TESTER_SRC, src=SSM_ECU_DST)
 
     def handle_control(self, cmd: str, msg: dict[str, Any]) -> dict[str, Any] | None:
