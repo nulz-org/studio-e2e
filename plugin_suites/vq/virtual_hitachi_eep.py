@@ -11,6 +11,11 @@ from typing import Any
 
 from lab.virtual_ecu.isotp import IsoTpEcuLink
 
+from .virtual_hitachi_tcm import (
+    apply_tcm_kline_state_patch,
+    build_initial_tcm_kline_sram,
+    dispatch_tcm_kline_pdu,
+)
 from .vq_rom_fixture import (
     CAL_END,
     FEISTEL_KEY_OFFSET,
@@ -580,14 +585,6 @@ def patch_flash_bytes(rom: bytearray, msg: dict[str, Any], code_start: int) -> d
     return {"ok": True, "addr": addr, "size": len(data)}
 
 
-_DEFAULT_TCM_IDS: dict[int, bytes] = {
-    0x80: b"31036JK00A",
-    0x81: b"31036-JK00A",
-    0x84: b"JK00A001",
-}
-_DEFAULT_TCM_NISSAN_ID = b"RE5R05A-MPC555"
-
-
 def build_ecm_21_response(st: Any, lid: int, part: bytes, cal_rec: bytes) -> bytes:
     f1 = bytes(st.rom[0x6F18 : 0x6F18 + 24])
     table = {
@@ -600,49 +597,6 @@ def build_ecm_21_response(st: Any, lid: int, part: bytes, cal_rec: bytes) -> byt
         0xFF: b"\x61\xff" + f1,
     }
     return table[lid] if lid in table else _bl_nrc(st, 0x21, 0x12)
-
-
-def _tcm_kline_id_or_mem(st: Any, pdu: bytes) -> bytes:
-    if pdu[0] == 0x1A:
-        payload = _DEFAULT_TCM_IDS.get(pdu[1]) if len(pdu) == 2 else None
-        return bytes((0x5A, pdu[1])) + payload if payload is not None else _bl_nrc(st, 0x1A, 0x12)
-    if len(pdu) != 5:
-        return _bl_nrc(st, 0x23, 0x11)
-    addr, length = (pdu[1] << 16) | (pdu[2] << 8) | pdu[3], pdu[4]
-    if length == 0 or addr + length > len(st.tcm_rom):
-        return _bl_nrc(st, 0x23, 0x31)
-    return b"\x63" + bytes(st.tcm_rom[addr : addr + length])
-
-
-def dispatch_tcm_kline_pdu(st: Any, pdu: bytes) -> bytes | None:
-    if not pdu:
-        return None
-    sid = pdu[0]
-    fixed = {0x81: b"\xc1\xe9\x8f", 0x82: b"\xc2", 0x3E: b"\x7e"}
-    if sid in fixed:
-        st.tcm_kline_session = 0x81 if sid in (0x81, 0x82) else st.tcm_kline_session
-        return fixed[sid]
-    resp: bytes | None = None
-    if sid == 0x10 and len(pdu) >= 2:
-        st.tcm_kline_session = pdu[1]
-        resp = b"\x50" + pdu[1:]
-    elif sid == 0x83:
-        resp = b"\xc3" + pdu[1:]
-    elif sid in (0x1A, 0x23):
-        resp = _tcm_kline_id_or_mem(st, pdu)
-    elif sid == 0x21 and pdu == b"\x21\x83":
-        resp = b"\x61\x83" + _DEFAULT_TCM_NISSAN_ID
-    elif sid in (0x17, 0x18):
-        if len(pdu) == 3 if sid == 0x17 else len(pdu) >= 4:
-            buf = bytearray((len(st.tcm_kline_dtcs) & 0xFF,))
-            for code, status in st.tcm_kline_dtcs:
-                buf.extend(((code >> 8) & 0xFF, code & 0xFF, status & 0xFF))
-            resp = bytes((sid + 0x40,)) + bytes(buf)
-    elif sid == 0x14 and len(pdu) in (3, 4):
-        st.tcm_kline_dtcs.clear()
-        st.stats["dtc_clears"] += 1
-        resp = b"\x54" + pdu[1:]
-    return _bl_nrc(st, sid, 0x11) if resp is None else resp
 
 
 __all__ = [
@@ -663,9 +617,12 @@ __all__ = [
     "RAM_KERNEL_ENTRY_VECTOR_OFFSET",
     "RAM_KERNEL_MAX_SIZE",
     "VirtualEepKernel",
+    "apply_tcm_kline_state_patch",
     "build_initial_eeprom",
+    "build_initial_tcm_kline_sram",
     "build_ram_kernel_image",
     "compute_commit_crc16",
+    "dispatch_tcm_kline_pdu",
     "ripemd160",
     "verify_ram_kernel_image",
 ]

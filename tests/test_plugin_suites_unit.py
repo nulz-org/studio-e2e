@@ -564,11 +564,13 @@ def test_virtual_hitachi_server_can_bootloader_and_tcm_roundtrips() -> None:
                 return pdu
 
             assert kline_xchg(b"\x81") == b"\xc1\xe9\x8f"
-            assert kline_xchg(b"\x1a\x80") == b"\x5a\x8031036JK00A"
+            assert kline_xchg(b"\x1a\x80") == b"\x5a\x01\x08"
+            assert kline_xchg(b"\x1a\x81") == b"\x5a\x00JK04C"
             ctrl.set_dtcs(tcm_kline_dtcs=[[0x1705, 0x60]])
+            assert kline_xchg(b"\xa2\x00") == b"\xe2\x01\x17\x05"
             assert kline_xchg(b"\x18\x00\xff\x00") == b"\x58\x01\x17\x05\x60"
             assert kline_xchg(b"\x14\xff\x00") == b"\x54\xff\x00"
-            assert kline_xchg(b"\x18\x00\xff\x00") == b"\x58\x00"
+            assert kline_xchg(b"\xa2\x00") == b"\xe2\x00"
 
             expected_tcm_slice = build_tcm_mpc555_synthetic_rom()[0x060080:0x060090]
             mem_resp = kline_xchg(b"\x23\x06\x00\x80\x10")

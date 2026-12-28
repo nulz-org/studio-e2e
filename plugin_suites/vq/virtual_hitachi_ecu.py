@@ -18,9 +18,11 @@ from lab.virtual_ecu.isotp import IsoTpEcuLink
 from .virtual_hitachi_eep import (
     RAM_KERNEL_MAX_SIZE,
     VirtualEepKernel,
+    apply_tcm_kline_state_patch,
     build_ecm_21_response,
     build_ecm_did_payload,
     build_initial_eeprom,
+    build_initial_tcm_kline_sram,
     dispatch_tcm_kline_pdu,
     handle_bl_download,
     handle_bl_routine,
@@ -264,6 +266,15 @@ class VirtualHitachiVqState:
     history_writes: list[bytes] = field(default_factory=list)
     tcm_can_session: int = 0x81
     tcm_kline_session: int = 0x81
+    tcm_kline_sram: dict[int, int] = field(default_factory=build_initial_tcm_kline_sram)
+    tcm_kline_monitor_entries: list[tuple[str, int]] = field(default_factory=list)
+    tcm_kline_dynamic_2c_spans: list[tuple[int, int]] = field(default_factory=list)
+    tcm_kline_allow_0xa2: bool = True
+    tcm_kline_allow_0xac: bool = True
+    tcm_kline_allow_0x2c: bool = True
+    tcm_kline_allow_0x12: bool = True
+    tcm_kline_sid14_levels: list[int] = field(default_factory=list)
+    tcm_kline_pdu_log: list[str] = field(default_factory=list)
     stats: dict[str, int] = field(default_factory=_new_stats)
 
 
@@ -616,6 +627,7 @@ class VirtualHitachiVqCore:
         """Apply VQ-specific control commands; return ``None`` if unrecognized."""
         handlers = {
             "set_vq_state": self._cmd_set_vq_state,
+            "set_tcm_kline_state": self._cmd_set_tcm_kline_state,
             "set_vbat": self._cmd_set_vbat,
             "set_dtcs": self._cmd_set_dtcs,
             "set_module_dtcs": self._cmd_set_module_dtcs,
@@ -640,6 +652,9 @@ class VirtualHitachiVqCore:
     def _cmd_set_vq_state(self, msg: dict[str, Any]) -> dict[str, Any]:
         apply_vq_state_patch(self.state, msg)
         return {"ok": True, "cmd": "set_vq_state"}
+
+    def _cmd_set_tcm_kline_state(self, msg: dict[str, Any]) -> dict[str, Any]:
+        return apply_tcm_kline_state_patch(self.state, msg)
 
     def _cmd_set_vbat(self, msg: dict[str, Any]) -> dict[str, Any]:
         self.state.vbat_v = float(msg["voltage"] if "voltage" in msg else msg["vbat_v"])
@@ -796,6 +811,8 @@ class VirtualHitachiVqCore:
             "ecm_dtc_count": len(st.ecm_dtcs),
             "tcm_can_dtc_count": len(st.tcm_can_dtcs),
             "tcm_kline_dtc_count": len(st.tcm_kline_dtcs),
+            "tcm_kline_sid14_levels": list(st.tcm_kline_sid14_levels),
+            "tcm_kline_pdu_log": list(st.tcm_kline_pdu_log),
             "module_dtc_counts": {name: len(mod.dtcs) for name, mod in self.modules.items()},
             "active_tests_count": len(st.active_tests),
             "work_support_count": len(st.work_support),
