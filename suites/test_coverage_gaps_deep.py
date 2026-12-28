@@ -502,20 +502,22 @@ class _PostHogCaptureServer:
 
 
 def _trigger_ecu_tools_ltv_action(session: StudioSession) -> None:
+    # Rely on default index 0 (BUILTIN_OBD2_TARGET) so the on-demand worker emits
+    # ecu_tools_action (outcome="failed") until nulz-org/studio#112 tracks read-only LTV.
     client = session.client
     client.trigger_action(ui_id="menu.tools.ecu_tools", async_dispatch=True)
     client.wait_for_modal(ui_id="dialog.ecu_tools")
+    client.click_tab({"ui_id": "dialog.ecu_tools.tabs"}, text="Learning Table Values")
     client.click({"ui_id": "dialog.ecu_tools.ltv_btn"})
-    _wait_until(
-        lambda: (
-            "ready"
-            not in str(
-                client.get_widget_info({"ui_id": "dialog.ecu_tools.status"}).get("text", "")
-            ).lower()
-        ),
-        timeout=10.0,
-        description="EcuToolsDialog LTV refresh completed",
-    )
+
+    def _ltv_finished() -> bool:
+        status = str(
+            client.get_widget_info({"ui_id": "dialog.ecu_tools.status"}).get("text", "")
+        ).lower()
+        btn = client.get_widget_info({"ui_id": "dialog.ecu_tools.ltv_btn"})
+        return bool(btn.get("enabled", False)) and not status.startswith(("ready", "reading"))
+
+    _wait_until(_ltv_finished, timeout=10.0, description="EcuToolsDialog LTV refresh completed")
     client.dialog_action("reject")
     client.wait_for_no_modal()
 
@@ -1198,6 +1200,7 @@ def test_ltv_diagnostics_replay_gui_and_virtual_ecu_protocols(
 
         client.trigger_action(ui_id="menu.tools.ecu_tools", async_dispatch=True)
         client.wait_for_modal(ui_id="dialog.ecu_tools")
+        client.click_tab({"ui_id": "dialog.ecu_tools.tabs"}, text="Learning Table Values")
         client.click({"ui_id": "dialog.ecu_tools.ltv_btn"})
         _wait_until(
             lambda: (

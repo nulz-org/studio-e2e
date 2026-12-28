@@ -524,11 +524,13 @@ def test_settings_dialog_connection_providers_scan_and_partial_apply(
             )
             assert got == want, f"{pid}: expected {want}, got {got}"
 
-        # Empty channel validation on j2534 with demo unchecked + partial apply of FPS overlay.
+        # Empty channel validation on j2534 with demo disabled + partial apply of FPS overlay.
         client.select_combo(prov_loc, data="j2534")
-        client.process_events(rounds=2)
+        client.select_list_item({"ui_id": "dialog.settings.nav"}, text="Telemetry")
         if client.get_widget_info({"ui_id": "dialog.settings.demo_check"})["checked"]:
-            client.click({"ui_id": "dialog.settings.demo_check"})
+            client.click({"ui_id": "dialog.settings.source_can_radio"})
+        client.wait_for({"ui_id": "dialog.settings.demo_source"})
+        client.select_list_item({"ui_id": "dialog.settings.nav"}, text="Connection")
         client.set_text({"ui_id": "dialog.settings.channel"}, "")
         client.click({"ui_id": "dialog.settings.apply_btn"})
         client.process_events(rounds=3)
@@ -547,7 +549,6 @@ def test_settings_dialog_connection_providers_scan_and_partial_apply(
         client.process_events(rounds=2)
         client.click({"ui_id": "dialog.settings.scan_adapters_btn"})
         client.process_events(rounds=3)
-        client.wait_for({"ui_id": "dialog.settings.demo_source"})
         client.wait_for({"ui_id": "dialog.settings.auto_connect_check"})
         client.set_text({"ui_id": "dialog.settings.bitrate"}, "999")
         client.click({"ui_id": "dialog.settings.apply_btn"})
