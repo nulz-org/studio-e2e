@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import struct
+import textwrap
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -18,6 +20,8 @@ from lab.virtual_ecu.rom_fixture import (
     build_synthetic_rom_image,
     compute_sum16_be,
 )
+from suites.test_coverage_gaps_deep import _run_studio_python_json
+from suites.test_recording_replay_and_formats import _parse_mcp_payload as _parse_tool_payload
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -359,3 +363,239 @@ def test_ecu_tools_dialog_readonly_ltv_mode(
         client.wait_for_no_modal()
     finally:
         _dismiss_active_modal_if_any(session)
+
+
+def _write_ltv_trim_replay_csv(dest: Path) -> Path:
+    fields = (
+        "time_s",
+        "engine_rpm",
+        "stft_pct",
+        "ltft_pct",
+        "stft_b1",
+        "ltft_b1",
+        "ignition_timing_deg",
+        "coolant_temp_c",
+        "intake_air_temp_c",
+    )
+    with dest.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(fields)
+        for idx in range(25):
+            writer.writerow(
+                (
+                    f"{idx * 0.1:.2f}",
+                    f"{2200 + idx * 40:.1f}",
+                    f"{1.5 + idx * 0.05:.2f}",
+                    "-2.35",
+                    "1.25",
+                    "-1.80",
+                    "16.5",
+                    "89.0",
+                    "32.5",
+                )
+            )
+    return dest
+
+
+def test_ltv_diagnostics_replay_gui_and_virtual_ecu_protocols(
+    studio_launcher: Callable[..., StudioSession],
+    studio_dir: Path,
+    studio_python: Path,
+    studio_bin: Path | None,
+    tmp_path: Path,
+) -> None:
+    """Exercise LTV snapshot in live EcuToolsDialog + OBD-II/UDS/SSM2 protocols on VirtualECU."""
+    replay_csv = _write_ltv_trim_replay_csv(tmp_path / "ltv_trims_replay.csv")
+    session = studio_launcher(demo=False, no_auto_connect=True)
+    client = session.client
+    mcp = session.mcp_http()
+    mcp.initialize()
+    try:
+        _parse_tool_payload(
+            mcp.call_tool(
+                "control_replay", {"action": "open", "path": str(replay_csv), "paused": True}
+            )
+        )
+        _parse_tool_payload(mcp.call_tool("control_replay", {"action": "seek", "position_s": 1.0}))
+        client.process_events(rounds=4)
+
+        client.trigger_action(ui_id="menu.tools.ecu_tools", async_dispatch=True)
+        client.wait_for_modal(ui_id="dialog.ecu_tools")
+        client.click_tab({"ui_id": "dialog.ecu_tools.tabs"}, text="Learning Table Values")
+        client.click({"ui_id": "dialog.ecu_tools.ltv_btn"})
+        _wait_until(
+            lambda: (
+                int(client.get_widget_info({"ui_id": "dialog.ecu_tools.trims_table"})["count"]) >= 5
+            ),
+            timeout=10.0,
+            description="EcuToolsDialog trims_table populated with replay learned trims",
+        )
+        status_text = str(
+            client.get_widget_info({"ui_id": "dialog.ecu_tools.status"}).get("text", "")
+        )
+        assert "read from active live/replay telemetry model" in status_text.lower()
+        client.dialog_action("reject")
+        client.wait_for_no_modal()
+    finally:
+        _dismiss_active_modal_if_any(session)
+    session.stop(graceful=True, force=True)
+
+    if studio_bin is not None:
+        return
+
+    logger_xml = tmp_path / "ssm_ltv_logger.xml"
+    logger_xml.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<logger><protocols><protocol id="SSM"><parameters>
+  <parameter id="P3" name="A/F Correction #1" desc="Short term trim">
+    <address length="1">0x000009</address>
+    <conversions><conversion units="%" expr="(x-128)*100/128" format="0.00" /></conversions>
+  </parameter>
+  <parameter id="P10" name="Ignition Total Timing" desc="Timing">
+    <address length="1">0x000011</address>
+    <conversions><conversion units="deg" expr="(x-128)/2" format="0.0" /></conversions>
+  </parameter>
+</parameters></protocol></protocols></logger>
+""",
+        encoding="utf-8",
+    )
+
+    with VirtualEcuProcess(broadcast_hz=0.0) as ecu, ecu.control_client() as ctrl:
+        ctrl.set_telemetry(rpm=2800.0, coolant_c=88.0, throttle_pct=42.0, vbat_v=13.8, vss_kmh=70.0)
+        script = textwrap.dedent(
+            f"""\
+            import json, os
+            from pathlib import Path
+            os.environ["QT_QPA_PLATFORM"] = "offscreen"
+            from PySide6.QtWidgets import QApplication
+            from nulz._diagnostics_ltv import ConfirmationRequiredError, EcuToolsProvider, SsmLtvProfile
+            from nulz.controller import DashboardController
+            from nulz.plugins.builtins import create_plugin_host
+            from nulz.protocols.base import ProtocolError
+            from nulz.protocols.obd2 import Obd2Protocol
+            from nulz.protocols.ssm import SsmProtocol
+            from nulz.protocols.uds import UdsDidSpec, UdsProtocol
+            from nulz.qt_ui.dialogs.ecu_tools_dialog import EcuToolsDialog
+            from nulz.transport.base import TransportConfig
+
+            ecu_addr = {ecu.address!r}
+            host = create_plugin_host(
+                include_entry_points=False,
+                plugin_dirs=(Path({str(_ECU_PACK_DIR)!r}),),
+                enabled_ids=("subaru", {_ECU_PACK_ID!r}),
+            )
+            dash_ctrl = DashboardController(plugin_host=host)
+            logger_def = dash_ctrl.load_logger_xml(Path({str(logger_xml)!r}), ecu_id="E2E5594E01")
+            can_prov = host.transports.get("e2e-virtual-can")
+            kline_prov = host.transports.get("e2e-virtual-kline")
+
+            def _raises(exc_cls, fn):
+                try:
+                    fn()
+                except exc_cls:
+                    return True
+                return False
+
+            with can_prov.open(TransportConfig(interface="virtual-can", channel=ecu_addr, listen_only=False)) as can_conn:
+                obd = Obd2Protocol().create_session(can_conn); obd.open()
+                try:
+                    op = EcuToolsProvider(obd)
+                    obd_info = op.read_ecu_info(timeout_s=2.0)
+                    obd_ltv = op.read_learning_table_values(timeout_s=2.0)
+                    confirm_blocked = _raises(ConfirmationRequiredError, lambda: op.reset_ecu(mode="learned", confirmed=False))
+                    hard_blocked = _raises(ProtocolError, lambda: op.reset_ecu(mode="hard", confirmed=True))
+                    obd_reset_msg = op.reset_ecu(mode="learned", confirmed=True, timeout_s=2.0)
+                finally:
+                    obd.close()
+                closed_blocked = _raises(ProtocolError, lambda: EcuToolsProvider(obd).read_learning_table_values())
+
+                uds = UdsProtocol().create_session(can_conn, dids=[
+                    UdsDidSpec(key="s", label="Active Trim Session", did=0xF186, length=1, logparam="P3"),
+                    UdsDidSpec(key="k", label="Knock Trim Limit", ram_address=0x0260, length=2, scale=0.01),
+                    UdsDidSpec(key="m", label="Unsupported Trim", did=0xEE99, length=1),
+                ])
+                uds.open()
+                try:
+                    up = EcuToolsProvider(uds)
+                    uds_info, uds_ltv = up.read_ecu_info(timeout_s=2.0), up.read_learning_table_values(timeout_s=2.0)
+                    uds_learned = up.reset_ecu(mode="learned", confirmed=True, timeout_s=2.0)
+                    uds_hard = up.reset_ecu(mode="hard", confirmed=True, timeout_s=2.0)
+                finally:
+                    uds.close()
+
+            with can_prov.open(TransportConfig(interface="virtual-can", channel=ecu_addr, listen_only=True)) as ro_conn:
+                ro_obd = Obd2Protocol().create_session(ro_conn); ro_obd.open()
+                try:
+                    listen_only_blocked = _raises(ProtocolError, lambda: EcuToolsProvider(ro_obd).read_learning_table_values())
+                finally:
+                    ro_obd.close()
+
+            with kline_prov.open(TransportConfig(interface="kline", channel=ecu_addr, listen_only=False)) as kl_conn:
+                ssm = SsmProtocol().create_session(kl_conn, transport_mode="kline", logger_def=logger_def); ssm.open()
+                try:
+                    ssm.ecu_init(timeout_s=2.0)
+                    ssm.write_address(0x000009, 132, timeout_s=2.0)
+                    ssm.write_address(0x000011, 160, timeout_s=2.0)
+                    for off, b in enumerate((128, 134, 122, 130)): ssm.write_address(0xFF1000 + off, b, timeout_s=2.0)
+                    for off, b in enumerate((0xFC, 0x00, 0x02, 0xFA, 0xFE, 0x04)): ssm.write_address(0xFF1100 + off, b, timeout_s=2.0)
+                    prof = SsmLtvProfile(
+                        af_band_addresses=(
+                            ("A/F Learning A", "0-5 g/s", 0xFF1000), ("A/F Learning B", "5-15 g/s", 0xFF1001),
+                            ("A/F Learning C", "15-40 g/s", 0xFF1002), ("A/F Learning D", "40+ g/s", 0xFF1003),
+                        ),
+                        flkc_address=0xFF1100, flkc_rows=2, flkc_cols=3,
+                        flkc_x_breakpoints=(1.0, 1.5, 2.0), flkc_y_breakpoints=(2400.0, 4400.0),
+                        flkc_scale=0.3515625, flkc_storage_type="int8",
+                    )
+                    sp = EcuToolsProvider(ssm)
+                    ssm_ltv = sp.read_learning_table_values(ssm_profile=prof, timeout_s=2.0)
+                    _app = QApplication.instance() or QApplication([])
+                    dlg = EcuToolsDialog(dash_ctrl, session=ssm, ssm_profile=prof)
+                    dlg_ok = dlg.refresh_ltv() is not None
+                    trims_rows, grid_dims = dlg.trims_table.rowCount(), [dlg.grid_table.rowCount(), dlg.grid_table.columnCount()]
+                    dlg.close()
+                    bad_profs = (
+                        SsmLtvProfile(flkc_address=0xFF1100, flkc_rows=1, flkc_cols=1, flkc_storage_type="bad"),
+                        SsmLtvProfile(flkc_address=0xFF1100, flkc_rows=2, flkc_cols=3, flkc_x_breakpoints=(1.0,)),
+                        SsmLtvProfile(flkc_address=0xFF1100, flkc_rows=2, flkc_cols=3, flkc_y_breakpoints=(2000.0,)),
+                    )
+                    bad_errs = sum(_raises(ValueError, lambda bp=bp: sp.read_learning_table_values(ssm_profile=bp, timeout_s=2.0)) for bp in bad_profs)
+                    ssm_reset_msg = sp.reset_ecu(mode="learned", confirmed=True, timeout_s=2.0)
+                finally:
+                    ssm.close()
+
+            print(json.dumps({{
+                "obd_vin": obd_info.vin, "obd_ltv_fields": [f.label for f in obd_ltv.summary_fields],
+                "confirm_blocked": confirm_blocked, "hard_blocked": hard_blocked,
+                "closed_blocked": closed_blocked, "listen_only_blocked": listen_only_blocked,
+                "obd_reset_msg": obd_reset_msg, "uds_vin": uds_info.vin,
+                "uds_ltv_fields": {{f.label: f.value for f in uds_ltv.summary_fields}},
+                "uds_learned": uds_learned, "uds_hard": uds_hard,
+                "ssm_bands": [round(b.value, 2) for b in ssm_ltv.af_bands],
+                "ssm_summary_count": len(ssm_ltv.summary_fields),
+                "ssm_grid": [[round(v, 3) for v in r] for r in ssm_ltv.knock_grid.values],
+                "dlg_ok": dlg_ok, "dlg_trims_rows": trims_rows, "dlg_grid_dims": grid_dims,
+                "bad_errs": bad_errs, "ssm_reset_msg": ssm_reset_msg,
+            }}))
+            """  # noqa: E501
+        )
+        data = _run_studio_python_json(studio_dir, studio_python, script)
+        stats = ctrl.get_stats()["stats"]
+
+    assert data["obd_vin"] and len(data["obd_ltv_fields"]) >= 3
+    assert data["confirm_blocked"] and data["hard_blocked"]
+    assert data["closed_blocked"] and data["listen_only_blocked"]
+    assert "Mode 04" in data["obd_reset_msg"]
+    assert data["uds_vin"]
+    assert data["uds_ltv_fields"]["Active Trim Session"] == pytest.approx(1.0, abs=0.01)
+    assert data["uds_ltv_fields"]["Knock Trim Limit"] == pytest.approx(68.0, abs=0.1)
+    assert "Unsupported Trim" not in data["uds_ltv_fields"]
+    assert "0x14" in data["uds_learned"] and "0x11 0x01" in data["uds_hard"]
+    assert stats["ecu_resets"] >= 1
+    assert data["ssm_bands"] == [0.0, 4.69, -4.69, 1.56]
+    assert data["ssm_summary_count"] >= 2
+    assert data["ssm_grid"][0][0] == pytest.approx(-4 * 0.3515625, abs=1e-3)
+    assert data["ssm_grid"][1][2] == pytest.approx(4 * 0.3515625, abs=1e-3)
+    assert data["dlg_ok"] is True and data["dlg_trims_rows"] >= 6
+    assert data["dlg_grid_dims"] == [2, 3] and data["bad_errs"] == 3
+    assert "SSM2 ECU Reset" in data["ssm_reset_msg"]
