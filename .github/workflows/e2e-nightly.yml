@@ -14,10 +14,10 @@ on:
         description: "GitHub-hosted macOS arm64 runner label for macos-e2e"
         required: false
         type: choice
-        default: "macos-26"
+        default: "macos-15"
         options:
-          - macos-26
           - macos-15
+          - macos-26
 
 permissions:
   contents: read
@@ -32,7 +32,7 @@ jobs:
     uses: ./.github/workflows/_e2e-matrix.yml
     with:
       studio_ref: ${{ inputs.studio_ref || 'master' }}
-      macos_runner: ${{ inputs.macos_runner || 'macos-26' }}
+      macos_runner: ${{ inputs.macos_runner || 'macos-15' }}
       collect_coverage: true
       run_perf: true
       perf_mode: observe
@@ -64,7 +64,7 @@ jobs:
       run_linux: false
       run_visual_docker: false
       run_macos: true
-      macos_runner: ${{ inputs.macos_runner || 'macos-26' }}
+      macos_runner: ${{ inputs.macos_runner || 'macos-15' }}
       run_windows: true
       run_plugin_suites: true
       run_perf: false
