@@ -176,7 +176,7 @@ def resolve_target_python(layer: str, studio_dir: Path, studio_python: Path | No
     return candidate
 
 
-def _verify_pytest_available(python_exe: Path) -> None:
+def _verify_pytest_available(python_exe: Path, layer: str) -> None:
     proc = subprocess.run(
         [str(python_exe), "-c", "import pytest"],
         env=clean_env(),
@@ -185,9 +185,14 @@ def _verify_pytest_available(python_exe: Path) -> None:
         check=False,
     )
     if proc.returncode != 0:
+        hint = (
+            "Run 'uv sync --frozen' inside studio_dir or pass --studio-python "
+            "with pytest installed."
+            if layer == "unit"
+            else "Prepare the studio Qt test environment (e.g. 'make _qt-env' in studio)."
+        )
         raise RuntimeError(
-            f"pytest is not installed in {python_exe}; required for '--layer qt'. "
-            "Prepare the studio Qt test environment (e.g. 'make _qt-env' in studio)."
+            f"pytest is not installed in {python_exe}; required for '--layer {layer}'. {hint}"
         )
 
 
@@ -208,11 +213,10 @@ def _build_layer_commands(
 ) -> tuple[list[list[str]], Path]:
     extra = list(config.extra_pytest_args)
     if config.layer == "unit":
-        uv_bin = resolve_executable("uv")
         sdk_dir = studio_dir / "packages" / "nulz-studio-sdk" / "tests"
         defaults = ["tests", *(["packages/nulz-studio-sdk/tests"] if sdk_dir.is_dir() else [])]
         targets = list(config.pytest_targets) or defaults
-        base = [uv_bin, "run", "--frozen", "--no-sync", "pytest", "-q"]
+        base = [str(target_python), "-m", "pytest", "-q"]
         return [[*base, t, *extra] for t in targets], studio_dir
     if config.layer == "qt":
         targets = list(config.pytest_targets) or ["qt_tests"]
@@ -297,8 +301,8 @@ def collect_layer(config: CollectConfig) -> CollectResult:
         raise ValueError(f"studio_dir does not contain 'nulz/': {studio_dir}")
 
     target_python = resolve_target_python(config.layer, studio_dir, config.studio_python)
-    if config.layer == "qt":
-        _verify_pytest_available(target_python)
+    if config.layer in {"unit", "qt"}:
+        _verify_pytest_available(target_python, config.layer)
 
     py_info = probe_python(target_python)
     hook_dir = ensure_coverage_hook(target_python, config.cache_dir, config.coverage_version)
@@ -451,14 +455,14 @@ def generate_report(config: ReportConfig) -> FullReport:
             files_map = parse_coverage_json(
                 json.loads(tmp_json.read_text(encoding="utf-8")), studio_dir, config.plugin_dirs
             )
-            all_files = list(files_map.values())
+            core_files = [f for f in files_map.values() if not f.rel_path.startswith("plugin:")]
             groups[key] = GroupReport(
                 key=key,
                 title=title,
                 layers=layer_tuple,
                 inputs_count=len(matched),
-                raw=sum_stats(all_files),
-                runtime_only=sum_stats([f for f in all_files if not f.is_packaging]),
+                raw=sum_stats(core_files),
+                runtime_only=sum_stats([f for f in core_files if not f.is_packaging]),
                 files=files_map,
             )
 

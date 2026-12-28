@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 DEFAULT_COVERAGE_VERSION = "7.18.0"
 LAYERS: tuple[str, ...] = ("unit", "qt", "e2e", "plugins")
-EXCLUDE_PREFIX_ENV = "NULZ_COV_EXCLUDE_PREFIX"
+EXCLUDE_PREFIX_ENV = "COVERAGE_HOOK_EXCLUDE_PREFIX"
 GENERIC_PLUGIN_DIR_NAMES: frozenset[str] = frozenset(
     {"src", "lib", "plugin", "plugins", "app", "pkg", "package", "python"}
 )
