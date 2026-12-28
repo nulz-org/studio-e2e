@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from harness.app_launcher import build_isolated_env
 from plugin_suites.vq import test_vq_rom_diagnostics_flash_mcp as vq_mod
 from scripts import _coverage_ini as cov_ini
 from scripts import _coverage_report as cov_report
@@ -836,7 +837,7 @@ def test_sitecustomize_guards_abi_mismatch_and_excluded_prefix(
     )
     assert list(raw_bad.glob(".coverage.*")) == []
 
-    # 2. Matching ABI + NULZ_COV_EXCLUDE_PREFIX == current sys.prefix must NOT start coverage.
+    # 2. Matching ABI + COVERAGE_HOOK_EXCLUDE_PREFIX == current sys.prefix must NOT start coverage.
     raw_excl = tmp_path / "raw-excl"
     raw_excl.mkdir()
     excl_ini = raw_excl / "cov.ini"
@@ -852,7 +853,7 @@ def test_sitecustomize_guards_abi_mismatch_and_excluded_prefix(
     )
     assert list(raw_excl.glob(".coverage.*")) == []
 
-    # 3. Matching ABI + unrelated NULZ_COV_EXCLUDE_PREFIX MUST start coverage and write a shard.
+    # 3. Matching ABI + unrelated COVERAGE_HOOK_EXCLUDE_PREFIX MUST write a shard.
     env_allow = dict(env_excl)
     env_allow[cov_ini.EXCLUDE_PREFIX_ENV] = str(tmp_path / "other-venv")
     subprocess.run(
@@ -860,8 +861,229 @@ def test_sitecustomize_guards_abi_mismatch_and_excluded_prefix(
     )
     assert len(list(raw_excl.glob(".coverage.*"))) == 1
 
-    # 4. _configure_collect_env sets NULZ_COV_EXCLUDE_PREFIX for e2e when target_prefix != .venv.
+    # 4. _configure_collect_env sets COVERAGE_HOOK_EXCLUDE_PREFIX when target != .venv.
     cfg = mc.CollectConfig(layer="e2e", studio_dir=studio, out_dir=tmp_path / "o")
     env_cfg = mc._configure_collect_env(cfg, studio, hook_dir, excl_ini, str(tmp_path / "qt-venv"))
     if (mc.REPO_ROOT / ".venv").is_dir():
         assert env_cfg.get(cov_ini.EXCLUDE_PREFIX_ENV) == str((mc.REPO_ROOT / ".venv").resolve())
+
+
+def test_exclude_prefix_survives_build_isolated_env_and_blocks_hook_leak(
+    tmp_path: Path,
+    shared_cov_cache: Path,
+) -> None:
+    assert not cov_ini.EXCLUDE_PREFIX_ENV.upper().startswith("NULZ_")
+    studio = _create_fake_studio(tmp_path)
+    hook_dir = mc.ensure_coverage_hook(Path(sys.executable), shared_cov_cache)
+    raw_dir = tmp_path / "raw-isolated"
+    raw_dir.mkdir()
+    cov_file_ini = raw_dir / "cov.ini"
+    cov_file_ini.write_text(
+        cov_report.build_cov_ini(studio, mode="collect", data_file=raw_dir / ".coverage"),
+        encoding="utf-8",
+    )
+
+    outer_env = cov_ini.clean_env(pythonpath=str(hook_dir))
+    outer_env["COVERAGE_PROCESS_START"] = str(cov_file_ini)
+    outer_env[cov_ini.EXCLUDE_PREFIX_ENV] = sys.prefix
+    outer_env["NULZ_LEAKY_VAR"] = "must-be-stripped"
+
+    isolated = build_isolated_env(
+        tmp_path / "case",
+        tmp_path / "case" / "handshake.json",
+        studio_dir=studio,
+        base_env=outer_env,
+    )
+    assert "NULZ_LEAKY_VAR" not in isolated
+    assert isolated.get(cov_ini.EXCLUDE_PREFIX_ENV) == sys.prefix
+    assert isolated.get("COVERAGE_PROCESS_START") == str(cov_file_ini)
+
+    # Child process in the excluded prefix (e.g., mock CLI via sys.executable) emits 0 shards.
+    subprocess.run([sys.executable, "-c", "x = 1"], env=isolated, check=True)
+    assert list(raw_dir.glob(".coverage.*")) == []
+
+    # Control: removing EXCLUDE_PREFIX_ENV proves the startup hook is active in isolated env.
+    control_env = {k: v for k, v in isolated.items() if k != cov_ini.EXCLUDE_PREFIX_ENV}
+    subprocess.run(
+        [sys.executable, "-c", "import nulz.core_mod as c; c.alpha(1)"], env=control_env, check=True
+    )
+    assert len(list(raw_dir.glob(".coverage.*"))) == 1
+
+
+def test_plugin_dir_preserves_studio_group_denominators_and_reports_plugins_separately(
+    tmp_path: Path,
+    shared_cov_cache: Path,
+) -> None:
+    studio = _create_fake_studio(tmp_path)
+    plugin_root = tmp_path / "vq_repo" / "tools" / "nulz_vq_plugin"
+    plugin_root.mkdir(parents=True)
+    plugin_lines = "\n".join(
+        [
+            "def big_plugin_fn(n: int) -> int:",
+            "    total = 0",
+            *[f"    total += {i}" for i in range(1, 21)],
+            "    return total + n",
+        ]
+    )
+    plugin_file = plugin_root / "big_plugin.py"
+    plugin_file.write_text(plugin_lines + "\n", encoding="utf-8")
+
+    hook_dir = mc.ensure_coverage_hook(Path(sys.executable), shared_cov_cache)
+    cov_env = cov_ini.clean_env(pythonpath=str(hook_dir))
+    data_dir = tmp_path / "cov-inputs"
+    data_dir.mkdir()
+
+    def _write_layer(label: str, layer: str, lines_map: dict[str, list[int]]) -> None:
+        cov_path = data_dir / f"{label}.coverage"
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import coverage, json, sys; d = coverage.CoverageData(sys.argv[1]); "
+                    "d.add_lines(json.loads(sys.argv[2])); d.write()"
+                ),
+                str(cov_path),
+                json.dumps(lines_map),
+            ],
+            env=cov_env,
+            check=True,
+        )
+        (data_dir / f"{label}.meta.json").write_text(
+            json.dumps(
+                {
+                    "layer": layer,
+                    "label": label,
+                    "studio_sha": "bbbbbbbbbbbb111111111111",
+                    "studio_dir": str(studio.resolve()),
+                    "plugin_dirs": {"nulz.vq": str(plugin_root.resolve())},
+                    "coverage_file": cov_path.name,
+                    "valid_files": 1,
+                    "skipped_corrupt_files": 0,
+                    "pytest_exit_code": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    nulz_dir = studio.resolve() / "nulz"
+    _write_layer("linux-unit", "unit", {str(nulz_dir / "core_mod.py"): [1, 2, 3]})
+    _write_layer(
+        "linux-plugins",
+        "plugins",
+        {
+            str(nulz_dir / "qt_ui" / "panel.py"): [1, 2, 3],
+            str(plugin_file.resolve()): [1, 2, 3, 4],
+        },
+    )
+
+    core_report = mc.generate_report(
+        cov_report.ReportConfig(
+            inputs=(data_dir,),
+            studio_dir=studio,
+            report_python=Path(sys.executable),
+            cache_dir=shared_cov_cache,
+        )
+    )
+    json_out = tmp_path / "with-plugin" / "coverage.json"
+    md_out = tmp_path / "with-plugin" / "coverage.md"
+    html_dir = tmp_path / "with-plugin" / "html"
+    plugin_report = mc.generate_report(
+        cov_report.ReportConfig(
+            inputs=(data_dir,),
+            studio_dir=studio,
+            plugin_dirs={"nulz.vq": plugin_root},
+            report_python=Path(sys.executable),
+            cache_dir=shared_cov_cache,
+            json_out=json_out,
+            markdown_out=md_out,
+            html_dir=html_dir,
+        )
+    )
+
+    assert set(core_report.groups) == set(plugin_report.groups)
+    for key in core_report.groups:
+        assert plugin_report.groups[key].raw == core_report.groups[key].raw
+        assert plugin_report.groups[key].runtime_only == core_report.groups[key].runtime_only
+
+    assert cov_report.format_readme_snippet(plugin_report) == cov_report.format_readme_snippet(
+        core_report
+    )
+    assert "plugin:nulz.vq/big_plugin.py" in plugin_report.groups["e2e_plugins"].files
+    assert "plugin:nulz.vq/big_plugin.py" in plugin_report.groups["total"].files
+
+    json_doc = json.loads(json_out.read_text(encoding="utf-8"))
+    assert [p["plugin"] for p in json_doc["plugins"]] == ["nulz.vq"]
+    assert json_doc["plugins"][0]["statements"] >= 20
+    assert json_doc["plugins"][0]["groups"]["e2e_plugins"]["covered_lines"] == 4
+    assert json_doc["plugins"][0]["groups"]["total"]["covered_lines"] == 4
+    assert any(s["subsystem"] == "plugin:nulz.vq" for s in json_doc["subsystems"])
+
+    md_text = md_out.read_text(encoding="utf-8")
+    assert "## External Plugins" in md_text
+    assert "`nulz.vq`" in md_text
+    assert "`plugin:nulz.vq`" in md_text
+    lowest_part = md_text.split("## Lowest E2E Coverage Files (Runtime-Only)", 1)[1]
+    assert "plugin:nulz.vq/big_plugin.py" not in lowest_part
+
+    summary_text = cov_report.format_step_summary(plugin_report)
+    assert "#### External Plugins" in summary_text
+    assert "`nulz.vq`" in summary_text
+    assert any(html_dir.glob("*big_plugin*.html"))
+
+
+def test_collect_unit_uses_studio_python_without_creating_studio_venv(
+    tmp_path: Path,
+    shared_cov_cache: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    studio = _create_fake_studio(tmp_path)
+    (studio / "pyproject.toml").write_text(
+        '[project]\nname = "fake-studio"\nversion = "0.0.0"\n',
+        encoding="utf-8",
+    )
+    (studio / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    tests_dir = studio / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_alpha.py").write_text(
+        "from nulz.core_mod import alpha\n\n"
+        "def test_alpha_pos() -> None:\n    assert alpha(2) == 3\n",
+        encoding="utf-8",
+    )
+    assert not (studio / ".venv").exists()
+
+    out_dir = tmp_path / "unit-out"
+    res = mc.collect_layer(
+        mc.CollectConfig(
+            layer="unit",
+            studio_dir=studio,
+            out_dir=out_dir,
+            studio_python=Path(sys.executable),
+            cache_dir=shared_cov_cache,
+            label="custom-unit",
+        )
+    )
+    assert res.pytest_exit_code == 0
+    assert res.coverage_path is not None and res.coverage_path.is_file()
+    assert res.valid_files >= 1
+    assert not (studio / ".venv").exists()
+
+    report = mc.generate_report(
+        cov_report.ReportConfig(
+            inputs=(out_dir,),
+            studio_dir=studio,
+            report_python=Path(sys.executable),
+            cache_dir=shared_cov_cache,
+        )
+    )
+    assert report.groups["unit"].files["nulz/core_mod.py"].stats.covered >= 3
+
+    def _fail_import(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        return subprocess.CompletedProcess(args[0], 1, stdout="", stderr="No module named pytest")
+
+    monkeypatch.setattr(mc.subprocess, "run", _fail_import)
+    with pytest.raises(RuntimeError, match="--layer unit"):
+        mc._verify_pytest_available(Path(sys.executable), "unit")
+    with pytest.raises(RuntimeError, match="--layer qt"):
+        mc._verify_pytest_available(Path(sys.executable), "qt")

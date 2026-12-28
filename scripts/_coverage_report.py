@@ -408,13 +408,25 @@ def _md_table(
     ]
 
 
-def _subsystem_rows(report: FullReport) -> list[dict[str, Any]]:
+def _bucket_rows(
+    report: FullReport,
+    *,
+    group_keys: Sequence[str],
+    name_key: str,
+    only_plugins: bool = False,
+) -> list[dict[str, Any]]:
     ref = report.groups.get("total") or next(iter(report.groups.values()), None)
     if ref is None:
         return []
-    sub_keys = ("unit", "qt", "studio_self", "e2e_all", "total")
+    subs = sorted(
+        {
+            f.subsystem
+            for f in ref.files.values()
+            if not only_plugins or f.rel_path.startswith("plugin:")
+        }
+    )
     rows: list[dict[str, Any]] = []
-    for sub in sorted({f.subsystem for f in ref.files.values()}):
+    for sub in subs:
         ref_files = [f for f in ref.files.values() if f.subsystem == sub]
         group_map = {
             k: (
@@ -422,11 +434,11 @@ def _subsystem_rows(report: FullReport) -> list[dict[str, Any]]:
                 if (g := report.groups.get(k)) is not None
                 else None
             )
-            for k in sub_keys
+            for k in group_keys
         }
         rows.append(
             {
-                "subsystem": sub,
+                name_key: sub.removeprefix("plugin:") if only_plugins else sub,
                 "files": len(ref_files),
                 "statements": sum(f.stats.statements for f in ref_files),
                 "groups": group_map,
@@ -435,10 +447,31 @@ def _subsystem_rows(report: FullReport) -> list[dict[str, Any]]:
     return rows
 
 
+def _subsystem_rows(report: FullReport) -> list[dict[str, Any]]:
+    return _bucket_rows(
+        report,
+        group_keys=("unit", "qt", "studio_self", "e2e_all", "total"),
+        name_key="subsystem",
+    )
+
+
+def _plugin_rows(report: FullReport) -> list[dict[str, Any]]:
+    return _bucket_rows(
+        report,
+        group_keys=("e2e_plugins", "e2e_all", "total"),
+        name_key="plugin",
+        only_plugins=True,
+    )
+
+
 def _lowest_files(primary: GroupReport | None, *, limit: int = 20) -> list[FileCoverage]:
     if primary is None:
         return []
-    items = [f for f in primary.files.values() if not f.is_packaging and f.stats.statements > 0]
+    items = [
+        f
+        for f in primary.files.values()
+        if not f.is_packaging and not f.rel_path.startswith("plugin:") and f.stats.statements > 0
+    ]
     items.sort(key=lambda f: (f.stats.percent, -f.stats.missing, f.rel_path))
     return items[:limit]
 
@@ -472,6 +505,41 @@ def _lowest_section(
         for f in _lowest_files(primary)
     ]
     return [*lines, *_md_table(headers, rows)]
+
+
+def _plugins_md_section(report: FullReport) -> list[str]:
+    plugin_rows = _plugin_rows(report)
+    if not plugin_rows:
+        return []
+    hdr = (
+        "Plugin",
+        "Files",
+        "Stmts",
+        "E2E Plugins %",
+        "E2E All %",
+        "Total Covered / Stmts",
+        "Total %",
+    )
+    rows = [
+        (
+            f"`{r['plugin']}`",
+            str(r["files"]),
+            f"{r['statements']:,}",
+            _fmt_pct(r["groups"]["e2e_plugins"]),
+            _fmt_pct(r["groups"]["e2e_all"]),
+            _fmt_ratio(r["groups"]["total"]),
+            _fmt_pct(r["groups"]["total"]),
+        )
+        for r in plugin_rows
+    ]
+    return [
+        "",
+        "## External Plugins",
+        "",
+        *_md_table(hdr, rows),
+        "",
+        "External plugins are tracked separately and excluded from studio Totals above.",
+    ]
 
 
 def format_full_markdown(report: FullReport) -> str:
@@ -534,6 +602,7 @@ def format_full_markdown(report: FullReport) -> str:
             *_md_table(tot_hdr, tot_rows),
             "",
             f"*Runtime-Only* excludes build and packaging-only scripts: {excluded}.",
+            *_plugins_md_section(report),
             "",
             "## Subsystem Breakdown",
             "",
@@ -620,6 +689,25 @@ def format_step_summary(report: FullReport) -> str:
         if (grp := report.groups.get(key)) is not None
     ]
     lines.extend(_md_table(("Scope", "Raw Covered / Stmts", "Raw %", "Runtime-Only %"), rows))
+    plugin_rows = _plugin_rows(report)
+    if plugin_rows:
+        p_rows = [
+            (
+                f"`{r['plugin']}`",
+                _fmt_ratio(r["groups"]["total"]),
+                _fmt_pct(r["groups"]["e2e_plugins"]),
+                _fmt_pct(r["groups"]["total"]),
+            )
+            for r in plugin_rows
+        ]
+        lines.extend(
+            [
+                "",
+                "#### External Plugins",
+                "",
+                *_md_table(("Plugin", "Total Covered / Stmts", "E2E Plugins %", "Total %"), p_rows),
+            ]
+        )
     lines.extend(["", f"Measured against `nulz-org/studio@{_short_sha(report.studio_sha)}`."])
     return "\n".join(lines) + "\n"
 
@@ -660,9 +748,9 @@ def _serialize_group(grp: GroupReport) -> dict[str, Any]:
     }
 
 
-def _serialize_subsystem(row: Mapping[str, Any]) -> dict[str, Any]:
+def _serialize_bucket(row: Mapping[str, Any], name_key: str) -> dict[str, Any]:
     return {
-        "subsystem": row["subsystem"],
+        name_key: row[name_key],
         "files": row["files"],
         "statements": row["statements"],
         "groups": {k: (v.to_dict() if v is not None else None) for k, v in row["groups"].items()},
@@ -680,7 +768,8 @@ def report_to_json_dict(report: FullReport) -> dict[str, Any]:
         "packaging_only_files": sorted(PACKAGING_ONLY_FILES),
         "inputs": [_serialize_input(i) for i in report.inputs],
         "groups": {k: _serialize_group(g) for k, g in report.groups.items()},
-        "subsystems": [_serialize_subsystem(r) for r in _subsystem_rows(report)],
+        "subsystems": [_serialize_bucket(r, "subsystem") for r in _subsystem_rows(report)],
+        "plugins": [_serialize_bucket(r, "plugin") for r in _plugin_rows(report)],
     }
 
 
