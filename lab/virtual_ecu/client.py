@@ -345,6 +345,7 @@ class VirtualEcuProcess:
         host: str = "127.0.0.1",
         port: int = 0,
         broadcast_hz: float = 20.0,
+        broadcast_batch_size: int = 1,
         startup_timeout_s: float = 10.0,
         repo_root: Path | None = None,
         server_module: str = "lab.virtual_ecu.server",
@@ -353,6 +354,7 @@ class VirtualEcuProcess:
         self.host = host
         self.requested_port = int(port)
         self.broadcast_hz = float(broadcast_hz)
+        self.broadcast_batch_size = max(1, int(broadcast_batch_size))
         self.startup_timeout_s = float(startup_timeout_s)
         self.repo_root = (
             Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
@@ -411,6 +413,11 @@ class VirtualEcuProcess:
             str(ready_file),
             "--broadcast-hz",
             str(self.broadcast_hz),
+            *(
+                ("--broadcast-batch-size", str(self.broadcast_batch_size))
+                if self.broadcast_batch_size > 1
+                else ()
+            ),
             *self._extra_args,
         ]
         try:

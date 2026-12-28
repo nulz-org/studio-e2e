@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from nulz_studio_sdk import AxisBindingRule, PluginManifest
 
+from ._can_decoder import ENABLE_CAN_DECODER_ENV, E2EPerfCanDecoder
 from ._service_actions import E2EServiceActionProvider
 from .providers import (
     E2EDiagnosticsExtension,
@@ -81,8 +83,15 @@ class E2EVirtualEcuPlugin:
         default_enabled=False,
     )
 
-    def __init__(self) -> None:
+    def __init__(self, *, enable_can_decoder: bool | None = None) -> None:
         self.loaded_data_pack_keys: tuple[str, ...] = ()
+        self._enable_can_decoder = enable_can_decoder
+
+    def _should_register_can_decoder(self) -> bool:
+        if self._enable_can_decoder is not None:
+            return bool(self._enable_can_decoder)
+        raw = os.environ.get(ENABLE_CAN_DECODER_ENV, "").strip().lower()
+        return raw in {"1", "true", "yes"}
 
     def register_core(self, ctx: PluginContext) -> None:
         pack = ctx.data_pack()
@@ -94,6 +103,8 @@ class E2EVirtualEcuPlugin:
 
         ctx.register_transport(VirtualCanTransportProvider())
         ctx.register_transport(VirtualKlineTransportProvider())
+        if self._should_register_can_decoder():
+            ctx.register_can_decoder(E2EPerfCanDecoder())
         ctx.register_checksum(E2ESynthChecksumProvider())
         ctx.register_diagnostics(E2EDiagnosticsExtension(target_catalog=target_catalog))
         ctx.register_service_action(E2EServiceActionProvider())

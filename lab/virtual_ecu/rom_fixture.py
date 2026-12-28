@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import struct
 
 SYNTH_ROM_ID = "E2E_SYNTH_8K"
@@ -21,6 +22,7 @@ LAUNCH_ENABLE_ADDR = 0x0270
 FEATURE_FLAGS_ADDR = 0x0274
 
 DBC_TELEMETRY_CAN_ID = 0x200
+PERF_TELEMETRY_CAN_IDS: tuple[int, ...] = (0x200, 0x201, 0x202, 0x203)
 
 _RPM_BREAKPOINTS: tuple[int, ...] = (1000, 2500, 4000, 6000)
 _THROTTLE_BREAKPOINTS_RAW: tuple[int, ...] = (100, 350, 700, 1000)
@@ -177,3 +179,76 @@ def encode_dbc_telemetry_frame(
     raw_vbat = max(0, min(0xFFFF, round(vbat_v / 0.001)))
     payload = struct.pack("<HBBHH", raw_rpm, raw_ect, raw_tps, raw_vbat, 0)
     return DBC_TELEMETRY_CAN_ID, payload
+
+
+def encode_perf_telemetry_frames(
+    tick: int,
+    *,
+    rpm: float = 2400.0,
+    coolant_c: float = 88.0,
+    throttle_pct: float = 35.0,
+    vbat_v: float = 13.4,
+) -> list[tuple[int, bytes]]:
+    """Encode a 4-frame modulated telemetry cycle across CAN IDs ``0x200..0x203``."""
+    phase = float(tick) * 0.05
+    wave = math.sin(phase)
+    wave2 = math.cos(phase * 0.7)
+
+    mod_rpm = max(650.0, min(7800.0, rpm + 950.0 * wave))
+    mod_ect = max(60.0, min(115.0, coolant_c + 2.5 * wave2))
+    mod_tps = max(0.0, min(100.0, throttle_pct + 22.0 * wave))
+    mod_vbat = max(11.5, min(15.0, vbat_v + 0.18 * wave2))
+
+    vss_kmh = max(0.0, min(260.0, 62.0 + 38.0 * wave))
+    load_pct = max(0.0, min(100.0, 48.0 + 30.0 * wave))
+    afr = max(10.0, min(20.0, 14.2 - 1.4 * wave))
+    timing_deg = max(-10.0, min(45.0, 18.0 + 8.0 * wave2))
+
+    manifold_kpa = max(15.0, min(250.0, 78.0 + 36.0 * wave))
+    iat_c = max(-20.0, min(90.0, 32.0 + 4.0 * wave2))
+    oil_c = max(40.0, min(140.0, 92.0 + 3.0 * wave2))
+    stft_pct = max(-25.0, min(25.0, 2.8 * wave))
+
+    ltft_pct = max(-25.0, min(25.0, -1.1 + 0.4 * wave2))
+    maf_gs = max(0.0, min(400.0, 42.0 + 28.0 * wave))
+    boost_kpa = max(-100.0, min(200.0, manifold_kpa - 101.3))
+    fuel_press_kpa = max(100.0, min(700.0, 350.0 + 20.0 * wave2))
+
+    frame_200 = encode_dbc_telemetry_frame(
+        rpm=mod_rpm,
+        coolant_c=mod_ect,
+        throttle_pct=mod_tps,
+        vbat_v=mod_vbat,
+    )
+    frame_201 = (
+        0x201,
+        struct.pack(
+            "<HHHH",
+            max(0, min(0xFFFF, round(vss_kmh * 100.0))),
+            max(0, min(0xFFFF, round(load_pct * 100.0))),
+            max(0, min(0xFFFF, round(afr * 1000.0))),
+            max(0, min(0xFFFF, round((timing_deg + 40.0) * 100.0))),
+        ),
+    )
+    frame_202 = (
+        0x202,
+        struct.pack(
+            "<HBBhH",
+            max(0, min(0xFFFF, round(manifold_kpa * 100.0))),
+            max(0, min(0xFF, round(iat_c + 40.0))),
+            max(0, min(0xFF, round(oil_c + 40.0))),
+            max(-32768, min(32767, round(stft_pct * 100.0))),
+            tick & 0xFFFF,
+        ),
+    )
+    frame_203 = (
+        0x203,
+        struct.pack(
+            "<hHhH",
+            max(-32768, min(32767, round(ltft_pct * 100.0))),
+            max(0, min(0xFFFF, round(maf_gs * 100.0))),
+            max(-32768, min(32767, round(boost_kpa * 100.0))),
+            max(0, min(0xFFFF, round(fuel_press_kpa * 10.0))),
+        ),
+    )
+    return [frame_200, frame_201, frame_202, frame_203]

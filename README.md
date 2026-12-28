@@ -15,6 +15,7 @@ Tests launch `nulz studio` out of process against a source checkout or packaged 
 | `docker/` & `Dockerfile.e2e-visual` | Pinned Linux Docker environment for pixel-exact visual regression |
 | `suites/` | End-to-end UI, MCP, and visual regression suites |
 | `plugin_suites/` | Universal plugin conformance and `nulz.vq` ecosystem regression suites |
+| `perf_suites/` | Out-of-process performance regression suites (`core/` and `vq/`) with JSON/Markdown reports |
 | `tests/` | Unit and contract tests for the harness, bridge, and visual engine |
 
 ## Quick Start
@@ -33,6 +34,8 @@ make check
 make test-unit
 make test-e2e QPA_PLATFORM=offscreen
 make test-plugins VQ_DIR=../vq
+make test-perf PERF_MODE=observe
+make test-perf-vq VQ_DIR=../vq PERF_MODE=observe
 make test-visual VISUAL_MODE=sanity
 ```
 
@@ -49,6 +52,10 @@ make docker-visual-update-goldens
 ```
 
 HTML diff reports are written to `artifacts/visual-report/` locally or `artifacts/visual-docker/visual-report/` in Docker. See [visual/goldens/README.md](visual/goldens/README.md) for baseline conventions and profiles.
+
+## Performance Regression
+
+Performance suites under `perf_suites/core/` and `perf_suites/vq/` run independently of `make test-e2e` and `make test-plugins`. Use `PERF_MODE=observe` (default) to record baseline metrics and invariant statuses into `artifacts/perf/perf-report.json` and `artifacts/perf/perf-report.md`, or `PERF_MODE=enforce` to fail on violated invariants and freeze guardrails.
 
 ## Coverage
 

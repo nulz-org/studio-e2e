@@ -26,6 +26,12 @@ from ._actions_inspect import (
     handle_screenshot,
 )
 from ._actions_items import handle_click_tab, handle_select_combo, handle_select_list_item
+from ._actions_perf import (
+    handle_perf_probe_snapshot,
+    handle_perf_probe_start,
+    handle_perf_probe_stop,
+    handle_perf_widget_snapshot,
+)
 from ._actions_plugins import handle_get_plugin_host_info, handle_invoke_plugin_mcp_tool
 from ._actions_scroll import (
     handle_activate_link,
@@ -345,4 +351,8 @@ ACTIONS: dict[str, ActionHandler] = {
     "set_text_selection": handle_set_text_selection,
     "get_text_selection": handle_get_text_selection,
     "activate_link": handle_activate_link,
+    "perf_probe_start": handle_perf_probe_start,
+    "perf_probe_stop": handle_perf_probe_stop,
+    "perf_probe_snapshot": handle_perf_probe_snapshot,
+    "perf_widget_snapshot": handle_perf_widget_snapshot,
 }

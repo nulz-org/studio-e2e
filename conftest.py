@@ -11,6 +11,11 @@ if TYPE_CHECKING:
 
 from harness.fixtures import (
     artifacts_dir,
+    perf_append_report,
+    perf_mode,
+    perf_recorder,
+    perf_report_dir,
+    perf_report_session_init,
     plugin_id_filter,
     plugin_path_override,
     plugin_zip_override,
@@ -32,6 +37,11 @@ from harness.fixtures import (
 
 __all__ = [
     "artifacts_dir",
+    "perf_append_report",
+    "perf_mode",
+    "perf_recorder",
+    "perf_report_dir",
+    "perf_report_session_init",
     "plugin_id_filter",
     "plugin_path_override",
     "plugin_zip_override",

@@ -8,6 +8,11 @@ import shutil
 import sys
 from pathlib import Path
 
+from ._perf_burst import (
+    PERF_BURST_END_MARKER,
+    PERF_BURST_START_MARKER,
+    PERF_STREAM_BURST_TRIGGER,
+)
 from ._win32_build import (
     WIN32_LAUNCHER_C,
     ensure_win32_launcher_exe,
@@ -164,6 +169,9 @@ __all__ = [
     "ERROR_TURN_TRIGGER",
     "MOCK_CLI_SCRIPT",
     "NEAR_LIMIT_TRIGGER",
+    "PERF_BURST_END_MARKER",
+    "PERF_BURST_START_MARKER",
+    "PERF_STREAM_BURST_TRIGGER",
     "PERMISSION_TRIGGER",
     "QUESTION_MULTI_TRIGGER",
     "QUESTION_TRIGGER",

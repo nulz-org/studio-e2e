@@ -58,6 +58,16 @@ on:
         required: false
         type: boolean
         default: false
+      run_perf:
+        description: "Run out-of-process performance regression suites (source runs only)"
+        required: false
+        type: boolean
+        default: false
+      perf_mode:
+        description: "Performance suite mode (observe or enforce)"
+        required: false
+        type: string
+        default: "observe"
       summary_title:
         description: "Markdown heading for the summary table"
         required: false
@@ -1081,6 +1091,207 @@ jobs:
           path: studio-e2e/coverage-out
           if-no-files-found: ignore
 
+  perf-linux:
+    name: Linux performance regression suite
+    needs: [resolve-studio-sha]
+    if: ${{ inputs.run_perf && inputs.studio_release_tag == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout studio-e2e
+        uses: actions/checkout@v7
+        with:
+          path: studio-e2e
+          persist-credentials: false
+      - name: Checkout nulz-org/studio
+        uses: actions/checkout@v7
+        with:
+          repository: nulz-org/studio
+          ref: ${{ needs.resolve-studio-sha.outputs.studio_sha }}
+          path: studio
+          persist-credentials: false
+      - name: Checkout nulz-org/vq for VQ perf suite
+        if: ${{ inputs.run_plugin_suites }}
+        uses: actions/checkout@v7
+        with:
+          repository: nulz-org/vq
+          ref: ${{ inputs.vq_ref || 'master' }}
+          path: vq
+          persist-credentials: false
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: true
+          cache-dependency-glob: studio-e2e/uv.lock
+      - name: Install Xvfb, Openbox, and Qt XCB runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb \
+            openbox \
+            x11-utils \
+            libdbus-1-3 \
+            libegl1 \
+            libfontconfig1 \
+            libgl1 \
+            libglib2.0-0t64 \
+            libx11-xcb1 \
+            libxkbcommon0 \
+            libxcb-cursor0 \
+            libxcb-icccm4 \
+            libxcb-image0 \
+            libxcb-keysyms1 \
+            libxcb-randr0 \
+            libxcb-render-util0 \
+            libxcb-shape0 \
+            libxcb-xfixes0 \
+            libxcb-xinerama0 \
+            libxcb-xkb1 \
+            libxkbcommon-x11-0 \
+            fonts-liberation \
+            fonts-dejavu-core
+      - name: Create locked studio Qt environment
+        run: |
+          uv venv --no-config --python 3.11 studio/tmp/qt-test-env
+          uv pip install --no-config --python studio/tmp/qt-test-env/bin/python \
+            --require-hashes --no-deps --only-binary :all: \
+            -r studio/nulz/requirements-qt-test-linux.lock
+          uv run --no-project python - studio/nulz/requirements-macos.lock "${RUNNER_TEMP}/transport-deps.lock" <<'EOF'
+          import pathlib, sys
+          wanted = {
+              "pyserial",
+              "pyusb",
+              "nulz-gsusb",
+              "nulz-sm2",
+              "python-can",
+              "packaging",
+              "typing-extensions",
+              "wrapt",
+          }
+          lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+          out, found, keep = [], set(), False
+          for line in lines:
+              stripped = line.strip()
+              if not stripped or stripped.startswith("#"):
+                  keep = False if not stripped else keep
+                  continue
+              if not line[0].isspace():
+                  pkg = stripped.split("==", 1)[0].strip().lower().replace("_", "-")
+                  keep = pkg in wanted
+                  if keep:
+                      found.add(pkg)
+              if keep:
+                  out.append(line)
+          missing = sorted(wanted - found)
+          if missing:
+              raise SystemExit(f"missing pinned transport deps in lock: {missing}")
+          pathlib.Path(sys.argv[2]).write_text("\n".join(out) + "\n", encoding="utf-8")
+          EOF
+          uv pip install --no-config --python studio/tmp/qt-test-env/bin/python \
+            --require-hashes --no-deps --only-binary :all: \
+            -r "${RUNNER_TEMP}/transport-deps.lock"
+          if [[ -d studio/packages/nulz-studio-sdk ]]; then
+            uv pip install --no-config --python studio/tmp/qt-test-env/bin/python \
+              --no-deps ./studio/packages/nulz-studio-sdk
+            uv pip check --no-config --python studio/tmp/qt-test-env/bin/python
+          fi
+      - name: Sync locked studio-e2e environment
+        working-directory: studio-e2e
+        run: uv sync --frozen
+      - name: Run performance regression suites under Xvfb and Openbox
+        working-directory: studio-e2e
+        env:
+          PERF_MODE: ${{ inputs.perf_mode || 'observe' }}
+          RUN_PLUGIN_SUITES: ${{ inputs.run_plugin_suites }}
+          PYTEST_ARGS: ${{ inputs.pytest_args }}
+        run: |
+          mkdir -p artifacts/perf
+          extra_args=()
+          if [[ -n "${PYTEST_ARGS}" ]]; then
+            while IFS= read -r -d '' arg; do
+              extra_args+=("${arg}")
+            done < <(uv run --no-project python -c 'import os, shlex, sys; [sys.stdout.buffer.write(a.encode() + b"\0") for a in shlex.split(os.environ["PYTEST_ARGS"])]')
+          fi
+          cat <<'EOF' > "${RUNNER_TEMP}/run-xvfb-perf.sh"
+          set -euo pipefail
+          openbox >/dev/null 2>&1 &
+          wm_pid=$!
+          cleanup() {
+            kill "${wm_pid}" 2>/dev/null || true
+            wait "${wm_pid}" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 25); do
+            if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q "window id #"; then
+              break
+            fi
+            sleep 0.2
+          done
+          "$@"
+          EOF
+          status_core=0
+          status_vq=0
+          ran_vq=0
+          xvfb-run -a -s "-screen 0 1600x1000x24" bash "${RUNNER_TEMP}/run-xvfb-perf.sh" \
+            uv run --frozen pytest -ra perf_suites/core \
+            --studio-dir ../studio \
+            --studio-python ../studio/tmp/qt-test-env/bin/python \
+            --qpa-platform xcb \
+            --artifacts-dir artifacts \
+            --perf-mode "${PERF_MODE}" \
+            --perf-report-dir artifacts/perf \
+            --junitxml=artifacts/junit-perf-core.xml \
+            ${extra_args[@]+"${extra_args[@]}"} || status_core=$?
+          if [[ "${RUN_PLUGIN_SUITES}" == "true" ]]; then
+            ran_vq=1
+            xvfb-run -a -s "-screen 0 1600x1000x24" bash "${RUNNER_TEMP}/run-xvfb-perf.sh" \
+              uv run --frozen pytest -ra perf_suites/vq \
+              --studio-dir ../studio \
+              --studio-python ../studio/tmp/qt-test-env/bin/python \
+              --vq-dir ../vq \
+              --qpa-platform xcb \
+              --artifacts-dir artifacts \
+              --perf-mode "${PERF_MODE}" \
+              --perf-report-dir artifacts/perf \
+              --perf-append-report \
+              --junitxml=artifacts/junit-perf-vq.xml \
+              ${extra_args[@]+"${extra_args[@]}"} || status_vq=$?
+          fi
+          if [[ -n "${PYTEST_ARGS}" ]]; then
+            if [[ "${status_core}" -eq 5 && ( "${ran_vq}" -eq 0 || "${status_vq}" -eq 5 ) ]]; then
+              exit 5
+            fi
+            if [[ "${status_core}" -eq 5 ]]; then
+              status_core=0
+            fi
+            if [[ "${ran_vq}" -eq 1 && "${status_vq}" -eq 5 ]]; then
+              status_vq=0
+            fi
+          fi
+          if [[ "${status_core}" -ne 0 ]]; then
+            exit "${status_core}"
+          fi
+          if [[ "${ran_vq}" -eq 1 ]]; then
+            exit "${status_vq}"
+          fi
+          exit 0
+      - name: Upload performance report artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-perf-report
+          path: studio-e2e/artifacts/perf
+          if-no-files-found: ignore
+      - name: Upload performance run artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-perf-artifacts
+          path: studio-e2e/artifacts
+          if-no-files-found: ignore
+
   summary:
     name: E2E summary
     needs:
@@ -1091,6 +1302,7 @@ jobs:
       - macos-e2e
       - windows-e2e
       - plugin-suites-linux
+      - perf-linux
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -1102,6 +1314,7 @@ jobs:
       RESULT_MACOS: ${{ needs.macos-e2e.result }}
       RESULT_WINDOWS: ${{ needs.windows-e2e.result }}
       RESULT_PLUGINS: ${{ needs.plugin-suites-linux.result }}
+      RESULT_PERF: ${{ needs.perf-linux.result }}
     steps:
       - name: Write job summary table
         run: |
@@ -1116,7 +1329,24 @@ jobs:
             echo "| macOS E2E | \`${RESULT_MACOS}\` |"
             echo "| Windows E2E | \`${RESULT_WINDOWS}\` |"
             echo "| Plugin conformance & VQ E2E | \`${RESULT_PLUGINS}\` |"
+            echo "| Linux performance regression suite | \`${RESULT_PERF}\` |"
           } >> "${GITHUB_STEP_SUMMARY}"
+      - name: Download performance report artifact
+        if: ${{ inputs.run_perf && inputs.studio_release_tag == '' && needs.perf-linux.result != 'skipped' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: e2e-perf-report
+          path: downloaded-perf
+      - name: Publish performance report to job summary
+        if: ${{ inputs.run_perf && inputs.studio_release_tag == '' && needs.perf-linux.result != 'skipped' }}
+        run: |
+          if [[ -f downloaded-perf/perf-report.md ]]; then
+            printf '\n' >> "${GITHUB_STEP_SUMMARY}"
+            cat downloaded-perf/perf-report.md >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "No perf-report.md artifact found; skipping performance summary."
+          fi
       - name: Checkout studio-e2e for coverage report
         if: ${{ inputs.collect_coverage && inputs.studio_release_tag == '' && needs.resolve-studio-sha.outputs.studio_sha != '' }}
         uses: actions/checkout@v7
