@@ -163,9 +163,9 @@ def register_pytest_options(parser: pytest.Parser) -> None:
         default="enforce",
         choices=("observe", "enforce"),
         help=(
-            "Performance suite mode: enforce gates promoted invariants and freeze guardrails "
-            "while keeping pending upstream checks in observe; observe records all metrics "
-            "without failing pytest."
+            "Performance suite mode: enforce gates deterministic invariants and freeze guardrails "
+            "(keeping diagnostic metrics in observe and soft budgets as warnings); observe records "
+            "all metrics without failing pytest."
         ),
     )
     group.addoption(

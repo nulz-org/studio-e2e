@@ -67,7 +67,7 @@ on:
         type: boolean
         default: false
       perf_mode:
-        description: "Performance suite mode (enforce gates promoted invariants; observe records metrics only)"
+        description: "Performance suite mode (enforce gates invariants and freeze guardrails; observe records metrics only)"
         required: false
         type: choice
         default: "enforce"

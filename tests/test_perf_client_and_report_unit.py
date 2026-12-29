@@ -574,10 +574,62 @@ def test_perf_suite_helpers_drop_recording_filter_and_lag_selection() -> None:
             "initial_visible_count": 18,
             "final_visible_count": 3,
             "intermediate_rebuilds": 0,
+            "settled_rebuild": False,
+        },
+        max_intermediate_rebuilds=0,
+        require_in_place=True,
+    )
+    assert in_place_ok is True
+    assert "visible=18->3" in in_place_detail
+    assert "settled_rebuild=False" in in_place_detail
+
+    settled_rebuild_fail, _ = evaluate_filter_coalescing(
+        {
+            "query": "catalyst",
+            "final_search_text": "catalyst",
+            "initial_count": 18,
+            "final_count": 3,
+            "initial_visible_count": 18,
+            "final_visible_count": 3,
+            "intermediate_rebuilds": 0,
+            "settled_rebuild": True,
+        },
+        max_intermediate_rebuilds=0,
+        require_in_place=True,
+    )
+    assert settled_rebuild_fail is False
+
+    rebuilt_count_fail, _ = evaluate_filter_coalescing(
+        {
+            "query": "catalyst",
+            "final_search_text": "catalyst",
+            "initial_count": 18,
+            "final_count": 3,
+            "initial_visible_count": 18,
+            "final_visible_count": 3,
+            "intermediate_rebuilds": 0,
+            "settled_rebuild": False,
+        },
+        max_intermediate_rebuilds=0,
+        require_in_place=True,
+    )
+    assert rebuilt_count_fail is False
+
+    debounced_rebuild_ok, _ = evaluate_filter_coalescing(
+        {
+            "query": "ignition",
+            "final_search_text": "ignition",
+            "initial_count": 140,
+            "final_count": 14,
+            "initial_visible_count": 140,
+            "final_visible_count": 14,
+            "intermediate_rebuilds": 0,
+            "settled_rebuild": True,
         },
         max_intermediate_rebuilds=2,
+        require_in_place=False,
     )
-    assert in_place_ok is True and "visible=18->3" in in_place_detail
+    assert debounced_rebuild_ok is True
 
     no_filter_ok, _ = evaluate_filter_coalescing(
         {

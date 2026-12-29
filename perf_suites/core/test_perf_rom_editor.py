@@ -10,6 +10,7 @@ import pytest
 from harness.app_launcher import REPO_ROOT
 from harness.perf_client import PerfClient, measure_action_ms, summarize_latencies
 from perf_suites._helpers import (
+    clear_search_filter,
     dismiss_active_modal_if_any,
     ensure_channel_catalog_visible,
     ensure_rom_tree_visible,
@@ -221,8 +222,7 @@ def test_perf_1mb_rom_editor_and_filter_coalescing(
             extract_state=_extract_rom_tree_state,
             query_text="ignition",
         )
-        client.set_text({"ui_id": "dock.rom_tree.search"}, "")
-        client.process_events(rounds=2)
+        clear_search_filter(session, {"ui_id": "dock.rom_tree.search"})
 
         ensure_channel_catalog_visible(session)
         catalog_filter = measure_rapid_filter_typing(
@@ -233,8 +233,7 @@ def test_perf_1mb_rom_editor_and_filter_coalescing(
             extract_state=_extract_channel_catalog_state,
             query_text="throttle",
         )
-        client.set_text({"ui_id": "dock.channels.search"}, "")
-        client.process_events(rounds=2)
+        clear_search_filter(session, {"ui_id": "dock.channels.search"})
 
         params_filter = measure_rapid_filter_typing(
             session,
@@ -276,20 +275,20 @@ def test_perf_1mb_rom_editor_and_filter_coalescing(
         )
         params_ok, params_detail = evaluate_filter_coalescing(
             params_filter,
-            max_intermediate_rebuilds=_MAX_COALESCED_INTERMEDIATE_REBUILDS,
+            max_intermediate_rebuilds=0,
+            require_in_place=True,
         )
 
         filter_threshold = (
             f"<= {_MAX_COALESCED_INTERMEDIATE_REBUILDS} / 8 chars & filter reduces rows"
         )
-        # Pending upstream ROM editor / filter coalescing fixes (studio#95, studio#91).
+        in_place_filter_threshold = "0 rebuilds (in-place) & filter reduces rows"
         checks = [
             perf_recorder.check(
                 "rom_tree_filter_rebuild_coalescing",
                 passed=rom_tree_ok,
                 actual=int(rom_tree_filter["intermediate_rebuilds"]),
                 threshold=filter_threshold,
-                enforced=False,
                 unit="rebuilds",
                 detail=rom_tree_detail,
                 issue_ref="nulz-org/studio#95",
@@ -299,7 +298,6 @@ def test_perf_1mb_rom_editor_and_filter_coalescing(
                 passed=catalog_ok,
                 actual=int(catalog_filter["intermediate_rebuilds"]),
                 threshold=filter_threshold,
-                enforced=False,
                 unit="rebuilds",
                 detail=catalog_detail,
                 issue_ref="nulz-org/studio#95",
@@ -307,9 +305,11 @@ def test_perf_1mb_rom_editor_and_filter_coalescing(
             perf_recorder.check(
                 "rom_params_filter_rebuild_coalescing",
                 passed=params_ok,
-                actual=int(params_filter["intermediate_rebuilds"]),
-                threshold=filter_threshold,
-                enforced=False,
+                actual=(
+                    int(params_filter["intermediate_rebuilds"])
+                    + (1 if params_filter["settled_rebuild"] else 0)
+                ),
+                threshold=in_place_filter_threshold,
                 unit="rebuilds",
                 detail=params_detail,
                 issue_ref="nulz-org/studio#91",
@@ -320,7 +320,6 @@ def test_perf_1mb_rom_editor_and_filter_coalescing(
                 actual=round(max_action_ms, 2),
                 threshold=f"< {_ACTION_FREEZE_CEILING_MS:.0f} ms",
                 kind="guardrail",
-                enforced=False,
                 unit="ms",
                 issue_ref="nulz-org/studio#95",
             ),
@@ -330,7 +329,6 @@ def test_perf_1mb_rom_editor_and_filter_coalescing(
                 actual=round(max_lag_ms, 2),
                 threshold=f"< {_LAG_FREEZE_CEILING_MS:.0f} ms",
                 kind="guardrail",
-                enforced=False,
                 unit="ms",
                 issue_ref="nulz-org/studio#95",
             ),

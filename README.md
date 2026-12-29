@@ -55,7 +55,7 @@ HTML diff reports are written to `artifacts/visual-report/` locally or `artifact
 
 ## Performance Regression
 
-Performance suites under `perf_suites/core/` and `perf_suites/vq/` run independently of `make test-e2e` and `make test-plugins`. Use `PERF_MODE=enforce` (default) to gate promoted deterministic invariants and freeze guardrails while keeping pending upstream checks in `observe`, or `PERF_MODE=observe` to record baseline metrics into `artifacts/perf/perf-report.json` and `artifacts/perf/perf-report.md` without failing pytest.
+Performance suites under `perf_suites/core/` and `perf_suites/vq/` run independently of `make test-e2e` and `make test-plugins`. Use `PERF_MODE=enforce` (default) to gate deterministic invariants and freeze guardrails (keeping diagnostic metrics in `observe` and CPU budgets as soft warnings), or `PERF_MODE=observe` to record baseline metrics into `artifacts/perf/perf-report.json` and `artifacts/perf/perf-report.md` without failing pytest.
 
 ## Coverage
 
