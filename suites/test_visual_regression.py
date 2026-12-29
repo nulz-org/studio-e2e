@@ -417,7 +417,7 @@ def _capture_extended_1x_scenes(
 
     _ensure_channels_dock_closed(client)
 
-    # 1. SettingsDialog (Appearance page).
+    # 1. SettingsDialog (Appearance and Telemetry pages; minHeight >= 560 with Logger Definitions).
     client.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
     try:
         client.wait_for_modal(ui_id="dialog.settings")
@@ -426,6 +426,13 @@ def _capture_extended_1x_scenes(
         client.clear_focus()
         client.process_events(rounds=4, delay_ms=300)
         _eval("settings_dialog_appearance", _SETTINGS_DIALOG_LOCATOR, collect_masks=False)
+
+        client.select_list_item({"ui_id": "dialog.settings.nav"}, text="Telemetry")
+        client.wait_for({"ui_id": "dialog.settings.logger_xml_path", "visible_only": True})
+        client.wait_for({"ui_id": "dialog.settings.logger_xml_status", "visible_only": True})
+        client.clear_focus()
+        client.process_events(rounds=4, delay_ms=300)
+        _eval("settings_dialog_telemetry", _SETTINGS_DIALOG_LOCATOR, collect_masks=False)
     finally:
         modal = client.get_state().get("active_modal")
         if isinstance(modal, dict) and modal.get("ui_id") == "dialog.settings":

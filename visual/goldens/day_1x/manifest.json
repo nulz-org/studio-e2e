@@ -54,8 +54,15 @@
     "settings_dialog_appearance": {
       "dpr": 1.0,
       "file": "settings_dialog_appearance.png",
-      "height": 520,
-      "sha256": "0f5a34cd9ec27cfbd189178f000f15b0a4cdff7259bbdc7cb6dee0a8c80ec3bb",
+      "height": 560,
+      "sha256": "d84545f7443b6f15ede3ef97e0010deca81b77dc086ea34a8666054d6517ab12",
+      "width": 820
+    },
+    "settings_dialog_telemetry": {
+      "dpr": 1.0,
+      "file": "settings_dialog_telemetry.png",
+      "height": 560,
+      "sha256": "e6adbbb42854aef614ff944ddca77de640cf5578d0573c08e1c668f4c0b968e2",
       "width": 820
     },
     "widgets_rich_showcase": {
