@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -184,6 +185,19 @@ def _close_stream_popup(client: BridgeClient) -> None:
 
 def _assert_no_raw_hex(text: str) -> None:
     assert _HEX_RE.search(text) is None, f"Unexpected raw hex leaked into UI text: {text!r}"
+
+
+def _assert_autostart_confirm_modal(modal: dict[str, Any], action_verb: str) -> None:
+    """Verify Autostart EEPROM confirmation QMessageBox across OSes (macOS HIG omits title)."""
+    expected_title = f"{action_verb} VQ Telemetry Autostart"
+    title = str(modal.get("title", ""))
+    if sys.platform == "darwin":
+        assert title in {"", expected_title}
+    else:
+        assert expected_title in title
+    text = str(modal.get("text", ""))
+    assert f"{action_verb} automatic telemetry streaming" in text
+    assert "EEPROM" in text
 
 
 def test_vq_stream_toolbar_popup_ecu_menu_and_audio_cues(
@@ -398,8 +412,7 @@ def test_vq_stream_toolbar_popup_ecu_menu_and_audio_cues(
                 async_dispatch=True,
             )
             modal_cancel = client.wait_for_modal(class_name="QMessageBox")
-            assert "Enable VQ Telemetry Autostart" in str(modal_cancel.get("title", ""))
-            assert "EEPROM" in str(modal_cancel.get("text", ""))
+            _assert_autostart_confirm_modal(modal_cancel, "Enable")
             client.dialog_action("button", button="No")
             client.wait_for_no_modal()
             assert len(ctrl.get_stats()["stream_cmd_log"]) == 1
@@ -436,8 +449,7 @@ def test_vq_stream_toolbar_popup_ecu_menu_and_audio_cues(
             # 5. Disable Autostart via ECU -> VQ CAN Telemetry submenu + EEPROM confirmation.
             client.trigger_action(action_key="vq.telemetry.autostart_off", async_dispatch=True)
             modal_dis = client.wait_for_modal(class_name="QMessageBox")
-            assert "Disable VQ Telemetry Autostart" in str(modal_dis.get("title", ""))
-            assert "EEPROM" in str(modal_dis.get("text", ""))
+            _assert_autostart_confirm_modal(modal_dis, "Disable")
             client.dialog_action("button", button="Yes")
             client.wait_for_no_modal()
 
@@ -716,7 +728,19 @@ with VirtualEcuControlClient.from_addr(addr) as ctrl, can_prov.open(cfg) as can_
         ctrl.command("simulate_s3_timeout")
         caps_unlocked = dict(sess.probe_capabilities(timeout_s=2.0))
 
-        # VIN CRC-16/X-25 write + read_ecu_info OK + corrupted CRC MISMATCH.
+        # VIN CRC-16/X-25: unprogrammed blank slots (0x00, 0xFF, 0x20+0000/FFFF),
+        # corrupted blank slot, programmed valid OK, and corrupted CRC MISMATCH.
+        ctrl.command("set_ncs_state", vin_record_hex="00" * 19)
+        info_blank_00 = sess.read_ecu_info(timeout_s=2.0)
+        ctrl.command("set_ncs_state", vin_record_hex="FF" * 19)
+        info_blank_ff = sess.read_ecu_info(timeout_s=2.0)
+        ctrl.command("set_ncs_state", vin_record_hex=("20" * 17) + "0000")
+        info_blank_sp_00 = sess.read_ecu_info(timeout_s=2.0)
+        ctrl.command("set_ncs_state", vin_record_hex=("20" * 17) + "FFFF")
+        info_blank_sp_ff = sess.read_ecu_info(timeout_s=2.0)
+        ctrl.command("set_ncs_state", vin_record_hex=("00" * 17) + "1234")
+        info_blank_corrupt = sess.read_ecu_info(timeout_s=2.0)
+
         sess.nissan_write_vin("JN1BV7AR7EM680111")
         info_ok = sess.read_ecu_info(timeout_s=2.0)
         ctrl.command("set_ncs_state", corrupt_vin_crc=True)
@@ -777,6 +801,11 @@ payload = {
     "filtered_defaults": filtered_defaults,
     "caps_locked": caps_locked,
     "caps_unlocked": caps_unlocked,
+    "info_blank_00_crc": info_blank_00.extra.get("VIN CRC-16/X-25", ""),
+    "info_blank_ff_crc": info_blank_ff.extra.get("VIN CRC-16/X-25", ""),
+    "info_blank_sp_00_crc": info_blank_sp_00.extra.get("VIN CRC-16/X-25", ""),
+    "info_blank_sp_ff_crc": info_blank_sp_ff.extra.get("VIN CRC-16/X-25", ""),
+    "info_blank_corrupt_crc": info_blank_corrupt.extra.get("VIN CRC-16/X-25", ""),
     "info_ok_vin": info_ok.vin,
     "info_ok_crc": info_ok.extra.get("VIN CRC-16/X-25", ""),
     "info_bad_crc": info_bad.extra.get("VIN CRC-16/X-25", ""),
@@ -883,6 +912,11 @@ def test_vq_ecm_ncs_live_polling_s3_recovery_ltv_vin_crc_and_capabilities(
     assert "0x01" in caps["Routines Stop (0x32)"]
     assert "4 LIDs" in caps["Work Support (0x3B)"]
 
+    assert data["info_blank_00_crc"] == "Not programmed"
+    assert data["info_blank_ff_crc"] == "Not programmed"
+    assert data["info_blank_sp_00_crc"] == "Not programmed"
+    assert data["info_blank_sp_ff_crc"] == "Not programmed"
+    assert data["info_blank_corrupt_crc"] == "0x3412 (MISMATCH)"
     assert data["info_ok_vin"] == "JN1BV7AR7EM680111"
     assert "(OK)" in data["info_ok_crc"]
     assert "(MISMATCH)" in data["info_bad_crc"]

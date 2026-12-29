@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import struct
 from collections import Counter
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -30,7 +31,6 @@ from plugin_suites.vq.vq_rom_fixture import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
 
     from harness.app_launcher import StudioSession
     from harness.mcp_client import McpHttpClient
@@ -856,3 +856,361 @@ def test_vq_tcm_kline_jk04d_verified_sram_0x2c_gating_and_flasher_id(
             assert any(d.get("code") == "P1757" for d in kline_read["dtcs"])
     finally:
         server.stop()
+
+
+_TCM_FLASHER_FSM_PROBE_SCRIPT = r"""
+import hashlib, importlib, json, sys
+from pathlib import Path
+from nulz.flashing.engine import FlashStateMachine
+from nulz.flashing.types import FlashPolicy, expected_confirmation_token
+from nulz.plugins.builtins import create_plugin_host
+from nulz.plugins.host_discovery import load_dir_plugin
+from nulz.rom.defs import load_definition_pack
+
+vq_dir = Path(sys.argv[1])
+jk04c_stock = Path(sys.argv[2]).read_bytes()
+backup_dir = Path(sys.argv[3])
+
+host = create_plugin_host(
+    include_dbc=False,
+    include_flashers=False,
+    include_subaru=False,
+    include_entry_points=False,
+)
+vq_rec = load_dir_plugin(host, vq_dir, disabled=frozenset())
+assert vq_rec.state == "loaded", f"nulz.vq failed: {vq_rec.state} {vq_rec.error}"
+
+pack = load_definition_pack(host.bundled_rom_definition_paths()[0])
+jk04c_def = pack.match_image(jk04c_stock)
+assert jk04c_def is not None, "Bundled ROM defs failed to match JK04C"
+
+bosch = next((p for p in host.checksums.providers() if p.provider_id == "bosch-mpc555"), None)
+tcm = host.flash_providers.get("nissan.tcm.re5r05a_mpc555")
+assert bosch is not None and tcm is not None
+
+pkg_name = tcm.__class__.__module__.rsplit(".", 1)[0]
+sim_mod = importlib.import_module(f"{pkg_name}.tcm_flasher_sim")
+sim = sim_mod.BoschGs19TcmSimulator(jk04c_stock)
+sim.erase_pending_polls = 0
+sim.sum16_pending_polls = 0
+
+tcm.set_read_baudrate(125_000)
+tcm.set_write_baudrate(125_000)
+
+dac_dirty = bytearray(jk04c_stock)
+dac_dirty[0x0602C8] ^= 0x05
+dac_tuned = bosch.recalculate(dac_dirty, jk04c_def)
+
+cobb_dirty = bytearray(dac_tuned)
+cobb_dirty[0x054EC5] ^= 0x01
+cobb_tuned = bosch.recalculate(cobb_dirty, jk04c_def)
+
+abort_dirty = bytearray(cobb_tuned)
+abort_dirty[0x0602C8] ^= 0x09
+dac_abort = bosch.recalculate(abort_dirty, jk04c_def)
+
+machine = FlashStateMachine(checksum_registry=host.checksums)
+pol_block = FlashPolicy(
+    read_only=False,
+    dry_run=False,
+    allow_unqualified_write=True,
+    require_checksum=True,
+    require_rom_id_match=True,
+    require_size_match=True,
+    require_readback_backup=False,
+    verify_after_write=False,
+    require_confirmation_token=True,
+    min_battery_voltage=11.5,
+)
+pol_block_backup = FlashPolicy(
+    read_only=False,
+    dry_run=False,
+    allow_unqualified_write=True,
+    require_checksum=True,
+    require_rom_id_match=True,
+    require_size_match=True,
+    require_readback_backup=True,
+    verify_after_write=False,
+    require_confirmation_token=True,
+    min_battery_voltage=11.5,
+    backup_dir=backup_dir,
+)
+pol_recover = FlashPolicy(
+    read_only=False,
+    dry_run=False,
+    allow_unqualified_write=True,
+    require_checksum=True,
+    require_rom_id_match=True,
+    require_size_match=True,
+    require_readback_backup=False,
+    verify_after_write=True,
+    require_confirmation_token=True,
+    min_battery_voltage=11.5,
+)
+
+
+def _summary(outcome):
+    return {
+        "ok": bool(outcome.ok),
+        "state": str(outcome.state),
+        "bytes_transferred": int(outcome.bytes_transferred),
+        "ecu_corrupted_possible": bool(outcome.ecu_corrupted_possible),
+        "blocks_written": list(outcome.blocks_written),
+        "detail": str(outcome.detail),
+        "error": str(outcome.error),
+    }
+
+
+ident0 = tcm.identify_ecu(sim)
+
+# 1. DAC14933 block write via FlashStateMachine (prime_reference + write_blocks + 125k 0x06 baud).
+sim.rx_pdus.clear()
+sim.erase_history.clear()
+sim.download_history.clear()
+tok_dac = expected_confirmation_token(ident0.display_id, hashlib.sha256(dac_tuned).hexdigest())
+dac_out = machine.write_rom(
+    tcm,
+    sim,
+    dac_tuned,
+    rom_definition=jk04c_def,
+    policy=pol_block,
+    confirmed=True,
+    confirm_token=tok_dac,
+    mode="block",
+    reference_image=jk04c_stock,
+)
+dac_flash_reads = sum(
+    1 for p in sim.rx_pdus if p and p[0] == 0x23 and int.from_bytes(p[1:4], "big") < 0x70000
+)
+dac_state = {
+    "outcome": _summary(dac_out),
+    "flash_matches": bytes(sim.flash) == dac_tuned,
+    "in_bootloader": bool(sim.in_bootloader),
+    "erase_history": [[int(s), int(e)] for s, e in sim.erase_history],
+    "download_history": [[int(a), int(n), int(f)] for a, n, f in sim.download_history],
+    "baud_125k_used": 125_000 in sim.baud_history and b"\x10\x85\x06\x01\xe8\x48" in sim.rx_pdus,
+    "flash_read_count": dac_flash_reads,
+}
+
+# 2. COBB0202 block write with require_readback_backup=True (read_rom -> _last_read ->
+#    write_blocks) promotes cleanly to 384 KiB non-BL commit-last write.
+sim.rx_pdus.clear()
+sim.erase_history.clear()
+sim.download_history.clear()
+tok_cobb = expected_confirmation_token(ident0.display_id, hashlib.sha256(cobb_tuned).hexdigest())
+cobb_out = machine.write_rom(
+    tcm,
+    sim,
+    cobb_tuned,
+    rom_definition=jk04c_def,
+    policy=pol_block_backup,
+    confirmed=True,
+    confirm_token=tok_cobb,
+    mode="block",
+)
+cobb_flash_reads = sum(
+    1 for p in sim.rx_pdus if p and p[0] == 0x23 and int.from_bytes(p[1:4], "big") < 0x70000
+)
+cobb_backup_path = cobb_out.backup_path
+cobb_state = {
+    "outcome": _summary(cobb_out),
+    "backup_path": "" if cobb_backup_path is None else str(cobb_backup_path),
+    "backup_matches_pre_write": (
+        cobb_backup_path is not None and cobb_backup_path.read_bytes() == dac_tuned
+    ),
+    "flash_read_count": cobb_flash_reads,
+    "flash_matches": bytes(sim.flash) == cobb_tuned,
+    "boot_untouched": bytes(sim.flash[:0x10000]) == jk04c_stock[:0x10000],
+    "in_bootloader": bool(sim.in_bootloader),
+    "erase_history": [[int(s), int(e)] for s, e in sim.erase_history],
+    "download_history": [[int(a), int(n), int(f)] for a, n, f in sim.download_history],
+}
+
+# 3. Running engine preflight guard fails closed BEFORE sending SID 0x10 0x85.
+sim.rx_pdus.clear()
+sim.erase_history.clear()
+sim.engine_rpm = 900.0
+koeo_out = machine.write_rom(
+    tcm,
+    sim,
+    dac_tuned,
+    rom_definition=jk04c_def,
+    policy=pol_block,
+    confirmed=True,
+    confirm_token=tok_dac,
+    mode="block",
+    reference_image=cobb_tuned,
+)
+koeo_state = {
+    "outcome": _summary(koeo_out),
+    "sent_10_85": any(p.startswith(b"\x10\x85") for p in sim.rx_pdus),
+    "erase_history": [[int(s), int(e)] for s, e in sim.erase_history],
+    "flash_unchanged": bytes(sim.flash) == cobb_tuned,
+}
+sim.engine_rpm = 0.0
+
+# 4. Mid-transfer abort leaves commit sentinel erased -> resident BL -> recover_ecu + verify_rom.
+sim.abort_after_transfer_chunks = 5
+tok_abort = expected_confirmation_token(ident0.display_id, hashlib.sha256(dac_abort).hexdigest())
+abort_out = machine.write_rom(
+    tcm,
+    sim,
+    dac_abort,
+    rom_definition=jk04c_def,
+    policy=pol_block,
+    confirmed=True,
+    confirm_token=tok_abort,
+    mode="block",
+    reference_image=cobb_tuned,
+)
+sentinel_erased = bytes(sim.flash[0x060000:0x060040]) == b"\xff" * 64
+sim.power_cycle()
+bl_ident = tcm.identify_ecu(sim)
+
+sim.abort_after_transfer_chunks = None
+bl_token = expected_confirmation_token(
+    bl_ident.display_id,
+    hashlib.sha256(jk04c_stock).hexdigest(),
+    operation="recovery",
+)
+rec_out = machine.recover_ecu(
+    tcm,
+    sim,
+    jk04c_stock,
+    rom_definition=jk04c_def,
+    policy=pol_recover,
+    confirmed=True,
+    confirm_token=bl_token,
+)
+assert rec_out.ok, f"FlashStateMachine.recover_ecu failed: {rec_out!r}"
+recovery_state = {
+    "abort_outcome": _summary(abort_out),
+    "sentinel_erased": sentinel_erased,
+    "bl_ident": {
+        "ecu_id": bl_ident.ecu_id,
+        "in_bootloader": bool(bl_ident.in_bootloader),
+        "bootloader_hw": bl_ident.extra.get("bootloader_hw", ""),
+    },
+    "recover_outcome": _summary(rec_out),
+    "flash_restored": bytes(sim.flash) == jk04c_stock,
+    "in_bootloader_after": bool(sim.in_bootloader),
+}
+
+# 5. Direct read_sram() (26 KiB) and reboot_ecu() (SID 0x11 0x01) on recovered Application TCM.
+sim.sram[0:16] = b"GS19_E2E_SRAM_OK"
+sim.sram[-8:] = b"TAIL_555"
+sram_bytes = tcm.read_sram(sim)
+reboot_res = tcm.reboot_ecu(sim)
+
+payload = {
+    "dac": dac_state,
+    "cobb": cobb_state,
+    "koeo": koeo_state,
+    "recovery": recovery_state,
+    "sram": {
+        "length": len(sram_bytes),
+        "head": sram_bytes[:16].decode("ascii", errors="replace"),
+        "tail": sram_bytes[-8:].decode("ascii", errors="replace"),
+    },
+    "reboot": {
+        "ok": bool(reboot_res.ok),
+        "ecu_modified": bool(reboot_res.ecu_modified),
+        "detail": str(reboot_res.detail),
+        "in_bootloader": bool(sim.in_bootloader),
+    },
+}
+print("__NULZ_VQ_E2E_JSON__:" + json.dumps(payload))
+"""
+
+
+def test_vq_tcm_mpc555_flash_state_machine_write_recovery_and_reboot(
+    studio_dir: Path,
+    studio_python: Path,
+    studio_bin: Path | None,
+    vq_plugin_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """Verify FlashStateMachine <-> NissanTcmFlashProvider write/recovery/SRAM/reboot flows."""
+    if studio_bin is not None:
+        reason = (
+            "VQ TCM FlashStateMachine integration harness requires source checkout "
+            "(uses in-memory BoschGs19TcmSimulator from nulz.vq plugin)"
+        )
+        pytest.skip(reason)  # ty: ignore[invalid-argument-type, too-many-positional-arguments]
+
+    jk04c_stock = build_tcm_mpc555_synthetic_rom("JK04C")
+    stock_path = tmp_path / "jk04c_stock_fsm.bin"
+    backup_dir = tmp_path / "tcm_backups"
+    backup_dir.mkdir()
+    stock_path.write_bytes(jk04c_stock)
+
+    probe = _run_studio_python_json(
+        studio_dir,
+        studio_python,
+        _TCM_FLASHER_FSM_PROBE_SCRIPT,
+        [str(vq_plugin_dir / _VQ_PLUGIN_ID), str(stock_path), str(backup_dir)],
+        timeout=120.0,
+    )
+
+    dac = probe["dac"]
+    assert dac["outcome"]["ok"] is True, dac
+    assert dac["outcome"]["state"] == "complete"
+    assert dac["outcome"]["ecu_corrupted_possible"] is False
+    assert dac["outcome"]["blocks_written"] == [12, 13]
+    assert dac["flash_matches"] is True
+    assert dac["in_bootloader"] is False
+    assert dac["erase_history"] == [[0x060000, 0x06FFFF]]
+    assert dac["download_history"] == [[0x060080, 65_408, 0], [0x060000, 64, 0]]
+    assert dac["baud_125k_used"] is True
+    assert dac["flash_read_count"] <= 4
+
+    cobb = probe["cobb"]
+    assert cobb["outcome"]["ok"] is True, cobb
+    assert cobb["outcome"]["state"] == "complete"
+    assert cobb["outcome"]["ecu_corrupted_possible"] is False
+    assert cobb["backup_path"]
+    assert Path(cobb["backup_path"]).is_file()
+    assert cobb["backup_matches_pre_write"] is True
+    assert 7_000 <= cobb["flash_read_count"] <= 8_000
+    assert cobb["flash_matches"] is True
+    assert cobb["boot_untouched"] is True
+    assert cobb["in_bootloader"] is False
+    assert cobb["erase_history"] == [[0x010000, 0x06FFFF]]
+    assert cobb["download_history"] == [
+        [0x010080, 327_424, 0],
+        [0x060080, 65_408, 0],
+        [0x060000, 64, 0],
+        [0x05FF80, 64, 0],
+        [0x010000, 64, 0],
+    ]
+
+    koeo = probe["koeo"]
+    assert koeo["outcome"]["ok"] is False
+    assert koeo["outcome"]["ecu_corrupted_possible"] is False
+    assert "engine must be off" in f"{koeo['outcome']['error']} {koeo['outcome']['detail']}".lower()
+    assert koeo["sent_10_85"] is False
+    assert koeo["erase_history"] == []
+    assert koeo["flash_unchanged"] is True
+
+    rec = probe["recovery"]
+    assert rec["abort_outcome"]["ok"] is False
+    assert rec["abort_outcome"]["ecu_corrupted_possible"] is True
+    assert rec["sentinel_erased"] is True
+    assert rec["bl_ident"]["in_bootloader"] is True
+    assert rec["bl_ident"]["ecu_id"] == "BB020209"
+    assert rec["bl_ident"]["bootloader_hw"] == "BOSCH GS19 MPC555 CC_OFF"
+    assert rec["recover_outcome"]["ok"] is True, rec
+    assert rec["recover_outcome"]["state"] == "complete"
+    assert rec["recover_outcome"]["ecu_corrupted_possible"] is False
+    assert rec["flash_restored"] is True
+    assert rec["in_bootloader_after"] is False
+
+    assert probe["sram"] == {
+        "length": 0x6800,
+        "head": "GS19_E2E_SRAM_OK",
+        "tail": "TAIL_555",
+    }
+    assert probe["reboot"]["ok"] is True
+    assert probe["reboot"]["ecu_modified"] is False
+    assert probe["reboot"]["in_bootloader"] is False
+    assert "SID 0x11 0x01" in probe["reboot"]["detail"]
