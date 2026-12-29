@@ -215,9 +215,9 @@ def test_plugin_manifest_loads_and_validates(tmp_path: Path) -> None:
     assert "nulz.vq" in manifest.plugins
     entry = manifest.get("NULZ.VQ")
     assert entry.plugin_id == "nulz.vq"
-    assert entry.api_version == "1.0"
+    assert entry.api_version == "1.3"
     assert entry.github_repo == "nulz-org/vq"
-    assert len(entry.expected_capabilities) == 13
+    assert len(entry.expected_capabilities) == 18
     assert set(entry.expected_capabilities) == {
         "protocol",
         "checksum",
@@ -227,11 +227,16 @@ def test_plugin_manifest_loads_and_validates(tmp_path: Path) -> None:
         "event_rule",
         "axis_binding",
         "diagnostics",
+        "service_action",
         "mcp_extension",
         "can_decoder",
         "demo_source",
         "dynamic_watch",
         "rom_definition_source",
+        "toolbar",
+        "status_pill",
+        "menu",
+        "protocol_info_contributor",
     }
     assert entry.expected_protocols == ("vq-telemetry-v3", "nissan_ncs", "nissan-tcm-kline")
     assert entry.expected_flashers == ("hitachi.can_native", "nissan.tcm.re5r05a_mpc555")

@@ -422,18 +422,18 @@ with VirtualEcuControlClient.from_addr(addr) as ctrl, can_prov.open(cfg) as can_
             st_ncs = ncs_watch.apply(ncs, plan_ncs, allow_bench_fallback=False)
             ncs_lid = ncs_watch.active_lid
             ncs_mode = ncs_watch.mode
-            ncs_sample_1 = ncs_watch.read_sample(ncs, allow_bench_fallback=False)
+            ncs_sample_1 = ncs_watch.read_sample(ncs)
 
             ctrl.command("set_ram_bytes", addr=0xFFFF1170, data_hex="99")
             ctrl.command("set_ram_bytes", addr=0xFFFF23FA, data_hex="1234")
-            ncs_sample_2 = ncs_watch.read_sample(ncs, allow_bench_fallback=False)
+            ncs_sample_2 = ncs_watch.read_sample(ncs)
             ncs_watch.clear(ncs)
 
             # Fallback path when ECU rejects 0x2C with NRC 0x22.
             ctrl.command("set_fault", reject_0x2c_with_nrc22=True)
             ncs_watch.apply(ncs, plan_ncs, allow_bench_fallback=True)
             fb_mode = ncs_watch.mode
-            fb_sample = ncs_watch.read_sample(ncs, allow_bench_fallback=True)
+            fb_sample = ncs_watch.read_sample(ncs)
             ncs_watch.clear(ncs)
             ctrl.command("set_fault", reject_0x2c_with_nrc22=False)
             ncs_active_after_clear = ncs_watch.status().active

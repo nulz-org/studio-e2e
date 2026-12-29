@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-from PySide6.QtCore import QObject, QPoint
+from PySide6.QtCore import QObject, QPoint, Qt
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QAbstractSlider,
     QAbstractSpinBox,
     QApplication,
+    QCheckBox,
     QComboBox,
     QGroupBox,
     QLabel,
@@ -186,10 +187,19 @@ def widget_info(widget: QWidget) -> dict[str, Any]:
 
     checkable = False
     checked: bool | None = None
+    check_state: str | None = None
     if isinstance(widget, (QAbstractButton, QGroupBox)):
         checkable = bool(widget.isCheckable())
         if checkable:
             checked = bool(widget.isChecked())
+    if isinstance(widget, QCheckBox):
+        raw_state = widget.checkState()
+        if raw_state == Qt.CheckState.PartiallyChecked:
+            check_state = "partially_checked"
+        elif raw_state == Qt.CheckState.Checked:
+            check_state = "checked"
+        else:
+            check_state = "unchecked"
 
     current_text, current_index, count = _widget_selection_info(widget)
     return {
@@ -202,6 +212,7 @@ def widget_info(widget: QWidget) -> dict[str, Any]:
         "title": _widget_title(widget),
         "tooltip": widget.toolTip(),
         "checked": checked,
+        "check_state": check_state,
         "checkable": checkable,
         "current_text": current_text,
         "current_index": current_index,

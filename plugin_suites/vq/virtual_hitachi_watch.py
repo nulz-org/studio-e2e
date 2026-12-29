@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -311,6 +312,7 @@ class VirtualWatchV3:
     divider_pow2: int = 0
     cmd_status: int = 0
     _err_count: int = 0
+    cmd_log: list[dict[str, Any]] = field(default_factory=list)
     _staged_slots: dict[tuple[int, int], tuple[int, int, int]] = field(default_factory=dict)
     _active_groups: list[list[tuple[int, int]]] = field(default_factory=list)
 
@@ -335,6 +337,10 @@ class VirtualWatchV3:
         self._err_count = (self._err_count + 1) & 0x0F
         self.cmd_status = (self._err_count << 4) | (code & 0x0F)
 
+    def record_external_error(self, code: int) -> None:
+        """Record a stream-control error code into the shared ``0x6F8`` ``cmd_status`` byte."""
+        self._record_error(code)
+
     def handle_control_frame(self, data: bytes) -> bool:
         """Process one 8-byte ``0x6FF`` watch opcode (``0x10..0x12``)."""
         if len(data) != 8:
@@ -348,11 +354,24 @@ class VirtualWatchV3:
         if opcode == WATCH_OPCODE_CLEAR:
             self.clear()
             self.cmd_status = 0
+            self.cmd_log.append(
+                {"ts": time.monotonic(), "opcode": opcode, "payload_hex": data.hex().upper()}
+            )
             return True
         if opcode == WATCH_OPCODE_SLOT:
-            return self._handle_slot(data[1:6])
+            ok = self._handle_slot(data[1:6])
+            if ok:
+                self.cmd_log.append(
+                    {"ts": time.monotonic(), "opcode": opcode, "payload_hex": data.hex().upper()}
+                )
+            return ok
         if opcode == WATCH_OPCODE_COMMIT:
-            return self._handle_commit(data[1:6])
+            ok = self._handle_commit(data[1:6])
+            if ok:
+                self.cmd_log.append(
+                    {"ts": time.monotonic(), "opcode": opcode, "payload_hex": data.hex().upper()}
+                )
+            return ok
         self._record_error(2)
         return False
 
@@ -768,9 +787,14 @@ def encode_vq_v3_frames(
     schema_crc16: int,
 ) -> list[tuple[int, bytes]]:
     """Encode ``0x6F0..0x6F8``, 22 stock Nissan CAN frames, and active ``0x6F9`` watch frames."""
+    if not getattr(st, "vq_stream_enabled", True):
+        return encode_stock_can_frames(st)
     st.seq8 = (st.seq8 + 1) & 0xFF
     b, pack = base_can_id, struct.pack
     stft_zero, cvtc_in, cvtc_ex = 25600, 148, 128
+    telemetry_status = (0x10 if getattr(st, "vq_autostart_enabled", False) else 0x00) | (
+        0x20 if getattr(st, "vq_autostart_saved", False) else 0x00
+    )
     frames: list[tuple[int, bytes]] = [
         (
             b,
@@ -836,9 +860,10 @@ def encode_vq_v3_frames(
         (
             b + 8,
             pack(
-                ">BH3xBB",
+                ">BHB2xBB",
                 protocol_version,
                 schema_crc16,
+                telemetry_status,
                 watch.watch_state_byte,
                 watch.cmd_status & 0xFF,
             ),

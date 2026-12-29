@@ -31,6 +31,15 @@ from .virtual_hitachi_eep import (
     handle_ecm_23_read,
     patch_flash_bytes,
 )
+from .virtual_hitachi_ncs import (
+    STREAM_OPCODE_AUTOSTART,
+    STREAM_OPCODE_START,
+    apply_ncs_state_patch,
+    apply_stream_state_patch,
+    build_vin_record_19,
+    handle_ecm_service_bitmap,
+    handle_stream_control_6ff,
+)
 from .virtual_hitachi_ramtune import (
     OP_HELLO,
     OP_MAX_NAMESPACE,
@@ -96,6 +105,8 @@ _FAULT_FLAGS: frozenset[str] = frozenset(
         "reject_10_fa",
         "reject_27_preconditions",
         "reject_0x2c_with_nrc22",
+        "nats_locked",
+        "enforce_c0_nrc80",
     }
 )
 
@@ -136,9 +147,22 @@ class VirtualHitachiVqState:
     ram_mem: dict[int, int] = field(default_factory=dict)
     ram_kernel: bytearray = field(default_factory=lambda: bytearray(RAM_KERNEL_MAX_SIZE))
     vin: bytes = _DEFAULT_VIN
+    vin_record_19: bytearray = field(default_factory=lambda: build_vin_record_19(_DEFAULT_VIN))
     tcm_part_number: bytes = _DEFAULT_TCM_PART
     seed_fixed: bytes = _DEFAULT_SEED
     enable_10fa: bool = False
+    vq_stream_enabled: bool = True
+    vq_autostart_enabled: bool = False
+    vq_autostart_saved: bool = False
+    vq_autostart_auto_save: bool = True
+    stream_cmd_log: list[dict[str, Any]] = field(default_factory=list)
+    nats_locked: bool = False
+    enforce_c0_nrc80: bool = False
+    jdm_unadvertised_dids: bool = True
+    ltv_af_adj_b1: float = 0.0
+    ltv_af_adj_b2: float = 0.0
+    ws_ign_timing_offset: int = 0
+    ws_idle_rpm_offset: float = 0.0
     seq8: int = 0
     rpm: float = 850.0
     vbat_v: float = 13.8
@@ -322,6 +346,7 @@ class VirtualHitachiVqCore:
         self.ramtune.attach_rom(self.state.rom)
         self.watch.clear()
         self.watch.cmd_status = 0
+        self.watch.cmd_log.clear()
         self.ncs_dyn_lid.clear()
         self.eep_kernel = VirtualEepKernel(self.state.eeprom, self.state.rom)
         self._eep_kernel_active = False
@@ -390,6 +415,9 @@ class VirtualHitachiVqCore:
         if not data:
             return []
         op = data[0]
+        if STREAM_OPCODE_START <= op <= STREAM_OPCODE_AUTOSTART:
+            handle_stream_control_6ff(self.state, self.watch, data)
+            return []
         if WATCH_OPCODE_CLEAR <= op <= WATCH_OPCODE_COMMIT:
             self.watch.handle_control_frame(data)
             return []
@@ -452,6 +480,15 @@ class VirtualHitachiVqCore:
 
     def _dispatch_ecm_app(self, pdu: bytes) -> bytes | None:
         sid, st = pdu[0], self.state
+        if st.enforce_c0_nrc80 and st.ecm_session not in (0xC0, 0xFB):
+            if sid in (0x22, 0x2C, 0x30, 0x31, 0x32, 0x3B, 0x3E):
+                return self._nrc(sid, 0x80)
+            if (
+                sid == 0x21
+                and len(pdu) >= 2
+                and (pdu[1] in (0x10, 0x81) or NCS_DYNAMIC_LID_MIN <= pdu[1] <= NCS_DYNAMIC_LID_MAX)
+            ):
+                return self._nrc(0x21, 0x80)
         resp: bytes | None = None
         if sid == 0x10 and len(pdu) == 2:
             resp = self._handle_ecm_app_session(pdu[1])
@@ -469,6 +506,8 @@ class VirtualHitachiVqCore:
             resp = self._handle_ecm_2c(pdu)
         elif sid == 0x30:
             resp = self._handle_ecm_30(pdu)
+        elif sid in (0x31, 0x32):
+            resp = self._handle_ecm_31_32(sid, pdu)
         elif sid == 0x3B:
             resp = self._handle_ecm_3b(pdu)
         elif sid == 0xAC:
@@ -478,7 +517,7 @@ class VirtualHitachiVqCore:
         elif sid == 0x14 and len(pdu) in (3, 4):
             resp = (
                 self._nrc(0x14, 0x22)
-                if st.require_fb_for_clear and st.ecm_session != 0xFB
+                if (st.require_fb_for_clear or st.nats_locked) and st.ecm_session != 0xFB
                 else self._clear_dtcs(st.ecm_dtcs, pdu)
             )
         return self._nrc(sid, 0x11) if resp is None else resp
@@ -516,6 +555,8 @@ class VirtualHitachiVqCore:
             st.last_write_addr, st.sum16_verified = None, False
             return b"\x50\x85"
         if sub in (0x81, 0xC0, 0xFB):
+            if sub != st.ecm_session:
+                self.ncs_dyn_lid.clear()
             st.ecm_session = sub
             return bytes((0x50, sub))
         return self._nrc(0x10, 0x12)
@@ -559,7 +600,11 @@ class VirtualHitachiVqCore:
         return handle_ecm_23_read(self.state, pdu)
 
     def _handle_ecm_2c(self, pdu: bytes) -> bytes:
-        if self.state.ecm_session not in (0xC0, 0xFB) or self.state.reject_0x2c_with_nrc22:
+        if (
+            self.state.ecm_session not in (0xC0, 0xFB)
+            or self.state.reject_0x2c_with_nrc22
+            or self.state.nats_locked
+        ):
             return self._nrc(0x2C, 0x22)
         return self.ncs_dyn_lid.handle_0x2c(pdu)
 
@@ -569,8 +614,11 @@ class VirtualHitachiVqCore:
         return self.ncs_dyn_lid.handle_0xac(pdu)
 
     def _handle_ecm_30(self, pdu: bytes) -> bytes:
-        if self.state.ecm_session not in (0xC0, 0xFB):
+        if self.state.ecm_session not in (0xC0, 0xFB) or self.state.nats_locked:
             return self._nrc(0x30, 0x22)
+        bm = handle_ecm_service_bitmap(self.state, 0x30, pdu)
+        if bm is not None:
+            return bm
         if len(pdu) < 3:
             return self._nrc(0x30, 0x12)
         self.state.active_tests.append(
@@ -578,11 +626,18 @@ class VirtualHitachiVqCore:
         )
         return b"\x70" + pdu[1:]
 
+    def _handle_ecm_31_32(self, sid: int, pdu: bytes) -> bytes:
+        if self.state.ecm_session not in (0xC0, 0xFB) or self.state.nats_locked:
+            return self._nrc(sid, 0x22)
+        bm = handle_ecm_service_bitmap(self.state, sid, pdu)
+        return self._nrc(sid, 0x12) if bm is None else bm
+
     def _handle_ecm_3b(self, pdu: bytes) -> bytes:
-        if self.state.ecm_session not in (0xC0, 0xFB):
+        if self.state.ecm_session not in (0xC0, 0xFB) or self.state.nats_locked:
             return self._nrc(0x3B, 0x22)
-        if pdu == b"\x3b\x00":
-            return b"\x7b\x00\xf0\x00\x00\x00"
+        bm = handle_ecm_service_bitmap(self.state, 0x3B, pdu)
+        if bm is not None:
+            return bm
         if len(pdu) == 4 and pdu[3] in (0x00, 0x55, 0xFF):
             self.state.work_support[pdu[1]] = (pdu[2], pdu[3])
             return b"\x7b" + pdu[1:]
@@ -627,6 +682,10 @@ class VirtualHitachiVqCore:
         """Apply VQ-specific control commands; return ``None`` if unrecognized."""
         handlers = {
             "set_vq_state": self._cmd_set_vq_state,
+            "set_stream_state": self._cmd_set_stream_state,
+            "set_ncs_state": self._cmd_set_ncs_state,
+            "simulate_s3_timeout": self._cmd_simulate_s3_timeout,
+            "clear_ncs_dyn_lids": self._cmd_clear_ncs_dyn_lids,
             "set_tcm_kline_state": self._cmd_set_tcm_kline_state,
             "set_vbat": self._cmd_set_vbat,
             "set_dtcs": self._cmd_set_dtcs,
@@ -652,6 +711,22 @@ class VirtualHitachiVqCore:
     def _cmd_set_vq_state(self, msg: dict[str, Any]) -> dict[str, Any]:
         apply_vq_state_patch(self.state, msg)
         return {"ok": True, "cmd": "set_vq_state"}
+
+    def _cmd_set_stream_state(self, msg: dict[str, Any]) -> dict[str, Any]:
+        return apply_stream_state_patch(self.state, msg)
+
+    def _cmd_set_ncs_state(self, msg: dict[str, Any]) -> dict[str, Any]:
+        return apply_ncs_state_patch(self.state, msg)
+
+    def _cmd_simulate_s3_timeout(self, _msg: dict[str, Any]) -> dict[str, Any]:
+        self.state.ecm_session = 0x81
+        self.state.enforce_c0_nrc80 = True
+        self.ncs_dyn_lid.clear()
+        return {"ok": True, "session": self.state.ecm_session, "enforce_c0_nrc80": True}
+
+    def _cmd_clear_ncs_dyn_lids(self, _msg: dict[str, Any]) -> dict[str, Any]:
+        self.ncs_dyn_lid.clear()
+        return {"ok": True, "ncs_dyn_lid_active": False}
 
     def _cmd_set_tcm_kline_state(self, msg: dict[str, Any]) -> dict[str, Any]:
         return apply_tcm_kline_state_patch(self.state, msg)
@@ -808,6 +883,13 @@ class VirtualHitachiVqCore:
             "watch_active": self.watch.active,
             "watch_generation": self.watch.generation,
             "watch_group_count": self.watch.group_count,
+            "watch_cmd_log": list(self.watch.cmd_log),
+            "vq_stream_enabled": st.vq_stream_enabled,
+            "vq_autostart_enabled": st.vq_autostart_enabled,
+            "vq_autostart_saved": st.vq_autostart_saved,
+            "stream_cmd_log": list(st.stream_cmd_log),
+            "nats_locked": st.nats_locked,
+            "ncs_dyn_lid_active": bool(self.ncs_dyn_lid._defs),
             "ecm_dtc_count": len(st.ecm_dtcs),
             "tcm_can_dtc_count": len(st.tcm_can_dtcs),
             "tcm_kline_dtc_count": len(st.tcm_kline_dtcs),

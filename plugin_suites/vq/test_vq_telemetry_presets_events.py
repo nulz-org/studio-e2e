@@ -112,7 +112,7 @@ def _virtual_can_settings(addr: str, *, listen_only: bool) -> dict[str, Any]:
 
 def _assert_vq_plugin_registered(host_info: dict[str, Any]) -> None:
     manifest_entry = load_plugin_manifest().get(_VQ_PLUGIN_ID)
-    assert len(manifest_entry.expected_capabilities) == 13
+    assert len(manifest_entry.expected_capabilities) == 18
 
     plugins = host_info.get("plugins")
     assert isinstance(plugins, list)
