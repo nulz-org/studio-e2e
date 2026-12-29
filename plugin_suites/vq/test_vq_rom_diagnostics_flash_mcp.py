@@ -266,22 +266,61 @@ with VirtualEcuControlClient.from_addr(addr) as ctrl, can_prov.open(can_cfg) as 
     read_s = round(time.monotonic() - read_t0, 3)
 
 tcm_caps = tcm.capabilities()
+tcm_read_baud_options = [int(baud) for _label, baud in tcm.read_baud_options()]
+tcm_rejected_read_bauds = []
+tcm_rejected_write_bauds = []
+for bad_baud in (57_600, 115_200):
+    try:
+        tcm.set_read_baudrate(bad_baud)
+    except ValueError:
+        tcm_rejected_read_bauds.append(bad_baud)
+    try:
+        tcm.set_write_baudrate(bad_baud)
+    except ValueError:
+        tcm_rejected_write_bauds.append(bad_baud)
+
 with kline_prov.open(kline_cfg) as kline_conn:
     tcm_ident = tcm.identify_ecu(kline_conn)
-    tcm_write_res = machine.write_rom(
+    tcm_t0 = time.monotonic()
+    tcm_read_res = machine.read_rom(tcm, kline_conn, output_path=tcm_dump_path)
+    tcm_read_s = round(time.monotonic() - tcm_t0, 3)
+    tcm_sram_bytes = tcm.read_sram(kline_conn)
+
+    tcm_dump_bytes = tcm_dump_path.read_bytes()
+    tcm_matched_def = pack.match_image(tcm_dump_bytes)
+    tcm_confirm_token = expected_confirmation_token(
+        tcm_ident.display_id, hashlib.sha256(tcm_dump_bytes).hexdigest()
+    )
+    tcm_default_policy = FlashPolicy(
+        read_only=False,
+        dry_run=False,
+        allow_unqualified_write=False,
+        require_checksum=True,
+        require_rom_id_match=True,
+        require_size_match=True,
+        require_readback_backup=False,
+        verify_after_write=False,
+        require_confirmation_token=True,
+        min_battery_voltage=11.8,
+    )
+    tcm_write_unqualified = machine.write_rom(
+        tcm,
+        kline_conn,
+        tcm_dump_bytes,
+        rom_definition=tcm_matched_def,
+        policy=tcm_default_policy,
+        confirmed=True,
+        confirm_token=tcm_confirm_token,
+    )
+    tcm_write_bad_img = machine.write_rom(
         tcm,
         kline_conn,
         b"\xff" * 0x70000,
         policy=policy,
         confirmed=True,
     )
-    tcm_t0 = time.monotonic()
-    tcm_read_res = machine.read_rom(tcm, kline_conn, output_path=tcm_dump_path)
-    tcm_read_s = round(time.monotonic() - tcm_t0, 3)
 
-tcm_dump_bytes = tcm_dump_path.read_bytes()
 tcm_cs_report = tcm.verify_image_checksums(tcm_dump_bytes)
-tcm_matched_def = pack.match_image(tcm_dump_bytes)
 
 payload = {
     "hitachi_ident": {
@@ -301,11 +340,24 @@ payload = {
     "hitachi_read": {**_outcome_summary(read_res), "elapsed_s": read_s},
     "tcm_caps": {
         "supports_read": tcm_caps.supports_read,
+        "supports_verify": tcm_caps.supports_verify,
         "supports_write": tcm_caps.supports_write,
         "supports_block_write": tcm_caps.supports_block_write,
         "supports_recovery": tcm_caps.supports_recovery,
+        "supports_reboot": tcm_caps.supports_reboot,
+        "self_verifying_write": tcm_caps.self_verifying_write,
+        "write_hardware_qualified": tcm_caps.write_hardware_qualified,
         "read_only_default": tcm_caps.read_only_default,
+        "block_size": int(tcm_caps.block_size),
+        "erase_blocks": [[int(s), int(e)] for s, e in tcm_caps.erase_blocks],
+        "protected_prefix_bytes": int(tcm_caps.protected_prefix_bytes),
+        "cal_region_range": (
+            list(tcm_caps.cal_region_range) if tcm_caps.cal_region_range is not None else None
+        ),
     },
+    "tcm_read_baud_options": tcm_read_baud_options,
+    "tcm_rejected_read_bauds": tcm_rejected_read_bauds,
+    "tcm_rejected_write_bauds": tcm_rejected_write_bauds,
     "tcm_ident": {
         "ecu_id": tcm_ident.ecu_id,
         "rom_id": tcm_ident.rom_id,
@@ -313,8 +365,10 @@ payload = {
         "rom_size": tcm_ident.rom_size,
         "extra": dict(tcm_ident.extra),
     },
-    "tcm_write": _outcome_summary(tcm_write_res),
+    "tcm_write_unqualified": _outcome_summary(tcm_write_unqualified),
+    "tcm_write_bad_img": _outcome_summary(tcm_write_bad_img),
     "tcm_read": {**_outcome_summary(tcm_read_res), "elapsed_s": tcm_read_s},
+    "tcm_sram_len": len(tcm_sram_bytes),
     "tcm_plugin_cs": {
         "valid": bool(tcm_cs_report.valid),
         "provider_id": str(tcm_cs_report.provider_id),
@@ -1273,10 +1327,22 @@ def test_vq_flashers_hitachi_can_and_tcm_mpc555(
 
     tcm_caps = probe["tcm_caps"]
     assert tcm_caps["supports_read"] is True
-    assert tcm_caps["supports_write"] is False
-    assert tcm_caps["supports_block_write"] is False
-    assert tcm_caps["supports_recovery"] is False
+    assert tcm_caps["supports_verify"] is True
+    assert tcm_caps["supports_write"] is True
+    assert tcm_caps["supports_block_write"] is True
+    assert tcm_caps["supports_recovery"] is True
+    assert tcm_caps["supports_reboot"] is True
+    assert tcm_caps["self_verifying_write"] is True
+    assert tcm_caps["write_hardware_qualified"] is False
     assert tcm_caps["read_only_default"] is True
+    assert tcm_caps["block_size"] == 0x8000
+    assert tcm_caps["erase_blocks"] == [[i * 0x8000, (i + 1) * 0x8000] for i in range(14)]
+    assert tcm_caps["protected_prefix_bytes"] == 0x10000
+    assert tcm_caps["cal_region_range"] == [0x060000, 0x070000]
+
+    assert probe["tcm_read_baud_options"] == [10_400, 38_400, 62_500, 100_000, 125_000]
+    assert probe["tcm_rejected_read_bauds"] == [57_600, 115_200]
+    assert probe["tcm_rejected_write_bauds"] == [57_600, 115_200]
 
     tcm_ident = probe["tcm_ident"]
     assert tcm_ident["ecu_id"] == "JK04C"
@@ -1285,14 +1351,23 @@ def test_vq_flashers_hitachi_can_and_tcm_mpc555(
     assert tcm_ident["rom_size"] == MPC555_ROM_SIZE
     assert tcm_ident["extra"].get("cal_header") == "DAC14933"
 
-    tcm_write = probe["tcm_write"]
-    assert tcm_write["ok"] is False
-    assert tcm_write["preflight_passed"] is False
-    assert "provider_write_capable" in tcm_write["blocking_codes"]
+    tcm_write_unq = probe["tcm_write_unqualified"]
+    assert tcm_write_unq["ok"] is False
+    assert tcm_write_unq["preflight_passed"] is False
+    assert tcm_write_unq["ecu_corrupted_possible"] is False
+    assert tcm_write_unq["blocking_codes"] == ["hardware_qualification"]
+
+    tcm_write_bad = probe["tcm_write_bad_img"]
+    assert tcm_write_bad["ok"] is False
+    assert tcm_write_bad["preflight_passed"] is False
+    assert tcm_write_bad["ecu_corrupted_possible"] is False
+    assert "provider_write_capable" not in tcm_write_bad["blocking_codes"]
+    assert "checksum_valid" in tcm_write_bad["blocking_codes"]
 
     tcm_read = probe["tcm_read"]
     assert tcm_read["ok"] is True
     assert tcm_read["state"] == "complete"
+    assert probe["tcm_sram_len"] == 0x6800
     tcm_bytes = tcm_dump_path.read_bytes()
     assert len(tcm_bytes) == MPC555_ROM_SIZE
     tcm_cs = verify_tcm_mpc555_checksums(tcm_bytes)

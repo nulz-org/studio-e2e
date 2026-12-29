@@ -93,7 +93,10 @@ def test_virtual_hitachi_ncs_bitmaps_vin_crc16_nats_and_s3_nrc80() -> None:
     assert resp_22 is not None and resp_22[0] == 0x62
     core.handle_control("set_ncs_state", {"nats_locked": False})
 
-    # 3. 3B 81 / 21 81 VIN CRC-16/X-25 write, readback, and corruption control.
+    # 3. 3B 81 / 21 81 VIN CRC-16/X-25 blank slots, write, readback, and corruption control.
+    for blank_hex in ("00" * 19, "FF" * 19, ("20" * 17) + "0000", ("20" * 17) + "FFFF"):
+        core.handle_control("set_ncs_state", {"vin_record_hex": blank_hex})
+        assert core._dispatch_ecm_pdu(b"\x21\x81") == b"\x61\x81" + bytes.fromhex(blank_hex)
     rec19 = bytes(build_vin_record_19(b"JN1BV7AR7EM680111"))
     assert core._dispatch_ecm_pdu(b"\x3b\x81" + rec19) == b"\x7b\x81"
     assert core._dispatch_ecm_pdu(b"\x21\x81") == b"\x61\x81" + rec19
