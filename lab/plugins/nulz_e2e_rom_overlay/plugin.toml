@@ -1,0 +1,9 @@
+[plugin]
+id = "nulz.e2e.rom_overlay"
+name = "nulz E2E ROM Overlay Pack"
+version = "0.1.0"
+api_version = "1.5"
+entrypoint = "nulz_e2e_rom_overlay:E2ERomOverlayPlugin"
+default_enabled = false
+capabilities = ["rom_definition_source", "rom_image_resolver", "rom_overlay_provider", "live_tuning"]
+description = "Toolkit-free SDK 1.5 ROM image resolver and additive overlay test pack for nulz studio E2E."

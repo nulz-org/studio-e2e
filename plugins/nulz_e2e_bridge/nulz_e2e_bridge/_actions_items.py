@@ -22,6 +22,9 @@ from .locators import BridgeError, _is_alive, _strip_mnemonic, optional_qt, reso
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+# Contract: matches nulz.qt_ui.rom.tree_widgets.CMP_TAG_ROLE (UserRole + 5).
+_ROM_CMP_TAG_ROLE = int(Qt.ItemDataRole.UserRole) + 5
+
 
 @dataclass(frozen=True)
 class _TreeQuery:
@@ -228,8 +231,15 @@ def _prepare_qtree_item(
         raise BridgeError("NOT_FOUND", "matching tree item not found")
 
     item_text = initial.text(query.col)
+    item_tooltip = initial.toolTip(query.col)
     raw_data = initial.data(query.col, Qt.ItemDataRole.UserRole)
     user_data = raw_data if isinstance(raw_data, (str, int, float, bool)) else None
+    raw_cmp_tag = initial.data(query.col, _ROM_CMP_TAG_ROLE)
+    cmp_tag = (
+        [str(raw_cmp_tag[0]), str(raw_cmp_tag[1])]
+        if isinstance(raw_cmp_tag, (tuple, list)) and len(raw_cmp_tag) == 2
+        else None
+    )
     do_expand = bool(params.get("expand", True))
     do_double_click = bool(params.get("double_click", False))
     do_right_click = bool(params.get("right_click", False))
@@ -258,7 +268,12 @@ def _prepare_qtree_item(
         if do_double_click and not clicked:
             widget.itemDoubleClicked.emit(cur_target, query.col)
 
-    return {"text": item_text, "user_data": user_data}, _dispatch
+    return {
+        "text": item_text,
+        "user_data": user_data,
+        "tooltip": item_tooltip,
+        "cmp_tag": cmp_tag,
+    }, _dispatch
 
 
 def _resolve_qtable_row(widget: QTableWidget, params: dict[str, Any], col: int) -> int:
@@ -296,6 +311,9 @@ def _prepare_qtable_row(
     row = _resolve_qtable_row(widget, params, col)
     item = widget.item(row, col)
     item_text = item.text() if item is not None else ""
+    item_tooltip = item.toolTip() if item is not None else ""
+    raw_data = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+    user_data = raw_data if isinstance(raw_data, (str, int, float, bool)) else None
     do_double_click = bool(params.get("double_click", False))
     do_right_click = bool(params.get("right_click", False))
     do_click = bool(params.get("click", False))
@@ -317,7 +335,13 @@ def _prepare_qtable_row(
             do_right_click=do_right_click,
         )
 
-    return {"row": row, "index": row, "text": item_text}, _dispatch
+    return {
+        "row": row,
+        "index": row,
+        "text": item_text,
+        "tooltip": item_tooltip,
+        "user_data": user_data,
+    }, _dispatch
 
 
 def handle_select_list_item(

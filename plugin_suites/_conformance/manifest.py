@@ -26,6 +26,8 @@ _OPTIONAL_LIST_FIELDS = (
     "expected_dyno_presets",
     "expected_event_rules",
     "expected_diagnostic_targets",
+    "expected_rom_image_resolvers",
+    "expected_rom_overlay_providers",
     "expected_mcp_extensions",
     "expected_mcp_extra_servers",
 )
@@ -76,6 +78,8 @@ class PluginManifestEntry:
     expected_dyno_presets: tuple[str, ...] = ()
     expected_event_rules: tuple[str, ...] = ()
     expected_diagnostic_targets: tuple[str, ...] = ()
+    expected_rom_image_resolvers: tuple[str, ...] = ()
+    expected_rom_overlay_providers: tuple[str, ...] = ()
     expected_mcp_extensions: tuple[str, ...] = ()
     expected_mcp_extra_servers: tuple[str, ...] = ()
 

@@ -1,0 +1,139 @@
+{
+  "schema_version": 1,
+  "roms": [
+    {
+      "rom_id": {
+        "xmlid": "E2E_OVL_BASE",
+        "internal_id_address": 16,
+        "internal_id_string": "E2E_OVL_BASE",
+        "file_size": 512,
+        "endian": "big",
+        "ecu_id": "E2E_OVL_BASE",
+        "make": "Nulz",
+        "model": "OverlayFixture"
+      },
+      "tables": [
+        {
+          "id": "main_timing",
+          "name": "Main Timing",
+          "category": "Ignition",
+          "type": "3D",
+          "storage_type": "uint16",
+          "endian": "big",
+          "size_x": 4,
+          "size_y": 2,
+          "address": 80,
+          "scaling": {
+            "units": "deg",
+            "expression": "x*0.5",
+            "to_raw": "x*2",
+            "format": "0.0",
+            "fine": 0.5,
+            "coarse": 2.0
+          },
+          "x_axis": {
+            "kind": "rom",
+            "address": 64,
+            "storage_type": "uint16",
+            "endian": "big",
+            "length": 4,
+            "name": "Engine RPM",
+            "scaling": {
+              "units": "RPM",
+              "expression": "x",
+              "to_raw": "x",
+              "format": "0"
+            }
+          },
+          "y_axis": {
+            "kind": "rom",
+            "address": 72,
+            "storage_type": "uint16",
+            "endian": "big",
+            "length": 2,
+            "name": "Load",
+            "scaling": {
+              "units": "%",
+              "expression": "x",
+              "to_raw": "x",
+              "format": "0"
+            }
+          }
+        },
+        {
+          "id": "target_curve",
+          "name": "Target Curve",
+          "category": "Throttle",
+          "type": "2D",
+          "storage_type": "uint16",
+          "endian": "big",
+          "size_x": 4,
+          "size_y": 1,
+          "address": 96,
+          "scaling": {
+            "units": "%",
+            "expression": "x*0.1",
+            "to_raw": "x*10",
+            "format": "0.0",
+            "fine": 0.5,
+            "coarse": 2.0
+          },
+          "x_axis": {
+            "kind": "rom",
+            "address": 64,
+            "storage_type": "uint16",
+            "endian": "big",
+            "length": 4,
+            "name": "Engine RPM",
+            "scaling": {
+              "units": "RPM",
+              "expression": "x",
+              "to_raw": "x",
+              "format": "0"
+            }
+          }
+        },
+        {
+          "id": "rev_limit",
+          "name": "Rev Limit",
+          "category": "Limiters",
+          "type": "1D",
+          "storage_type": "uint16",
+          "endian": "big",
+          "size_x": 1,
+          "size_y": 1,
+          "address": 104,
+          "scaling": {
+            "units": "RPM",
+            "expression": "x",
+            "to_raw": "x",
+            "format": "0",
+            "fine": 50.0,
+            "coarse": 250.0
+          }
+        },
+        {
+          "id": "mode_switch",
+          "name": "Mode Switch",
+          "category": "Switches",
+          "type": "Switch",
+          "storage_type": "uint8",
+          "endian": "big",
+          "size_x": 1,
+          "size_y": 1,
+          "address": 106,
+          "states": [
+            {
+              "name": "Disabled",
+              "data": "00"
+            },
+            {
+              "name": "Enabled",
+              "data": "01"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

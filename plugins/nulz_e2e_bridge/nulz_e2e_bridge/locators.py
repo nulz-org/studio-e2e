@@ -240,6 +240,7 @@ def action_info(action: QAction, *, action_key: str = "") -> dict[str, Any]:
         "checkable": checkable,
         "checked": bool(action.isChecked()) if checkable else None,
         "separator": bool(action.isSeparator()),
+        "tooltip": action.toolTip(),
     }
 
 
