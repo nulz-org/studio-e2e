@@ -9,6 +9,7 @@ diagnostics, TCM CAN (``0x7E1``/``0x7E9``), and TCM K-Line KWP2000 (``0x18``/``0
 
 from __future__ import annotations
 
+import hashlib
 import struct
 from dataclasses import dataclass, field
 from typing import Any
@@ -47,6 +48,7 @@ from .virtual_hitachi_ramtune import (
     RAMTUNE_RESPONSE_OFFSET,
     VirtualHitachiRamTune,
 )
+from .virtual_hitachi_tcm_bl import TCM_KLINE_INIT_BAUDRATE, VirtualTcmBootloaderState
 from .virtual_hitachi_watch import (
     EXTRA_DIAG_MODULES,
     MODULE_ALIASES,
@@ -70,6 +72,7 @@ from .virtual_hitachi_watch import (
 from .vq_rom_fixture import (
     CODE_START,
     EMBEDDED_ROM_ID_START,
+    MPC555_BOOT_END,
     TAIL_MAGIC_FROM_END,
     VQ_CHECKSUM_LAYOUTS,
     build_tcm_mpc555_synthetic_rom,
@@ -301,11 +304,14 @@ class VirtualHitachiVqState:
     tcm_kline_allow_0x12: bool = True
     tcm_kline_sid14_levels: list[int] = field(default_factory=list)
     tcm_kline_pdu_log: list[str] = field(default_factory=list)
+    tcm_bl: VirtualTcmBootloaderState = field(default_factory=VirtualTcmBootloaderState)
     stats: dict[str, int] = field(default_factory=_new_stats)
 
 
 class VirtualHitachiVqCore:
     """Toolkit-free, stdlib-only simulator core for VQ ECM, chassis ECUs, and TCM."""
+
+    default_kline_baudrate: int = TCM_KLINE_INIT_BAUDRATE
 
     def __init__(self, *, cal_id: str = "JK08A", enable_10fa: bool = False) -> None:
         self._default_cal_id = cal_id.strip().upper()
@@ -663,6 +669,10 @@ class VirtualHitachiVqCore:
             resp = self._clear_dtcs(st.tcm_can_dtcs, pdu)
         return self._nrc(sid, 0x11) if resp is None else resp
 
+    def handle_kline_set_baudrate(self, baudrate: int) -> None:
+        """Update the simulated K-Line host UART baud rate for baud-mismatch enforcement."""
+        self.state.tcm_bl.host_baudrate = int(baudrate)
+
     def handle_kline_bytes(self, raw: bytes) -> bytes:
         """Decode one KWP2000 K-Line request for TCM ``0x18`` and return an encoded reply."""
         self.state.stats["kline_requests"] += 1
@@ -703,6 +713,7 @@ class VirtualHitachiVqCore:
             "reset_ram_pool": self._cmd_simulate_ecu_reset,
             "emit_stock_can_frames": self._cmd_emit_stock_can_frames,
             "read_flash_slice": self._cmd_read_flash_slice,
+            "read_tcm_flash_slice": self._cmd_read_tcm_flash_slice,
             "patch_flash_bytes": self._cmd_patch_flash_bytes,
             "set_bootloader_mode": self._cmd_set_bootloader_mode,
             "get_stats": lambda _m: {"ok": True, **self.snapshot()},
@@ -850,6 +861,17 @@ class VirtualHitachiVqCore:
             "data_hex": bytes(self.state.rom[addr : addr + size]).hex().upper(),
         }
 
+    def _cmd_read_tcm_flash_slice(self, msg: dict[str, Any]) -> dict[str, Any]:
+        addr, size = int(msg["addr"]), int(msg["size"])
+        if addr < 0 or size < 0 or addr + size > len(self.state.tcm_rom):
+            raise ValueError(f"TCM flash slice [0x{addr:X}, 0x{addr + size:X}) out of bounds")
+        return {
+            "ok": True,
+            "addr": addr,
+            "size": size,
+            "data_hex": bytes(self.state.tcm_rom[addr : addr + size]).hex().upper(),
+        }
+
     def _cmd_patch_flash_bytes(self, msg: dict[str, Any]) -> dict[str, Any]:
         return patch_flash_bytes(self.state.rom, msg, CODE_START)
 
@@ -897,6 +919,15 @@ class VirtualHitachiVqCore:
             "tcm_kline_dtc_count": len(st.tcm_kline_dtcs),
             "tcm_kline_sid14_levels": list(st.tcm_kline_sid14_levels),
             "tcm_kline_pdu_log": list(st.tcm_kline_pdu_log),
+            "tcm_in_bootloader": st.tcm_bl.in_bootloader,
+            "tcm_ecu_baudrate": st.tcm_bl.ecu_baudrate,
+            "tcm_host_baudrate": st.tcm_bl.host_baudrate,
+            "tcm_baud_history": list(st.tcm_bl.baud_history),
+            "tcm_erase_history": [list(item) for item in st.tcm_bl.erase_history],
+            "tcm_download_history": [list(item) for item in st.tcm_bl.download_history],
+            "tcm_flash_read_count": st.tcm_bl.flash_read_count,
+            "tcm_rom_sha256": hashlib.sha256(st.tcm_rom).hexdigest(),
+            "tcm_boot_sha256": hashlib.sha256(st.tcm_rom[:MPC555_BOOT_END]).hexdigest(),
             "module_dtc_counts": {name: len(mod.dtcs) for name, mod in self.modules.items()},
             "active_tests_count": len(st.active_tests),
             "work_support_count": len(st.work_support),

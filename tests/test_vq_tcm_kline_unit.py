@@ -17,12 +17,18 @@ from plugin_suites.vq.virtual_hitachi_tcm import (
     TCM_KLINE_DID_LAYOUT,
     TCM_LID_SUPPORT_BITMAPS,
 )
+from plugin_suites.vq.virtual_hitachi_tcm_bl import (
+    derive_tcm_key_level1,
+    derive_tcm_key_level2,
+    feistel_decrypt_tcm_bytes,
+)
 from plugin_suites.vq.virtual_hitachi_watch import decode_kwp_frame, encode_kwp_frame
 from plugin_suites.vq.vq_rom_fixture import (
     MPC555_BOOT_END,
     MPC555_INTERNAL_ID_ADDR,
     MPC555_ROM_SIZE,
     bosch_mpc555_region_sums,
+    bosch_mpc555_sum16,
     build_tcm_mpc555_synthetic_rom,
     recalculate_tcm_mpc555_checksums,
     verify_tcm_mpc555_checksums,
@@ -221,3 +227,110 @@ def test_tcm_mpc555_jk04c_jk04d_synthetic_rom_and_checksums() -> None:
     assert sums_c["bb_body"] == sums_d["bb_body"]
     assert sums_c["dac_full_64k"] == sums_d["dac_full_64k"]
     assert sums_c["non_bootloader"] != sums_d["non_bootloader"]
+
+
+def test_virtual_tcm_kline_bootloader_baud_security_erase_download_and_thermal() -> None:
+    server = VirtualHitachiServer(host="127.0.0.1", port=0, broadcast_hz=0.0, cal_id="JK08A")
+    server.start()
+    try:
+        with (
+            VirtualEcuControlClient(server.host, server.port) as ctrl,
+            VirtualEcuKlineLink(server.host, server.port) as kline,
+        ):
+            # StartCommunication in Application mode and handoff to resident bootloader (10 85).
+            assert _kline_xchg(kline, b"\x81") == b"\xc1\xe9\x8f"
+            assert _kline_xchg(kline, b"\x10\x85") == b"\x50\x85"
+            assert ctrl.get_stats()["tcm_in_bootloader"] is True
+
+            # Resident bootloader StartCommunication, SID 0x1A IDs, and SID 0x23 NRC 0x11.
+            assert _kline_xchg(kline, b"\x81") == b"\xc1\xdf\x8f"
+            assert _kline_xchg(kline, b"\x1a\x8a") == b"\x5a\x8aBB020209"
+            assert _kline_xchg(kline, b"\x1a\x8b") == b"\x5a\x8bBOSCH GS19 MPC555 CC_OFF"
+            assert _kline_xchg(kline, b"\x23\x06\x00\x80\x10") == b"\x7f\x23\x11"
+
+            # Forbidden 57600 (0x04) and 115200 (0x05) baud selectors rejected with NRC 0x31.
+            assert _kline_xchg(kline, b"\x10\x85\x04") == b"\x7f\x10\x31"
+            assert _kline_xchg(kline, b"\x10\x85\x05") == b"\x7f\x10\x31"
+
+            # Custom 4-byte 125000 bps selector switches ECU baud -> host mismatch goes silent.
+            assert _kline_xchg(kline, b"\x10\x85\x06\x01\xe8\x48") == b"\x50\x85\x06\x01\xe8\x48"
+            kline.write_bytes(
+                encode_kwp_frame(
+                    b"\x3e",
+                    target=TCM_KLINE_TARGET_ADDR,
+                    source=TCM_KLINE_SOURCE_ADDR,
+                )
+            )
+            assert kline.read_bytes(64) == b""
+
+            # Forwarding host baudrate to 125000 restores K-Line communication.
+            assert kline.set_baudrate(125_000) == 125_000
+            assert _kline_xchg(kline, b"\x3e") == b"\x7e"
+            # A separate K-Line client defaults to core.default_kline_baudrate (10400 bps)
+            # and does not inherit the first client's 125000 bps rate.
+            with VirtualEcuKlineLink(server.host, server.port) as fresh_kline:
+                fresh_kline.write_bytes(
+                    encode_kwp_frame(
+                        b"\x3e",
+                        target=TCM_KLINE_TARGET_ADDR,
+                        source=TCM_KLINE_SOURCE_ADDR,
+                    )
+                )
+                assert fresh_kline.read_bytes(64) == b""
+            assert _kline_xchg(kline, b"\x3e") == b"\x7e"
+            with pytest.raises(ValueError, match="positive"):
+                kline.set_baudrate(0)
+            with pytest.raises(TypeError, match="positive integer"):
+                kline.set_baudrate(True)
+
+            # SecurityAccess Level 1 (27 09/0A) and Level 2 (27 01/02) LFSR unlock.
+            seed1_resp = _kline_xchg(kline, b"\x27\x09")
+            assert seed1_resp[:2] == b"\x67\x09" and len(seed1_resp) == 6
+            key1 = derive_tcm_key_level1(seed1_resp[2:6])
+            assert _kline_xchg(kline, b"\x27\x0a" + key1) == b"\x67\x0a\x34"
+
+            seed2_resp = _kline_xchg(kline, b"\x27\x01")
+            assert seed2_resp[:2] == b"\x67\x01" and len(seed2_resp) == 6
+            key2 = derive_tcm_key_level2(seed2_resp[2:6])
+            assert _kline_xchg(kline, b"\x27\x02" + key2) == b"\x67\x02\x34"
+
+            # Erase rejects protected bootloader [0x000000..0x00FFFF] with NRC 0x33.
+            assert _kline_xchg(kline, b"\x31\x02\x00\x00\x00\x00\xff\xff") == b"\x7f\x31\x33"
+
+            # Erase DAC [0x060000..0x06FFFF] -> verify commit sentinel erased -> SID 0x34/36/37.
+            assert _kline_xchg(kline, b"\x31\x02\x06\x00\x00\x06\xff\xff") == b"\x71\x02"
+            assert _kline_xchg(kline, b"\x33\x02") == b"\x73\x02"
+            assert (
+                ctrl.command("read_tcm_flash_slice", addr=0x060000, size=16)["data_hex"]
+                == "FF" * 16
+            )
+
+            # Download 8 B with Feistel fmt=0x02 at 0x060080 and verify via sum16 (31 01 / 33 01).
+            cipher8 = bytes.fromhex("1122334455667788")
+            plain8 = feistel_decrypt_tcm_bytes(cipher8)
+            assert _kline_xchg(kline, b"\x34\x06\x00\x80\x02\x00\x00\x08") == b"\x74\xff"
+            assert _kline_xchg(kline, b"\x36" + cipher8) == b"\x76"
+            assert _kline_xchg(kline, b"\x37") == b"\x77"
+            assert (
+                ctrl.command("read_tcm_flash_slice", addr=0x060080, size=8)["data_hex"]
+                == plain8.hex().upper()
+            )
+            expected_sum = bosch_mpc555_sum16(plain8, 0, 7)
+            sum_req = b"\x31\x01\x06\x00\x80\x06\x00\x87" + struct.pack(">H", expected_sum)
+            assert _kline_xchg(kline, sum_req) == b"\x71\x01"
+            assert _kline_xchg(kline, b"\x33\x01") == b"\x73\x01"
+            bad_sum_req = b"\x31\x01\x06\x00\x80\x06\x00\x87" + struct.pack(">H", expected_sum ^ 1)
+            assert _kline_xchg(kline, bad_sum_req) == b"\x71\x01"
+            assert _kline_xchg(kline, b"\x33\x01") == b"\x7f\x33\xfa"
+
+            # ECUReset (11 01) with erased DAC commit sentinel stays in resident BL at 10400 bps.
+            assert _kline_xchg(kline, b"\x11\x01") == b"\x51"
+            assert kline.set_baudrate(10_400) == 10_400
+            assert ctrl.get_stats()["tcm_in_bootloader"] is True
+
+            # Thermal cutoff >= 80.1 degC rejects BL 10 85 with NRC 0x22.
+            ctrl.command("set_tcm_kline_state", pcb_temp_c=85.0)
+            assert _kline_xchg(kline, b"\x81") == b"\xc1\xdf\x8f"
+            assert _kline_xchg(kline, b"\x10\x85") == b"\x7f\x10\x22"
+    finally:
+        server.stop()

@@ -326,6 +326,25 @@ class VirtualEcuKlineLink:
         del self._rx[:n]
         return chunk
 
+    def set_baudrate(self, baudrate: int) -> int:
+        if isinstance(baudrate, bool):
+            raise TypeError("baudrate must be a positive integer")
+        baud = int(baudrate)
+        if baud <= 0:
+            raise ValueError(f"baudrate must be positive, got {baud}")
+        self._link.send({"type": "kline_set_baudrate", "baudrate": baud})
+        resp = self._link.recv_json(timeout_s=self._timeout_s)
+        if resp is None:
+            raise TimeoutError("VirtualECU kline_set_baudrate timed out")
+        if resp.get("type") == "error":
+            raise OSError(str(resp.get("error", "kline_set_baudrate error")))
+        if resp.get("type") != "kline_baudrate":
+            raise OSError(f"unexpected kline_set_baudrate response: {resp.get('type')!r}")
+        raw_baud = resp.get("baudrate", baud)
+        if isinstance(raw_baud, bool) or not isinstance(raw_baud, int) or raw_baud <= 0:
+            raise OSError(f"invalid kline_baudrate payload: {raw_baud!r}")
+        return raw_baud
+
     def flush(self) -> None:
         self._rx.clear()
 
