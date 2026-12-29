@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from harness.bridge_client import BridgeError
+from suites._search_helpers import commit_dock_search
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1044,8 +1045,7 @@ def test_same_rom_compare_axis_only_bitwise_and_tree_copy_from_compare(
 
         # Copy Table From Compare ROM via tree context menu (works for file-based compare too).
         _ensure_rom_tree_visible(client)
-        client.set_text({"ui_id": "dock.rom_tree.search"}, "Rev Limit")
-        client.process_events(rounds=3)
+        commit_dock_search(client, {"ui_id": "dock.rom_tree.search"}, "Rev Limit")
         client.select_list_item(
             {"ui_id": "dock.rom_tree.tree"},
             text_contains="Rev Limit",

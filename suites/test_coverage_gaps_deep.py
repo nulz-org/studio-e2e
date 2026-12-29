@@ -458,11 +458,13 @@ class _PostHogCaptureServer:
 
 
 def _trigger_ecu_tools_ltv_action(session: StudioSession) -> None:
-    # Rely on default index 0 (BUILTIN_OBD2_TARGET) so the on-demand worker emits
-    # ecu_tools_action (outcome="failed") until nulz-org/studio#112 tracks read-only LTV.
     client = session.client
     client.trigger_action(ui_id="menu.tools.ecu_tools", async_dispatch=True)
     client.wait_for_modal(ui_id="dialog.ecu_tools")
+    client.select_combo(
+        {"ui_id": "dialog.ecu_tools.session"},
+        text="Live / Replay Telemetry Model (read-only LTV)",
+    )
     client.click_tab({"ui_id": "dialog.ecu_tools.tabs"}, text="Learning Table Values")
     client.click({"ui_id": "dialog.ecu_tools.ltv_btn"})
 
@@ -478,7 +480,7 @@ def _trigger_ecu_tools_ltv_action(session: StudioSession) -> None:
     _wait_until(
         _ltv_finished,
         timeout=10.0,
-        description="EcuToolsDialog LTV refresh completed",
+        description="EcuToolsDialog read-only LTV refresh completed",
     )
     client.dialog_action("reject")
     client.wait_for_no_modal()
@@ -555,6 +557,14 @@ def test_posthog_analytics_capture_scrubbing_crash_log_and_advanced_opt_out(
         )
         phase1_events = capture.snapshot_events()
         assert not crash_log_1.exists()
+
+        ecu_tools_events = [ev for ev in phase1_events if ev.get("event") == "ecu_tools_action"]
+        assert any(
+            isinstance(ev.get("properties"), dict)
+            and ev["properties"].get("action") == "read_ltv"
+            and ev["properties"].get("outcome") == "ok"
+            for ev in ecu_tools_events
+        ), f"Expected read-only LTV ecu_tools_action outcome='ok', got {ecu_tools_events!r}"
 
         exc_props = next(ev for ev in phase1_events if ev.get("event") == "$exception").get(
             "properties", {}

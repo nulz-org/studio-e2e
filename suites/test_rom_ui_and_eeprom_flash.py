@@ -23,6 +23,7 @@ from lab.virtual_ecu.rom_fixture import (
     build_synthetic_rom_image,
     compute_sum16_be,
 )
+from suites._search_helpers import commit_dock_search
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -261,7 +262,7 @@ def test_rom_ui_tree_canvas_axis_props_diff_defs_compare_and_help(
         client.wait_for({"ui_id": "dock.rom_tree"})
 
         # Search in ROM calibration tree, then clear search.
-        client.set_text({"ui_id": "dock.rom_tree.search"}, "Primary Fuel")
+        commit_dock_search(client, {"ui_id": "dock.rom_tree.search"}, "Primary Fuel")
         client.select_list_item(
             {"ui_id": "dock.rom_tree.tree"},
             text_contains="Primary Fuel Map",
@@ -271,7 +272,7 @@ def test_rom_ui_tree_canvas_axis_props_diff_defs_compare_and_help(
         client.wait_for({"ui_id": "rom3d.table_canvas"})
 
         _ensure_rom_tree_visible(client)
-        client.set_text({"ui_id": "dock.rom_tree.search"}, "")
+        commit_dock_search(client, {"ui_id": "dock.rom_tree.search"}, "")
         client.select_list_item(
             {"ui_id": "dock.rom_tree.tree"},
             text_contains="Target Boost",

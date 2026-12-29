@@ -29,6 +29,7 @@ from lab.virtual_ecu.rom_fixture import (
     build_synthetic_rom_image,
     compute_sum16_be,
 )
+from suites._search_helpers import commit_dock_search
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1023,8 +1024,7 @@ def test_rom_tree_advanced_multi_rom_pin_and_mirror_resync(
         )
 
         # Tree context menu: filter so Rev Limit sits predictably as child row 1 under Limiters.
-        client.set_text({"ui_id": "dock.rom_tree.search"}, "Rev Limit")
-        client.process_events(rounds=3)
+        commit_dock_search(client, {"ui_id": "dock.rom_tree.search"}, "Rev Limit")
         client.select_list_item(
             {"ui_id": "dock.rom_tree.tree"},
             text_contains="Rev Limit",
@@ -1066,7 +1066,7 @@ def test_rom_tree_advanced_multi_rom_pin_and_mirror_resync(
         _open_rev_tree_menu()
         client.trigger_action(text="Revert Table to Stock")
         _wait_table_cell(mcp, "rev_limit", 6800.0, tol=1.0, description="tree revert restored 6800")
-        client.set_text({"ui_id": "dock.rom_tree.search"}, "")
+        commit_dock_search(client, {"ui_id": "dock.rom_tree.search"}, "")
 
         # Pin rom_tree dock.
         client.click({"ui_id": "dock.panel.left.pin"})
