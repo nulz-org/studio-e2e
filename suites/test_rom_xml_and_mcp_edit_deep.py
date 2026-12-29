@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import struct
+import subprocess
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -507,3 +509,172 @@ def test_mcp_edit_rom_cells_all_operations_and_error_guards(
         axis="y",
         updates=[{"index": 0, "value": 5}],
     )
+
+
+# ---------------------------------------------------------------------------
+# 3. Subaru 32-bit Denso Checksum Fix synthesis & exclusion (studio#108)
+# ---------------------------------------------------------------------------
+
+
+def _build_subaru_512k_checksum_fix_rom_and_xml(tmp_path: Path) -> tuple[Path, Path, int, int]:
+    """Build a 512 KiB Subaru 32-bit Denso ROM + RomRaider XML using Checksum Fix switch."""
+    rom_size = 0x80000
+    internal_id = b"A2WC522N"
+    internal_id_addr = 0x2004
+    table_addr = 0x7FB80
+    rev_limit_addr = 0x2200
+    region_start, region_end_incl = 0x2000, 0x23FF
+    subaru_magic = 0x5AA5A55A
+
+    buf = bytearray(rom_size)
+    buf[internal_id_addr : internal_id_addr + len(internal_id)] = internal_id
+    struct.pack_into(">H", buf, rev_limit_addr, 6800)
+
+    # Compute valid 32-bit Denso checksum for [region_start..region_end_incl].
+    word_sum = 0
+    for off in range(region_start, region_end_incl + 1, 4):
+        word_sum = (word_sum + struct.unpack_from(">I", buf, off)[0]) & 0xFFFFFFFF
+    stored_cs = (subaru_magic - word_sum) & 0xFFFFFFFF
+
+    # 2 descriptor entries (24 bytes): 1 active region + 1 terminator.
+    struct.pack_into(">III", buf, table_addr, region_start, region_end_incl, stored_cs)
+    struct.pack_into(">III", buf, table_addr + 12, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF)
+
+    rom_path = tmp_path / "subaru_512k_csfix.bin"
+    rom_path.write_bytes(bytes(buf))
+
+    state_hex = " ".join(["00"] * 24)
+    xml_path = tmp_path / "subaru_512k_csfix.xml"
+    xml_path.write_text(
+        f"""<?xml version="1.0" encoding="UTF-8"?>
+<roms>
+  <rom>
+    <romid>
+      <xmlid>SUB32BASE</xmlid>
+      <make>Subaru</make>
+      <memmodel>SH7055</memmodel>
+      <filesize>512kb</filesize>
+    </romid>
+    <table type="Switch" name="Checksum Fix" category="Checksum Fix" sizey="1">
+      <state name="enabled" data="{state_hex}" />
+      <state name="disabled" data="{state_hex}" />
+    </table>
+    <table type="1D" name="Rev Limit" category="Fuel" storagetype="uint16">
+      <scaling units="RPM" expression="x" to_byte="x" format="0" />
+    </table>
+  </rom>
+  <rom base="SUB32BASE">
+    <romid>
+      <xmlid>A2WC522N</xmlid>
+      <internalidaddress>0x{internal_id_addr:X}</internalidaddress>
+      <internalidstring>A2WC522N</internalidstring>
+      <ecuid>A2WC522N</ecuid>
+    </romid>
+    <table name="Checksum Fix" storageaddress="0x{table_addr:X}" />
+    <table name="Rev Limit" storageaddress="0x{rev_limit_addr:X}" />
+  </rom>
+</roms>
+""",
+        encoding="utf-8",
+    )
+    return rom_path, xml_path, table_addr, rev_limit_addr
+
+
+def test_subaru_32bit_checksum_fix_synthesis_exclusion_and_offsets(
+    studio_launcher: Callable[..., StudioSession],
+    studio_dir: Path,
+    studio_python: Path,
+    studio_bin: Path | None,
+    tmp_path: Path,
+) -> None:
+    """Verify Subaru Checksum Fix synthesis, Switch exclusion, recalc on export, and offsets."""
+    rom_path, xml_path, table_addr, rev_limit_addr = _build_subaru_512k_checksum_fix_rom_and_xml(
+        tmp_path
+    )
+    export_path = tmp_path / "subaru_512k_exported.bin"
+
+    session = studio_launcher(
+        demo=False,
+        no_auto_connect=True,
+        extra_enabled_plugins=("subaru",),
+    )
+    mcp = session.mcp_http()
+    mcp.initialize()
+
+    try:
+        _parse_tool_payload(
+            mcp.call_tool(
+                "open_rom_session",
+                {"action": "open", "path": str(rom_path), "defs_path": str(xml_path)},
+            )
+        )
+        info = _parse_tool_payload(mcp.call_tool("get_rom_info"))
+        assert info["loaded"] is True
+        assert info["xmlid"] == "A2WC522N"
+
+        tables_payload = _parse_tool_payload(mcp.call_tool("list_rom_tables"))
+        table_names = [str(item["name"]) for item in tables_payload["tables"]]
+        assert "Rev Limit" in table_names
+        assert "Checksum Fix" not in table_names
+
+        assert info["checksum_provider"]["id"] == "subaru-32bit-denso"
+        assert info["checksums"]["all_ok"] is True
+
+        rev_tbl = next(t for t in tables_payload["tables"] if t["name"] == "Rev Limit")
+        _parse_tool_payload(
+            mcp.call_tool(
+                "edit_rom_cells",
+                {
+                    "table_id": str(rev_tbl["id"]),
+                    "op": "set_cells",
+                    "expected_revision": int(info["revision"]),
+                    "rationale": "E2E Subaru 32-bit checksum recalculation test",
+                    "updates": [{"row": 0, "col": 0, "value": 7100}],
+                },
+            )
+        )
+        _parse_tool_payload(
+            mcp.call_tool("export_rom_bin", {"output_path": str(export_path), "overwrite": True})
+        )
+        exported = export_path.read_bytes()
+        assert struct.unpack_from(">H", exported, rev_limit_addr)[0] == 7100
+        word_sum = 0
+        for off in range(0x2000, 0x2400, 4):
+            word_sum = (word_sum + struct.unpack_from(">I", exported, off)[0]) & 0xFFFFFFFF
+        stored_cs = struct.unpack_from(">I", exported, table_addr + 8)[0]
+        assert ((word_sum + stored_cs) & 0xFFFFFFFF) == 0x5AA5A55A
+    finally:
+        _dismiss_active_modal_if_any(session)
+
+    if studio_bin is None:
+        script = f"""
+import json
+from pathlib import Path
+from nulz.plugins.builtins import create_plugin_host
+from nulz.rom import RomSession
+from nulz.rom.romraider_xml import parse_romraider_xml
+
+pack = parse_romraider_xml(Path({str(xml_path)!r}).read_text(encoding="utf-8"))
+rdef = pack.by_id("A2WC522N")
+assert rdef is not None
+host = create_plugin_host(include_entry_points=False, enabled_ids=("subaru",))
+sess = RomSession(rdef, Path({str(rom_path)!r}).read_bytes(), checksum_registry=host.checksums)
+offs = sorted(sess.checksum_offsets())
+print(json.dumps({{"min": offs[0], "max": offs[-1], "count": len(offs)}}))
+"""
+        env = dict(os.environ)
+        parts = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+        env["PYTHONPATH"] = os.pathsep.join([str(studio_dir), *parts])
+        proc = subprocess.run(
+            [str(studio_python), "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+        cs_offs = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert cs_offs["min"] == table_addr
+        assert cs_offs["max"] == table_addr + 23
+        assert cs_offs["count"] == 24

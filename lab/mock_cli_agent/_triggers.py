@@ -22,6 +22,7 @@ TRACE_LOG_ENV = "NULZ_E2E_MOCK_CLI_LOG"
 DASHBOARD_MCP_NAME = "nulz"
 QUESTION_TRIGGER = "E2E_ASK_QUESTION"
 QUESTION_MULTI_TRIGGER = "E2E_ASK_QUESTION_MULTI"
+QUESTION_LONG_TRIGGER = "E2E_ASK_QUESTION_LONG"
 PERMISSION_TRIGGER = "E2E_TOOL_PERMISSION"
 CODEX_PERMISSION_TRIGGER = "E2E_CODEX_PERMISSION"
 CAN_TX_DANGEROUS_TRIGGER = "E2E_CAN_TX_DANGEROUS"
@@ -35,6 +36,7 @@ ECHO_AGREEMENTS_TRIGGER = "E2E_ECHO_AGREEMENTS"
 SLOW_TURN_TRIGGER = "E2E_SLOW_TURN"
 QUESTION_SINGLE_RE = re.compile(r"\bE2E_ASK_QUESTION\b")
 QUESTION_MULTI_RE = re.compile(r"\bE2E_ASK_QUESTION_MULTI\b")
+QUESTION_LONG_RE = re.compile(r"\bE2E_ASK_QUESTION_LONG\b")
 _SLOW_TURN_RE = re.compile(r"\bE2E_SLOW_TURN(?:=([0-9]+(?:\.[0-9]+)?))?\b")
 _ATTACHMENT_ID_RE = re.compile(r"\batt[-_][A-Za-z0-9]+\b")
 _AUTO_TITLE_MARKERS = (
@@ -64,6 +66,52 @@ MULTI_QUESTION_SPEC: dict[str, Any] = {
                 {"label": "RPM", "description": "Engine speed"},
                 {"label": "AFR", "description": "Air-fuel ratio"},
                 {"label": "Boost", "description": "Manifold pressure"},
+            ],
+        }
+    ],
+}
+LONG_QUESTION_SPEC: dict[str, Any] = {
+    "title": "Long Wrapped Calibration Review",
+    "questions": [
+        {
+            "header": "strategy",
+            "question": (
+                "Which closed-loop fueling, knock-retard recovery, and boost-target "
+                "compensation strategy should be applied across high-load transitional "
+                "cells when intake air temperatures exceed 45 C on 98 RON fuel?"
+            ),
+            "allow_custom": True,
+            "options": [
+                {
+                    "label": "Conservative Safety Margin",
+                    "description": (
+                        "Retain richer open-loop fueling targets and pull 2.0 degrees of "
+                        "advance above 1.2 bar manifold relative pressure whenever knock "
+                        "correction drops below zero during consecutive pulls."
+                    ),
+                },
+                {
+                    "label": "Balanced Street Calibration",
+                    "description": (
+                        "Smooth primary ignition advance across mid-range load columns "
+                        "while keeping closed-loop short-term fuel trims tightly bounded "
+                        "within +/-3% under steady cruise and transient tip-in."
+                    ),
+                },
+                {
+                    "label": "Track Thermal Guard",
+                    "description": (
+                        "Add progressive coolant and intake-air temperature compensations "
+                        "that taper wastegate duty cycle smoothly after sustained laps."
+                    ),
+                },
+                {
+                    "label": "Diagnostics Logging Only",
+                    "description": (
+                        "Leave all ROM calibration maps unchanged and capture another high-"
+                        "resolution telemetry pass across all load and RPM breakpoints."
+                    ),
+                },
             ],
         }
     ],
@@ -254,16 +302,18 @@ def run_question_trigger(
     call_tool: Callable[..., tuple[dict[str, Any] | None, str]],
 ) -> str:
     user_text = user_prompt_text(prompt)
+    is_long = QUESTION_LONG_RE.search(user_text) is not None
     is_multi = QUESTION_MULTI_RE.search(user_text) is not None
     is_single = QUESTION_SINGLE_RE.search(user_text) is not None
     if (
-        not (is_multi or is_single)
+        not (is_long or is_multi or is_single)
         or is_auto_title_prompt(prompt, mcp_url=mcp_url)
         or not mcp_url
         or not bearer_token
     ):
         return ""
-    args = dict(MULTI_QUESTION_SPEC if is_multi else QUESTION_SPEC)
+    spec = LONG_QUESTION_SPEC if is_long else (MULTI_QUESTION_SPEC if is_multi else QUESTION_SPEC)
+    args = dict(spec)
     resp, err = call_tool("ask_user_question", args, timeout_s=60.0)
     if resp is None:
         return json.dumps({"error": err}, separators=(",", ":"))

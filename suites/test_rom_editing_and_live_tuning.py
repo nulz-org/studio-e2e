@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import math
 import struct
+import sys
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -25,7 +27,6 @@ from lab.virtual_ecu.rom_fixture import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
 
     from harness.app_launcher import StudioSession
 
@@ -265,6 +266,251 @@ def test_native_json_rom_editing_mirrors_checksums_undo_redo_and_export(
         )
         computed_sum16 = compute_sum16_be(exported, 0x0000, SYNTH_CHECKSUM_FIELD_ADDR)
         assert stored_sum16 == computed_sum16
+    finally:
+        _dismiss_active_modal_if_any(session)
+
+
+def test_rom_save_as_switches_session_export_copy_detached_and_path_collision(
+    studio_launcher: Callable[..., StudioSession],
+    tmp_path: Path,
+) -> None:
+    """Verify dock Save As session switching, detached Export Copy, and path collision modal."""
+    rom_a_path = tmp_path / "rom_a.bin"
+    rom_b_path = tmp_path / "rom_b.bin"
+    rom_copy_path = tmp_path / "rom_copy.bin"
+    rom_c_path = tmp_path / "rom_c.bin"
+
+    orig_bytes = build_synthetic_rom_image()
+    rom_a_path.write_bytes(orig_bytes)
+
+    # Distinct stock bytes in rom_c so collision overwrite vs cancel is verifiable on disk.
+    rom_c_buf = bytearray(orig_bytes)
+    struct.pack_into(">H", rom_c_buf, FUEL_MAIN_ADDR, 1111)
+    struct.pack_into(">H", rom_c_buf, FUEL_MAIN_MIRROR_ADDR, 1111)
+    cs_c = compute_sum16_be(rom_c_buf, 0x0000, SYNTH_CHECKSUM_FIELD_ADDR)
+    struct.pack_into(">H", rom_c_buf, SYNTH_CHECKSUM_FIELD_ADDR, cs_c)
+    rom_c_orig = bytes(rom_c_buf)
+    rom_c_path.write_bytes(rom_c_orig)
+
+    session = studio_launcher(
+        demo=False,
+        no_auto_connect=True,
+        extra_plugin_dirs=(_ECU_PACK_DIR,),
+        extra_enabled_plugins=(_ECU_PACK_ID,),
+    )
+    client = session.client
+    mcp = session.mcp_http()
+    mcp.initialize()
+
+    try:
+        _open_file_via_menu(
+            session,
+            "menu.rom.open",
+            rom_a_path,
+            toast_substring=f"Loaded ROM {SYNTH_ROM_ID}",
+        )
+        client.wait_for({"ui_id": "dock.rom_tree"})
+        export_btn_info = client.get_widget_info({"ui_id": "dock.rom_tree.export_btn"})
+        assert export_btn_info.get("text") == "Save As"
+
+        initial_cell = float(
+            _parse_tool_payload(mcp.call_tool("read_rom_table", {"table_id": "fuel_main"}))[
+                "values"
+            ][0][0]
+        )
+        edited_val = round(initial_cell + 0.5, 2)
+        rev0 = int(_parse_tool_payload(mcp.call_tool("get_rom_info"))["revision"])
+        _parse_tool_payload(
+            mcp.call_tool(
+                "edit_rom_cells",
+                {
+                    "table_id": "fuel_main",
+                    "op": "set_cells",
+                    "expected_revision": rev0,
+                    "rationale": "E2E Save As session switch check",
+                    "updates": [{"row": 0, "col": 0, "value": edited_val}],
+                },
+            )
+        )
+
+        def _assert_saved_rom_bytes(path: Path, expected_cell: float) -> bytes:
+            raw = path.read_bytes()
+            assert len(raw) == SYNTH_ROM_SIZE
+            expected_bytes = struct.pack(">H", round(expected_cell * 100))
+            assert raw[FUEL_MAIN_ADDR : FUEL_MAIN_ADDR + 2] == expected_bytes
+            assert raw[FUEL_MAIN_MIRROR_ADDR : FUEL_MAIN_MIRROR_ADDR + 2] == expected_bytes
+            assert int.from_bytes(
+                raw[SYNTH_CHECKSUM_FIELD_ADDR : SYNTH_CHECKSUM_FIELD_ADDR + 2], "big"
+            ) == compute_sum16_be(raw, 0x0000, SYNTH_CHECKSUM_FIELD_ADDR)
+            return raw
+
+        # 1. Dock Save As writes rom_b.bin, clears dirty state, and switches session in place.
+        client.click({"ui_id": "dock.rom_tree.export_btn"}, async_dispatch=True)
+        save_modal = client.wait_for_modal(class_name="QFileDialog")
+        assert save_modal.get("title") == "Save ROM As (.bin)"
+        client.dialog_action("set_file", file_path=rom_b_path, accept=True)
+        client.wait_for_no_modal()
+        _wait_for_toast(session, f"Saved verified ROM · {rom_b_path.name}")
+        _wait_until(rom_b_path.is_file, description="rom_b.bin written by Save As")
+
+        info_after_save_as = _parse_tool_payload(mcp.call_tool("get_rom_info"))
+        assert Path(str(info_after_save_as["source_path"])).resolve() == rom_b_path.resolve()
+        assert info_after_save_as.get("is_dirty") is False
+        assert rom_a_path.read_bytes() == orig_bytes
+        saved_b = _assert_saved_rom_bytes(rom_b_path, edited_val)
+
+        # Undo history and stock baseline remain intact after Save As.
+        client.trigger_action(ui_id="menu.rom.undo")
+        _wait_until(
+            lambda: math.isclose(
+                float(
+                    _parse_tool_payload(mcp.call_tool("read_rom_table", {"table_id": "fuel_main"}))[
+                        "values"
+                    ][0][0]
+                ),
+                initial_cell,
+                abs_tol=1e-4,
+            ),
+            description="undo restores stock baseline after Save As",
+        )
+        client.trigger_action(ui_id="menu.rom.redo")
+        _wait_until(
+            lambda: math.isclose(
+                float(
+                    _parse_tool_payload(mcp.call_tool("read_rom_table", {"table_id": "fuel_main"}))[
+                        "values"
+                    ][0][0]
+                ),
+                edited_val,
+                abs_tol=1e-4,
+            ),
+            description="redo restores edited cell after Save As",
+        )
+
+        # 2. Apply a new dirty edit, then Export Copy (.bin)... writes detached copy,
+        # preserves dirty state and active session path, and leaves rom_b.bin untouched.
+        copy_val = round(edited_val + 0.5, 2)
+        rev_before_copy = int(_parse_tool_payload(mcp.call_tool("get_rom_info"))["revision"])
+        _parse_tool_payload(
+            mcp.call_tool(
+                "edit_rom_cells",
+                {
+                    "table_id": "fuel_main",
+                    "op": "set_cells",
+                    "expected_revision": rev_before_copy,
+                    "rationale": "E2E Export Copy dirty-state check",
+                    "updates": [{"row": 0, "col": 0, "value": copy_val}],
+                },
+            )
+        )
+        assert _parse_tool_payload(mcp.call_tool("get_rom_info")).get("is_dirty") is True
+
+        client.trigger_action(ui_id="menu.rom.export", async_dispatch=True)
+        export_modal = client.wait_for_modal(class_name="QFileDialog")
+        assert export_modal.get("title") == "Export ROM Copy (.bin)"
+        client.dialog_action("set_file", file_path=rom_copy_path, accept=True)
+        client.wait_for_no_modal()
+        _wait_for_toast(session, "Exported verified ROM")
+        _wait_until(rom_copy_path.is_file, description="rom_copy.bin written by Export Copy")
+
+        info_after_export = _parse_tool_payload(mcp.call_tool("get_rom_info"))
+        assert Path(str(info_after_export["source_path"])).resolve() == rom_b_path.resolve()
+        assert info_after_export.get("is_dirty") is True
+        _assert_saved_rom_bytes(rom_copy_path, copy_val)
+        assert rom_b_path.read_bytes() == saved_b
+
+        # 3. Open rom_c.bin as second session and compare against it -> collision modal on Save As.
+        _open_file_via_menu(
+            session,
+            "menu.rom.open",
+            rom_c_path,
+            toast_substring=f"Loaded ROM {SYNTH_ROM_ID}",
+        )
+        _wait_until(
+            lambda: client.get_widget_info({"ui_id": "dock.rom_tree.rom_selector"})["count"] == 2,
+            description="two ROM sessions open before Save As collision",
+        )
+        client.select_combo({"ui_id": "dock.rom_tree.rom_selector"}, index=0)
+        _wait_until(
+            lambda: (
+                Path(
+                    str(_parse_tool_payload(mcp.call_tool("get_rom_info"))["source_path"])
+                ).resolve()
+                == rom_b_path.resolve()
+            ),
+            description="switched active session back to rom_b.bin",
+        )
+        client.trigger_action(ui_id="menu.rom.compare_open", async_dispatch=True)
+        client.wait_for_modal(class_name="QInputDialog")
+        client.dialog_action("accept")
+        client.wait_for_no_modal()
+        _wait_until(
+            lambda: (
+                _parse_tool_payload(mcp.call_tool("get_rom_info")).get("compare_loaded") is True
+            ),
+            description="Compare Against Open ROM active before collision Save As",
+        )
+
+        def _save_as_onto_existing_to_collision(target_path: Path) -> dict[str, Any]:
+            client.click({"ui_id": "dock.rom_tree.export_btn"}, async_dispatch=True)
+            client.wait_for_modal(class_name="QFileDialog")
+            client.dialog_action(
+                "set_file", file_path=target_path, accept=True, async_dispatch=True
+            )
+            msg_box = client.wait_for_modal(class_name="QMessageBox")
+            # Non-native QFileDialog first prompts for file overwrite ("Yes"/"No") before
+            # RomWorkbenchPlugin opens the "Target ROM Already Open" collision dialog.
+            dlg_info = client.dialog_action("info")
+            btn_labels = {
+                str(b.get("text", "")).replace("&", "").strip().lower()
+                for b in dlg_info.get("buttons", [])
+            }
+            if "yes" in btn_labels and not any("overwrite" in lbl for lbl in btn_labels):
+                client.dialog_action("button", button="Yes")
+                client.wait_for_state(
+                    lambda s: (
+                        isinstance(s.get("active_modal"), dict)
+                        and s["active_modal"].get("class") == "QMessageBox"
+                        and "already open" in str(s["active_modal"].get("text", "")).lower()
+                    ),
+                    timeout=10.0,
+                    description=(
+                        "Target ROM Already Open collision dialog after file overwrite confirm"
+                    ),
+                )
+                msg_box = dict(client.get_state()["active_modal"])
+            assert "already open" in str(msg_box.get("text", "")).lower()
+            if sys.platform != "darwin":
+                assert msg_box.get("title") == "Target ROM Already Open"
+            return msg_box
+
+        # 3a. Cancel collision preserves both sessions, compare link, and rom_c.bin on disk.
+        _save_as_onto_existing_to_collision(rom_c_path)
+        client.dialog_action("button", button="Cancel")
+        client.wait_for_no_modal()
+
+        assert client.get_widget_info({"ui_id": "dock.rom_tree.rom_selector"})["count"] == 2
+        info_after_cancel = _parse_tool_payload(mcp.call_tool("get_rom_info"))
+        assert Path(str(info_after_cancel["source_path"])).resolve() == rom_b_path.resolve()
+        assert info_after_cancel.get("compare_loaded") is True
+        assert rom_c_path.read_bytes() == rom_c_orig
+
+        # 3b. Overwrite and Close Other closes conflicting session, clears compare, and switches.
+        _save_as_onto_existing_to_collision(rom_c_path)
+        client.dialog_action("button", button="Overwrite and Close Other")
+        client.wait_for_no_modal()
+        _wait_for_toast(session, f"Saved verified ROM · {rom_c_path.name}")
+
+        _wait_until(
+            lambda: client.get_widget_info({"ui_id": "dock.rom_tree.rom_selector"})["count"] == 1,
+            description="conflicting ROM session closed after collision overwrite",
+        )
+        info_after_overwrite = _parse_tool_payload(mcp.call_tool("get_rom_info"))
+        assert Path(str(info_after_overwrite["source_path"])).resolve() == rom_c_path.resolve()
+        assert info_after_overwrite.get("compare_loaded") is False
+        assert info_after_overwrite.get("is_dirty") is False
+        _assert_saved_rom_bytes(rom_c_path, copy_val)
+        assert rom_b_path.read_bytes() == saved_b
     finally:
         _dismiss_active_modal_if_any(session)
 

@@ -12,6 +12,7 @@ from PIL import Image
 
 from harness.app_launcher import REPO_ROOT
 from lab.virtual_ecu.rom_fixture import build_synthetic_rom_image
+from suites._search_helpers import commit_dock_search
 from visual.comparator import analyze_render_sanity
 from visual.scenes import VISUAL_SEEK_TIME_S, build_deterministic_replay_csv
 
@@ -1076,8 +1077,7 @@ def test_docks_footer_replay_bar_and_audio_notifier(
             lambda s: bool(s["dock_states"]["channels"]["visible"]),
             description="channels overlay opened",
         )
-        client.set_text({"ui_id": "dock.channels.search"}, "engine_rpm")
-        client.process_events(rounds=2)
+        commit_dock_search(client, {"ui_id": "dock.channels.search"}, "engine_rpm")
 
         before_widgets = set(client.get_state()["widget_ids"])
         client.select_list_item(

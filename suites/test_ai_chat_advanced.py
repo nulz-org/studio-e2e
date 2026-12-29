@@ -274,6 +274,129 @@ def test_question_card_select_and_submit(
     _wait_for_feed_marker(session, "Option Beta")
 
 
+def test_question_card_long_wrapped_text_no_clipping_or_footer_overlap(
+    studio_launcher: Callable[..., StudioSession],
+    tmp_path: Path,
+) -> None:
+    """Verify QuestionCard wraps long prompt/options without clipping or footer overlap."""
+    session, cli_log_path = _launch_agent_session(studio_launcher, tmp_path, engine="claude")
+    client = session.client
+    client.set_window_size(1100, 720)
+    _open_agent_chat_dock(session)
+
+    _send_chat_prompt(session, "E2E_ASK_QUESTION_LONG review wrapped calibration options")
+    client.wait_for({"ui_id": "agent.card.question"}, timeout=15.0)
+    client.wait_for({"ui_id": "agent.card.question.submit_btn"}, timeout=10.0)
+    client.wait_for({"ui_id": "agent.card.question.cancel_btn"}, timeout=10.0)
+    client.process_events(rounds=4, delay_ms=100)
+
+    def _assert_question_card_layout(stage: str) -> None:
+        card_g = client.get_widget_info({"ui_id": "agent.card.question"})["global_geometry"]
+        title_g = client.get_widget_info(
+            {
+                "class_name": "QLabel",
+                "within": {"ui_id": "agent.card.question"},
+                "text_contains": "Long Wrapped Calibration Review",
+            }
+        )["global_geometry"]
+        scroll_g = client.get_widget_info(
+            {"class_name": "QScrollArea", "within": {"ui_id": "agent.card.question"}}
+        )["global_geometry"]
+        submit_g = client.get_widget_info({"ui_id": "agent.card.question.submit_btn"})[
+            "global_geometry"
+        ]
+        cancel_g = client.get_widget_info({"ui_id": "agent.card.question.cancel_btn"})[
+            "global_geometry"
+        ]
+        option_rows = client.query(
+            {"object_name": "AgentQuestionOptionRow", "within": {"ui_id": "agent.card.question"}},
+            limit=20,
+        ).get("matches", [])
+
+        assert card_g["h"] >= 140, f"[{stage}] QuestionCard collapsed: {card_g!r}"
+        assert 48 <= scroll_g["h"] <= 262, (
+            f"[{stage}] QuestionCard scroll area outside MAX_QUESTION_BODY_HEIGHT: {scroll_g!r}"
+        )
+        assert scroll_g["y"] >= title_g["y"] + title_g["h"] - 2, (
+            f"[{stage}] Header overlaps scroll area: title={title_g!r}, scroll={scroll_g!r}"
+        )
+        assert len(option_rows) == 4, (
+            f"[{stage}] Expected 4 wrapped option rows, got {len(option_rows)}"
+        )
+
+        # Verify each long option description wraps onto multiple lines inside its option row.
+        option_desc_fragments = (
+            "Retain richer open-loop fueling targets",
+            "Smooth primary ignition advance",
+            "Add progressive coolant and intake-air",
+            "Leave all ROM calibration maps unchanged",
+        )
+        for fragment in option_desc_fragments:
+            desc_info = client.get_widget_info(
+                {
+                    "class_name": "QLabel",
+                    "within": {"ui_id": "agent.card.question"},
+                    "text_contains": fragment,
+                }
+            )
+            desc_g = desc_info["global_geometry"]
+            assert desc_g["h"] >= 24, (
+                f"[{stage}] Option description did not wrap onto multiple lines: "
+                f"{fragment!r} -> {desc_g!r}"
+            )
+            matching_rows = [
+                row
+                for row in option_rows
+                if row["global_geometry"]["y"] - 2 <= desc_g["y"]
+                and desc_g["y"] + desc_g["h"]
+                <= row["global_geometry"]["y"] + row["global_geometry"]["h"] + 2
+            ]
+            assert matching_rows, (
+                f"[{stage}] Option description clipped outside row bounds: "
+                f"desc={desc_g!r}, rows={[r['global_geometry'] for r in option_rows]!r}"
+            )
+
+        # Footer buttons must sit below the scroll body and stay inside card bounds (global coords).
+        scroll_bottom = scroll_g["y"] + scroll_g["h"]
+        card_bottom = card_g["y"] + card_g["h"]
+        assert submit_g["y"] >= scroll_bottom - 2, (
+            f"[{stage}] Submit overlaps scroll area: submit={submit_g!r}, scroll={scroll_g!r}"
+        )
+        assert cancel_g["y"] >= scroll_bottom - 2, (
+            f"[{stage}] Cancel overlaps scroll area: cancel={cancel_g!r}, scroll={scroll_g!r}"
+        )
+        assert submit_g["y"] + submit_g["h"] <= card_bottom + 2, (
+            f"[{stage}] Submit button clipped outside card: submit={submit_g!r}, card={card_g!r}"
+        )
+        assert cancel_g["y"] + cancel_g["h"] <= card_bottom + 2, (
+            f"[{stage}] Cancel button clipped outside card: cancel={cancel_g!r}, card={card_g!r}"
+        )
+
+    _assert_question_card_layout("initial_1100x720")
+
+    # Narrow/shorten window to force re-wrapping and MAX_QUESTION_BODY_HEIGHT scroll clamping.
+    client.set_window_size(820, 560)
+    client.process_events(rounds=4, delay_ms=120)
+    _assert_question_card_layout("resized_820x560")
+
+    # Selecting an option and submitting resolves cleanly with the chosen label.
+    chosen_radio = {
+        "class_name": "QRadioButton",
+        "within": {"ui_id": "agent.card.question"},
+        "properties": {"opt_label": "Balanced Street Calibration"},
+    }
+    client.wait_for(chosen_radio, timeout=10.0)
+    client.click(chosen_radio)
+    client.click({"ui_id": "agent.card.question.submit_btn"})
+    client.wait_gone({"ui_id": "agent.card.question"}, timeout=10.0)
+
+    turn_record = _wait_for_turn_matching(session, cli_log_path, "E2E_ASK_QUESTION_LONG")
+    parsed = json.loads(str(turn_record.get("question_answer") or "{}"))
+    assert parsed.get("cancelled") is False
+    assert parsed.get("answers", {}).get("strategy") == "Balanced Street Calibration"
+    _wait_for_feed_marker(session, "Balanced Street Calibration")
+
+
 @pytest.mark.parametrize("engine", ["claude", "antigravity"])
 def test_tool_permission_card_deny_and_approve(
     studio_launcher: Callable[..., StudioSession],

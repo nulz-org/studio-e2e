@@ -23,6 +23,7 @@ from lab.virtual_ecu.rom_fixture import (
     build_synthetic_rom_image,
     compute_sum16_be,
 )
+from suites._search_helpers import commit_dock_search
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1416,10 +1417,9 @@ def test_bitwise_switch_bit_level_search_and_compare_view_highlight(
         assert tbl_doc["bits"]["O2 Rear Heater Monitor"] is True
         assert tbl_doc["bits"]["P0420 Catalyst Monitor"] is True
 
-        # 2. RomCalibrationTreeDock search by bit description and bit label.
+        # 2. RomCalibrationTreeDock search by bit description and label (committed via Return).
         for query_text in ("Secondary lambda", "Launch Control Enable"):
-            client.set_text({"ui_id": "dock.rom_tree.search"}, query_text)
-            client.process_events(rounds=3)
+            commit_dock_search(client, {"ui_id": "dock.rom_tree.search"}, query_text)
             tree_hit = client.select_list_item(
                 {"ui_id": "dock.rom_tree.tree"},
                 text_contains="Diagnostic Monitor Flags",
@@ -1433,7 +1433,7 @@ def test_bitwise_switch_bit_level_search_and_compare_view_highlight(
                     text_contains="Primary Fuel Map",
                     click=False,
                 )
-        client.set_text({"ui_id": "dock.rom_tree.search"}, "")
+        commit_dock_search(client, {"ui_id": "dock.rom_tree.search"}, "")
 
         # 3. RomParamsWidgetCard single-ROM bit search + matched ClickableBitLabel highlight.
         client.trigger_action(ui_id="menu.rom.params")
