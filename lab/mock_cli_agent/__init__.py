@@ -8,6 +8,11 @@ import shutil
 import sys
 from pathlib import Path
 
+from ._acp_triggers import (
+    ACP_ASK_LIVE_MATCH_TRIGGER,
+    ACP_MCP_ONLY_GUARD_TRIGGER,
+    ACP_TOOL_ACTIVITIES_TRIGGER,
+)
 from ._perf_burst import (
     PERF_BURST_END_MARKER,
     PERF_BURST_START_MARKER,
@@ -164,6 +169,9 @@ def create_mock_node_cmd_shim(
 
 
 __all__ = [
+    "ACP_ASK_LIVE_MATCH_TRIGGER",
+    "ACP_MCP_ONLY_GUARD_TRIGGER",
+    "ACP_TOOL_ACTIVITIES_TRIGGER",
     "CAN_TX_DANGEROUS_TRIGGER",
     "CODEX_PERMISSION_TRIGGER",
     "ECHO_AGREEMENTS_TRIGGER",
