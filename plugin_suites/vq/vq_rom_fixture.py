@@ -7,6 +7,7 @@ and the Bosch MPC555 RE5R05A TCM descriptor layout.
 
 from __future__ import annotations
 
+import binascii
 import struct
 import sys
 from array import array
@@ -37,12 +38,116 @@ SH7058_ROM_SIZE = 0x100000  # 1 MiB
 SH7059_ROM_SIZE = 0x180000  # 1.5 MiB
 
 MPC555_ROM_SIZE = 0x70000  # 448 KiB
+MPC555_BOOT_END = 0x10000
+MPC555_SENTINEL_SIZE = 64
+MPC555_INTERNAL_ID_ADDR = 0x054EC8
+_MPC555_DESC_PAD = 0xFFFF
+_ASCII_PRINTABLE_MIN = 0x20
+_ASCII_PRINTABLE_MAX = 0x7E
 MPC555_BLOCK_DESCRIPTOR_OFFSETS: tuple[tuple[str, int], ...] = (
     ("code_start", 0x0107DC),
     ("code_end", 0x05FF6C),
     ("cal_start", 0x060080),
     ("cal_end", 0x06FFEC),
 )
+MPC555_TCM_VARIANTS: dict[str, bytes] = {
+    "JK04C": b"JK04CRX2339",
+    "JK04D": b"JK04DRX2502",
+}
+
+
+@dataclass(frozen=True)
+class BoschSentinelSpec:
+    """64-byte Bosch GS19 MPC555 erase/commit sentinel page."""
+
+    key: str
+    start: int
+    fill_byte: int
+    size: int = MPC555_SENTINEL_SIZE
+
+
+@dataclass(frozen=True)
+class BoschBlockSpec:
+    """Paired Bosch GS19 MPC555 block descriptor pair and full-block CRC span."""
+
+    key: str
+    tag: bytes
+    tag_prefix: bytes
+    start_desc: int
+    end_desc: int
+    block_crc_start: int
+    block_crc_field: int
+    protected: bool = False
+    ref_tag_addr: int | None = None
+
+
+MPC555_COMMIT_SENTINELS: tuple[BoschSentinelSpec, ...] = (
+    BoschSentinelSpec("cbbb_commit_zero", 0x010000, 0x00),
+    BoschSentinelSpec("cbbb_commit_ff", 0x010040, 0xFF),
+    BoschSentinelSpec("cobb_commit_zero", 0x05FF80, 0x00),
+    BoschSentinelSpec("cobb_commit_ff", 0x05FFC0, 0xFF),
+    BoschSentinelSpec("dac_commit_zero", 0x060000, 0x00),
+    BoschSentinelSpec("dac_commit_ff", 0x060040, 0xFF),
+)
+
+MPC555_BLOCKS: tuple[BoschBlockSpec, ...] = (
+    BoschBlockSpec(
+        key="bb",
+        tag=b"BB020209",
+        tag_prefix=b"BB",
+        start_desc=0x000108,
+        end_desc=0x00FFEC,
+        block_crc_start=0x000000,
+        block_crc_field=0x00FFFC,
+        protected=True,
+        ref_tag_addr=None,
+    ),
+    BoschBlockSpec(
+        key="cbbb",
+        tag=b"CBBB0202",
+        tag_prefix=b"CBBB",
+        start_desc=0x010080,
+        end_desc=0x0107C8,
+        block_crc_start=0x010080,
+        block_crc_field=0x0107D8,
+        protected=False,
+        ref_tag_addr=0x00FFE4,
+    ),
+    BoschBlockSpec(
+        key="cobb",
+        tag=b"COBB0202",
+        tag_prefix=b"COBB",
+        start_desc=0x0107DC,
+        end_desc=0x05FF6C,
+        block_crc_start=0x0107DC,
+        block_crc_field=0x05FF7C,
+        protected=False,
+        ref_tag_addr=0x0105B8,
+    ),
+    BoschBlockSpec(
+        key="dac",
+        tag=b"DAC14933",
+        tag_prefix=b"DAC",
+        start_desc=0x060080,
+        end_desc=0x06FFEC,
+        block_crc_start=0x060080,
+        block_crc_field=0x06FFFC,
+        protected=False,
+        ref_tag_addr=0x0105C0,
+    ),
+)
+
+MPC555_SUM16_SPANS: dict[str, tuple[int, int]] = {
+    "bb_body": (0x000000, 0x00FFFB),
+    "cbbb_body": (0x010080, 0x0107D7),
+    "cbbb_with_tail": (0x010080, 0x0107DB),
+    "cobb_body": (0x0107DC, 0x05FF7B),
+    "cobb_with_tail": (0x0107DC, 0x05FF7F),
+    "dac_crc_range": (0x060080, 0x06FFFB),
+    "dac_payload": (0x060080, 0x06FFFF),
+    "dac_full_64k": (0x060000, 0x06FFFF),
+    "non_bootloader": (0x010000, 0x06FFFF),
+}
 
 
 @dataclass(frozen=True)
@@ -278,14 +383,9 @@ def verify_crc16_f0b8(pdu: bytes | bytearray) -> bool:
     return len(pdu) >= 3 and crc16_ccitt_reflected(pdu) == CRC16_RESIDUAL
 
 
-def crc16_xmodem(data: bytes | bytearray, *, init: int = 0x0000) -> int:
+def crc16_xmodem(data: bytes | bytearray | memoryview, *, init: int = 0x0000) -> int:
     """Compute big-endian CRC-16-XMODEM (poly ``0x1021``, init ``0x0000``)."""
-    crc = init & 0xFFFF
-    for byte in data:
-        crc ^= (byte & 0xFF) << 8
-        for _ in range(8):
-            crc = (((crc << 1) ^ 0x1021) if (crc & 0x8000) else (crc << 1)) & 0xFFFF
-    return crc
+    return binascii.crc_hqx(data, init & 0xFFFF) & 0xFFFF
 
 
 def _sec27_f1(value: int) -> int:
@@ -586,41 +686,208 @@ def build_vq_synthetic_rom(
     return recalculate_vq_rom_checksums(rom, cal_id)
 
 
-def verify_tcm_mpc555_checksums(image: bytes | bytearray) -> ChecksumVerificationResult:
-    """Verify the four CRC-16-XMODEM descriptors in a 448 KiB MPC555 TCM image."""
+def bosch_mpc555_sum16(image: bytes | bytearray, start: int, end_inclusive: int) -> int:
+    """Compute KWP2000 ``SID 0x31 0x01`` 16-bit byte sum over ``[start, end_inclusive]``."""
+    length = len(image)
+    if start < 0 or end_inclusive < start or end_inclusive >= length:
+        raise ValueError(
+            f"sum16 span [0x{start:06X}, 0x{end_inclusive:06X}] out of bounds for {length} B"
+        )
+    return sum(image[start : end_inclusive + 1]) & 0xFFFF
+
+
+def bosch_mpc555_region_sums(image: bytes | bytearray) -> dict[str, int]:
+    """Compute all canonical KWP2000 ``SID 0x31 0x01`` 16-bit sums for a 448 KiB TCM image."""
+    if len(image) != MPC555_ROM_SIZE:
+        raise ValueError(
+            f"Bosch MPC555 TCM image size {len(image)} != expected {MPC555_ROM_SIZE} bytes"
+        )
+    return {
+        key: bosch_mpc555_sum16(image, start, end_inclusive)
+        for key, (start, end_inclusive) in MPC555_SUM16_SPANS.items()
+    }
+
+
+def _is_printable_ascii(raw: bytes) -> bool:
+    return bool(raw) and all(_ASCII_PRINTABLE_MIN <= b <= _ASCII_PRINTABLE_MAX for b in raw)
+
+
+def _check_mpc555_descriptor_link(raw: bytes, block: BoschBlockSpec) -> ChecksumDomainResult:
+    start_tag = raw[block.start_desc : block.start_desc + 8]
+    end_tag = raw[block.end_desc : block.end_desc + 8]
+    start_peer, start_pad = struct.unpack_from(">IH", raw, block.start_desc + 8)
+    end_peer, end_pad = struct.unpack_from(">IH", raw, block.end_desc + 8)
+    ref_ok = (
+        block.ref_tag_addr is None or start_tag == raw[block.ref_tag_addr : block.ref_tag_addr + 8]
+    )
+    link_ok = (
+        start_tag == end_tag
+        and _is_printable_ascii(start_tag)
+        and start_tag.startswith(block.tag_prefix)
+        and ref_ok
+        and start_peer == block.end_desc
+        and end_peer == block.start_desc
+        and start_pad == _MPC555_DESC_PAD
+        and end_pad == _MPC555_DESC_PAD
+    )
+    return ChecksumDomainResult(
+        key=f"{block.key}_descriptor_link",
+        field=block.start_desc,
+        stored=1 if link_ok else 0,
+        calculated=1,
+    )
+
+
+def verify_tcm_mpc555_checksums(
+    image: bytes | bytearray,
+    *,
+    layout_key: str = "bosch_mpc555_re5r05a",
+) -> ChecksumVerificationResult:
+    """Verify all 22 Bosch GS19 MPC555 TCM domains (sentinels, links, desc CRCs, block CRCs)."""
     raw = bytes(image)
     if len(raw) != MPC555_ROM_SIZE:
         return ChecksumVerificationResult(
-            layout_key="bosch_mpc555_re5r05a",
+            layout_key=layout_key,
             domains=(ChecksumDomainResult("image_size", 0, len(raw), MPC555_ROM_SIZE),),
         )
-    domains = tuple(
+    domains: list[ChecksumDomainResult] = [
         ChecksumDomainResult(
-            key=key,
-            field=offset + 14,
-            stored=struct.unpack_from(">H", raw, offset + 14)[0],
-            calculated=crc16_xmodem(raw[offset : offset + 14]),
+            key=spec.key,
+            field=spec.start,
+            stored=sum(1 for b in raw[spec.start : spec.start + spec.size] if b == spec.fill_byte),
+            calculated=spec.size,
         )
-        for key, offset in MPC555_BLOCK_DESCRIPTOR_OFFSETS
-    )
-    return ChecksumVerificationResult(layout_key="bosch_mpc555_re5r05a", domains=domains)
+        for spec in MPC555_COMMIT_SENTINELS
+    ]
+    for block in MPC555_BLOCKS:
+        domains.append(_check_mpc555_descriptor_link(raw, block))
+        for suffix, off in (("start", block.start_desc), ("end", block.end_desc)):
+            domains.append(
+                ChecksumDomainResult(
+                    key=f"{block.key}_{suffix}",
+                    field=off + 14,
+                    stored=struct.unpack_from(">H", raw, off + 14)[0],
+                    calculated=crc16_xmodem(raw[off : off + 14]),
+                )
+            )
+        domains.append(
+            ChecksumDomainResult(
+                key=f"{block.key}_block_crc",
+                field=block.block_crc_field,
+                stored=struct.unpack_from(">H", raw, block.block_crc_field)[0],
+                calculated=crc16_xmodem(raw[block.block_crc_start : block.block_crc_field]),
+            )
+        )
+    return ChecksumVerificationResult(layout_key=layout_key, domains=tuple(domains))
 
 
-def build_tcm_mpc555_synthetic_rom(part_id: bytes = b"31036JK00A") -> bytes:
-    """Build a valid 448 KiB MPC555 TCM flash image with valid CRC-16-XMODEM descriptors."""
+def recalculate_tcm_mpc555_checksums(image: bytes | bytearray) -> bytes:
+    """Recalculate mutable CBBB/COBB/DAC CRCs while enforcing sentinels, links, and read-only BB."""
+    if len(image) != MPC555_ROM_SIZE:
+        raise ValueError(f"expected {MPC555_ROM_SIZE} bytes, got {len(image)} bytes")
+    data = bytearray(image)
+    raw = bytes(data)
+    for spec in MPC555_COMMIT_SENTINELS:
+        chunk = raw[spec.start : spec.start + spec.size]
+        if any(b != spec.fill_byte for b in chunk):
+            raise ValueError(f"commit sentinel {spec.key} at 0x{spec.start:06X} is corrupted")
+    for block in MPC555_BLOCKS:
+        if not _check_mpc555_descriptor_link(raw, block).ok:
+            raise ValueError(f"block descriptor pair {block.key} failed tag/peer validation")
+        if block.protected:
+            for off in (block.start_desc, block.end_desc):
+                if struct.unpack_from(">H", raw, off + 14)[0] != crc16_xmodem(raw[off : off + 14]):
+                    raise ValueError(f"protected bootloader descriptor at 0x{off:06X} is corrupted")
+            if struct.unpack_from(">H", raw, block.block_crc_field)[0] != crc16_xmodem(
+                raw[block.block_crc_start : block.block_crc_field]
+            ):
+                raise ValueError("protected bootloader block CRC is corrupted")
+    for block in MPC555_BLOCKS:
+        if block.protected:
+            continue
+        for off in (block.start_desc, block.end_desc):
+            struct.pack_into(">H", data, off + 14, crc16_xmodem(memoryview(data)[off : off + 14]))
+        block_crc = crc16_xmodem(memoryview(data)[block.block_crc_start : block.block_crc_field])
+        struct.pack_into(">H", data, block.block_crc_field, block_crc)
+    result = bytes(data)
+    report = verify_tcm_mpc555_checksums(result)
+    if not report.valid:
+        bad = ", ".join(f"{d.key}={d.stored:#x}/{d.calculated:#x}" for d in report.mismatches)
+        raise ValueError(f"recalculated Bosch MPC555 TCM failed verification: {bad}")
+    return result
+
+
+def _populate_tcm_jk04c_tables(rom: bytearray, *, variant: str) -> None:
+    """Seed representative COBB0202 and DAC14933 calibration bytes for JK04C/JK04D."""
+    # Switches (COBB0202): stock states matching defs/rom-defs/jk04c.romdef.json.
+    rom[0x054EC5] = 0x03  # TCM Engineering CAN Telemetry (0x25D / 0x25E) Switch: Muted (Stock)
+    struct.pack_into(">H", rom, 0x057072, 0xFFFF)  # Pump Cavitation Switch: Enabled (Stock)
+
+    # 1D scalar (COBB0202): TCM Output-Shaft to Vehicle Speed Conversion Factor.
+    struct.pack_into(">H", rom, 0x054F34, 3129)
+
+    # 2D table (COBB0202): TCM Manual-Range Steady Line-Pressure Floors (3 x uint16).
+    struct.pack_into(">3H", rom, 0x056FD8, 3000, 3500, 4000)
+
+    # 3D table (COBB0202): TCM Shift Phase Matrix - Oncoming Normal D (9 cols x 56 rows uint16).
+    for row in range(56):
+        row_base = 0x0558DC + row * 9 * 2
+        struct.pack_into(">H", rom, row_base, 1024 + row * 4)
+        for col in range(1, 9):
+            struct.pack_into(">H", rom, row_base + col * 2, 20 + col * 5 + (row % 7))
+
+    # Factory JK04C vs JK04D calibration curve delta region (Profile #8 at 0x058B54, 20 bytes).
+    profile8 = bytes((0x10 + i * 2) if variant == "JK04C" else (0x20 + i * 3) for i in range(20))
+    rom[0x058B54 : 0x058B54 + 20] = profile8
+
+    # 2D table + ROM X-axis (DAC14933): TCM PCB Over-Temperature vs Battery Voltage Derating.
+    struct.pack_into(">5H", rom, 0x0602BE, 10000, 11500, 13000, 14500, 16000)
+    struct.pack_into(">5H", rom, 0x0602C8, 155, 150, 145, 140, 135)
+
+
+def build_tcm_mpc555_synthetic_rom(variant: str = "JK04C") -> bytes:
+    """Build a valid 448 KiB Bosch GS19 MPC555 TCM image (``JK04C`` or ``JK04D``)."""
+    key = variant.strip().upper()
+    internal_id = MPC555_TCM_VARIANTS.get(key)
+    if internal_id is None:
+        supported = ", ".join(sorted(MPC555_TCM_VARIANTS))
+        raise ValueError(f"unsupported TCM variant {variant!r}; expected one of: {supported}")
+
     rom = bytearray(b"\xff" * MPC555_ROM_SIZE)
-    clean_part = bytes(part_id)[:14].ljust(14, b"\x00")
-    labels: dict[str, bytes] = {
-        "code_start": b"MPC555CODES001",
-        "code_end": b"MPC555CODEE001",
-        "cal_start": clean_part,
-        "cal_end": b"MPC555CALED001",
-    }
-    for key, offset in MPC555_BLOCK_DESCRIPTOR_OFFSETS:
-        payload = labels[key][:14].ljust(14, b"\x00")
-        rom[offset : offset + 14] = payload
-        struct.pack_into(">H", rom, offset + 14, crc16_xmodem(payload))
-    return bytes(rom)
+
+    # Deterministic non-trivial code/calibration fillers inside BB, CBBB, COBB, and DAC.
+    for off in range(0x000200, 0x000400, 4):
+        struct.pack_into(">I", rom, off, (off * 2654435761) & 0xFFFFFFFF)
+    for off in range(0x010100, 0x010200, 4):
+        struct.pack_into(">I", rom, off, (off * 2246822519) & 0xFFFFFFFF)
+
+    # Commit sentinels (64-byte 0x00 / 0xFF boundary pages).
+    for spec in MPC555_COMMIT_SENTINELS:
+        rom[spec.start : spec.start + spec.size] = bytes((spec.fill_byte,)) * spec.size
+
+    # Reference block tags checked by descriptor link validation.
+    for block in MPC555_BLOCKS:
+        if block.ref_tag_addr is not None:
+            rom[block.ref_tag_addr : block.ref_tag_addr + 8] = block.tag
+
+    # Paired start/end descriptors (8B ASCII tag + 4B peer + 0xFFFF + 2B CRC-16/XMODEM).
+    for block in MPC555_BLOCKS:
+        start_body = block.tag + struct.pack(">IH", block.end_desc, _MPC555_DESC_PAD)
+        end_body = block.tag + struct.pack(">IH", block.start_desc, _MPC555_DESC_PAD)
+        rom[block.start_desc : block.start_desc + 14] = start_body
+        struct.pack_into(">H", rom, block.start_desc + 14, crc16_xmodem(start_body))
+        rom[block.end_desc : block.end_desc + 14] = end_body
+        struct.pack_into(">H", rom, block.end_desc + 14, crc16_xmodem(end_body))
+
+    # Internal calibration ID string at 0x054EC8 and representative table data.
+    rom[MPC555_INTERNAL_ID_ADDR : MPC555_INTERNAL_ID_ADDR + len(internal_id)] = internal_id
+    _populate_tcm_jk04c_tables(rom, variant=key)
+
+    # Seal protected BB full-block CRC first, then recalculate mutable CBBB/COBB/DAC blocks.
+    bb = MPC555_BLOCKS[0]
+    bb_crc = crc16_xmodem(memoryview(rom)[bb.block_crc_start : bb.block_crc_field])
+    struct.pack_into(">H", rom, bb.block_crc_field, bb_crc)
+    return recalculate_tcm_mpc555_checksums(rom)
 
 
 @dataclass(frozen=True)
@@ -756,8 +1023,15 @@ __all__ = [
     "F1_RECORD_OFFSET",
     "FEISTEL_KEY_OFFSET",
     "LOW_ROM_END",
+    "MPC555_BLOCKS",
     "MPC555_BLOCK_DESCRIPTOR_OFFSETS",
+    "MPC555_BOOT_END",
+    "MPC555_COMMIT_SENTINELS",
+    "MPC555_INTERNAL_ID_ADDR",
     "MPC555_ROM_SIZE",
+    "MPC555_SENTINEL_SIZE",
+    "MPC555_SUM16_SPANS",
+    "MPC555_TCM_VARIANTS",
     "SEC27_A_OFFSET",
     "SEC27_DEFAULT_C",
     "SEC27_FA_SLOT_OFFSET",
@@ -768,6 +1042,8 @@ __all__ = [
     "TAIL_MAGIC_FROM_END",
     "TRANSFER_BLOCK_SIZE",
     "VQ_CHECKSUM_LAYOUTS",
+    "BoschBlockSpec",
+    "BoschSentinelSpec",
     "ChecksumDomainResult",
     "ChecksumVerificationResult",
     "DualSum16Status",
@@ -776,6 +1052,8 @@ __all__ = [
     "VqChecksumLayout",
     "XmlChecksumEntrySpec",
     "append_crc16_f0b8",
+    "bosch_mpc555_region_sums",
+    "bosch_mpc555_sum16",
     "build_nissan_xml_checksum_fixture",
     "build_tcm_mpc555_synthetic_rom",
     "build_vq_synthetic_rom",
@@ -789,6 +1067,7 @@ __all__ = [
     "has_valid_boot_header_flags",
     "has_valid_tail_magic",
     "recalculate_nissan_xml_checksums",
+    "recalculate_tcm_mpc555_checksums",
     "recalculate_vq_rom_checksums",
     "verify_crc16_f0b8",
     "verify_dual_sum16",

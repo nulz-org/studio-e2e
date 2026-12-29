@@ -290,6 +290,8 @@ class VirtualHitachiVqState:
     history_writes: list[bytes] = field(default_factory=list)
     tcm_can_session: int = 0x81
     tcm_kline_session: int = 0x81
+    tcm_kline_hw_id: str = "JK04C"
+    tcm_kline_cal_id: str = "RX2339"
     tcm_kline_sram: dict[int, int] = field(default_factory=build_initial_tcm_kline_sram)
     tcm_kline_monitor_entries: list[tuple[str, int]] = field(default_factory=list)
     tcm_kline_dynamic_2c_spans: list[tuple[int, int]] = field(default_factory=list)

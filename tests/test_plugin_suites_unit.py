@@ -239,6 +239,7 @@ def test_plugin_manifest_loads_and_validates(tmp_path: Path) -> None:
         "protocol_info_contributor",
     }
     assert entry.expected_protocols == ("vq-telemetry-v3", "nissan_ncs", "nissan-tcm-kline")
+    assert entry.expected_checksums == ("hitachi-sh705x", "nissan-std", "bosch-mpc555")
     assert entry.expected_flashers == ("hitachi.can_native", "nissan.tcm.re5r05a_mpc555")
     assert len(entry.expected_diagnostic_targets) == 7
     assert entry.expected_diagnostic_targets == (
@@ -451,7 +452,7 @@ def test_vq_rom_fixture_crypto_and_checksums() -> None:
     assert len(tcm) == MPC555_ROM_SIZE
     tcm_report = verify_tcm_mpc555_checksums(tcm)
     assert tcm_report.valid is True
-    assert len(tcm_report.domains) == 4
+    assert len(tcm_report.domains) == 22
     assert all(dom.ok for dom in tcm_report.domains)
 
 
