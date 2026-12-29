@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import time
@@ -413,26 +414,47 @@ def select_worst_lag_dict(*lags: dict[str, Any]) -> dict[str, Any]:
     return dict(max(lags, key=lambda item: float(item.get("max") or 0.0)))
 
 
+def clear_search_filter(session: StudioSession, search_locator: dict[str, Any]) -> None:
+    """Clear a debounced search input and synchronously flush any pending search timer."""
+    client = session.client
+    client.set_text(search_locator, "")
+    client.key_press("return", locator=search_locator)
+    client.process_events(rounds=3)
+
+
 def evaluate_filter_coalescing(
     result: dict[str, Any],
     *,
     max_intermediate_rebuilds: int,
+    require_in_place: bool = False,
 ) -> tuple[bool, str]:
     """Verify rebuild coalescing while requiring an effective visible-item filter reduction."""
     query = str(result.get("query") or "")
     final_search = str(result.get("final_search_text") or "")
+    initial_count = int(result.get("initial_count") or 0)
+    final_count = int(result.get("final_count") or 0)
     initial_visible = int(result.get("initial_visible_count") or 0)
     final_visible = int(result.get("final_visible_count") or 0)
     rebuilds = int(result.get("intermediate_rebuilds") or 0)
+    settled_rebuild = bool(result.get("settled_rebuild"))
     passed = (
         rebuilds <= max_intermediate_rebuilds
         and initial_visible > 0
         and final_search == query
         and final_visible < initial_visible
     )
+    if require_in_place:
+        passed = (
+            passed
+            and rebuilds == 0
+            and not settled_rebuild
+            and initial_count > 0
+            and final_count == initial_count
+        )
     detail = (
         f"visible={initial_visible}->{final_visible}, "
-        f"total={result.get('initial_count')}->{result.get('final_count')}, "
+        f"total={initial_count}->{final_count}, "
+        f"settled_rebuild={settled_rebuild}, "
         f"search={final_search!r}"
     )
     return passed, detail
@@ -446,13 +468,12 @@ def measure_rapid_filter_typing(
     target: str,
     extract_state: Callable[[dict[str, Any]], tuple[str, int, int, str, int | None]],
     query_text: str,
-    settle_s: float = 0.35,
+    settle_s: float = 0.20,
+    settle_timeout_s: float = 2.0,
 ) -> dict[str, Any]:
     """Type ``query_text`` char-by-char and observe rebuild coalescing + per-key latency."""
     client = session.client
-    client.set_text(search_locator, "")
-    client.process_events(rounds=3)
-    time.sleep(settle_s)
+    clear_search_filter(session, search_locator)
 
     initial_snap = perf.widget_snapshot(target=target)
     prev_sig, initial_count, initial_visible, _initial_search, start_opt_count = extract_state(
@@ -477,7 +498,21 @@ def measure_rapid_filter_typing(
                 intermediate_rebuilds += 1
                 prev_sig = cur_sig
         time.sleep(settle_s)
-        client.process_events(rounds=3)
+        if initial_visible > 0:
+
+            def _is_filter_settled() -> bool:
+                settled_snap = perf.widget_snapshot(target=target)
+                _sig, _cnt, cur_vis, cur_search, _opt = extract_state(settled_snap)
+                return cur_search == query_text and cur_vis < initial_visible
+
+            with contextlib.suppress(TimeoutError):
+                wait_until(
+                    _is_filter_settled,
+                    timeout=settle_timeout_s,
+                    poll_interval=0.05,
+                    description=f"{target} filter settled for {query_text!r}",
+                )
+        client.process_events(rounds=2)
     finally:
         probe = perf.probe_stop()
 

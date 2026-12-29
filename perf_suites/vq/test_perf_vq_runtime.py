@@ -11,6 +11,7 @@ import pytest
 from harness.app_launcher import REPO_ROOT
 from harness.perf_client import PerfClient, inspect_mlg_file, measure_action_ms, summarize_latencies
 from perf_suites._helpers import (
+    clear_search_filter,
     dismiss_active_modal_if_any,
     ensure_rom_tree_visible,
     evaluate_drop_counters,
@@ -463,8 +464,7 @@ def test_perf_vq_1mb_sh7058_rom_editor(
             extract_state=_extract_rom_tree_state,
             query_text="ignition",
         )
-        client.set_text({"ui_id": "dock.rom_tree.search"}, "")
-        client.process_events(rounds=2)
+        clear_search_filter(session, {"ui_id": "dock.rom_tree.search"})
 
         params_filter = measure_rapid_filter_typing(
             session,
@@ -503,14 +503,12 @@ def test_perf_vq_1mb_sh7058_rom_editor(
         filter_threshold = (
             f"<= {_MAX_COALESCED_INTERMEDIATE_REBUILDS} / 8 chars & filter reduces rows"
         )
-        # Pending upstream ROM editor / filter coalescing fixes (studio#95, studio#91).
         checks = [
             perf_recorder.check(
                 "vq_rom_tree_filter_rebuild_coalescing",
                 passed=rom_tree_ok,
                 actual=int(rom_tree_filter["intermediate_rebuilds"]),
                 threshold=filter_threshold,
-                enforced=False,
                 unit="rebuilds",
                 detail=rom_tree_detail,
                 issue_ref="nulz-org/studio#95",
@@ -520,7 +518,6 @@ def test_perf_vq_1mb_sh7058_rom_editor(
                 passed=params_ok,
                 actual=int(params_filter["intermediate_rebuilds"]),
                 threshold=filter_threshold,
-                enforced=False,
                 unit="rebuilds",
                 detail=params_detail,
                 issue_ref="nulz-org/studio#91",
@@ -531,7 +528,6 @@ def test_perf_vq_1mb_sh7058_rom_editor(
                 actual=round(max_action_ms, 2),
                 threshold=f"< {_ROM_ACTION_CEILING_MS:.0f} ms",
                 kind="guardrail",
-                enforced=False,
                 unit="ms",
                 issue_ref="nulz-org/studio#95",
             ),
@@ -541,7 +537,6 @@ def test_perf_vq_1mb_sh7058_rom_editor(
                 actual=round(max_lag_ms, 2),
                 threshold=f"< {_ROM_LAG_CEILING_MS:.0f} ms",
                 kind="guardrail",
-                enforced=False,
                 unit="ms",
                 issue_ref="nulz-org/studio#95",
             ),

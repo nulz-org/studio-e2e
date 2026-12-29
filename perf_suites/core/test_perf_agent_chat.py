@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import time
 from typing import TYPE_CHECKING, Any
@@ -169,14 +170,15 @@ def test_perf_agent_chat_streaming_burst(
         expected_end_marker = (
             f"{PERF_BURST_END_MARKER} chunks={_BURST_TEXT_CHUNKS} rows={_BURST_TABLE_ROWS}"
         )
-        wait_until(
-            lambda: (
-                PERF_BURST_START_MARKER in _collect_feed_text(session)
-                and expected_end_marker in _collect_feed_text(session)
-            ),
-            timeout=10.0,
-            description="rendered burst markers in AgentChatDock feed",
-        )
+        with contextlib.suppress(TimeoutError):
+            wait_until(
+                lambda: (
+                    PERF_BURST_START_MARKER in _collect_feed_text(session)
+                    and expected_end_marker in _collect_feed_text(session)
+                ),
+                timeout=10.0,
+                description="rendered burst markers in AgentChatDock feed",
+            )
         feed_text = _collect_feed_text(session)
         parity_tokens = (
             PERF_BURST_START_MARKER,
@@ -186,7 +188,6 @@ def test_perf_agent_chat_streaming_burst(
             expected_end_marker,
         )
         missing_tokens = [tok for tok in parity_tokens if tok not in feed_text]
-        assert not missing_tokens, f"Missing rendered content parity tokens: {missing_tokens!r}"
 
         chat_stats = probe.chat_widgets or {}
         ticks_with_segments = int(chat_stats.get("ticks_with_segments") or 0)
@@ -195,13 +196,13 @@ def test_perf_agent_chat_streaming_burst(
         unique_seg_widgets = int(chat_stats.get("unique_segment_widgets") or 0)
         max_seg_count = int(chat_stats.get("max_segment_count") or 0)
 
-        # Segment widget reuse and freeze ceiling remain in observe until studio#96 lands.
         checks = [
             perf_recorder.check(
                 "rendered_content_parity",
                 passed=not missing_tokens,
                 actual=len(parity_tokens) - len(missing_tokens),
                 threshold=f"== {len(parity_tokens)} markers",
+                detail=f"missing={missing_tokens!r}" if missing_tokens else "",
                 issue_ref="nulz-org/studio#96",
             ),
             perf_recorder.check(
@@ -211,7 +212,6 @@ def test_perf_agent_chat_streaming_burst(
                 ),
                 actual=replacements,
                 threshold="== 0 replacements (observed >= 2 segment ticks, >= 1 growing tick)",
-                enforced=False,
                 unit="replacements",
                 detail=(
                     f"ticks_with_segments={ticks_with_segments}, "
@@ -226,7 +226,6 @@ def test_perf_agent_chat_streaming_burst(
                 actual=probe.lag.max,
                 threshold=f"< {_FREEZE_CEILING_MS:.0f} ms",
                 kind="guardrail",
-                enforced=False,
                 unit="ms",
                 issue_ref="nulz-org/studio#96",
             ),
