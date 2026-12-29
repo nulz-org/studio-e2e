@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import math
 import struct
@@ -10,7 +12,9 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import pytest
+from PIL import Image
 
 from harness.app_launcher import REPO_ROOT
 from lab.virtual_ecu import VirtualEcuProcess, build_synthetic_dbc_text
@@ -723,5 +727,387 @@ def test_live_tuning_arm_edit_verify_revert_and_rom_tracker(
             )
             client.wait_for_no_modal()
             _wait_for_toast(session, "Live Edit disabled")
+        finally:
+            _dismiss_active_modal_if_any(session)
+
+
+def _build_flash_only_live_fixture() -> tuple[dict[str, Any], bytes]:
+    """Build a synthetic ROM with live-tunable 3D fuel map (flash-only X axis) and flash-only 2D."""
+    rom_id = "E2E_FLSH_8K"
+    buf = bytearray(build_synthetic_rom_image())
+    id_bytes = rom_id.encode("ascii")
+    buf[0x0010 : 0x0010 + len(id_bytes)] = id_bytes
+    checksum = compute_sum16_be(buf, 0x0000, SYNTH_CHECKSUM_FIELD_ADDR)
+    buf[SYNTH_CHECKSUM_FIELD_ADDR : SYNTH_CHECKSUM_FIELD_ADDR + 2] = checksum.to_bytes(2, "big")
+
+    pack_doc: dict[str, Any] = {
+        "schema_version": 1,
+        "roms": [
+            {
+                "rom_id": {
+                    "xmlid": rom_id,
+                    "internal_id_address": 0x0010,
+                    "internal_id_string": rom_id,
+                    "file_size": SYNTH_ROM_SIZE,
+                    "endian": "big",
+                    "checksum_module": "e2e_synth",
+                    "ecu_id": rom_id,
+                    "make": "Nulz",
+                    "model": "VirtualECU",
+                },
+                "checksum_layout": {
+                    "key": "e2e_synth_sum16",
+                    "rom_size": SYNTH_ROM_SIZE,
+                    "recalculation_order": ["main_sum16"],
+                    "sum16": [
+                        {
+                            "key": "main_sum16",
+                            "field": SYNTH_CHECKSUM_FIELD_ADDR,
+                            "start": 0,
+                            "end": SYNTH_CHECKSUM_FIELD_ADDR,
+                        }
+                    ],
+                },
+                "live_tuning": {
+                    "protocol": "e2e-live",
+                    "allowed_windows": [[0x0200, 0x0240], [0x0300, 0x0340]],
+                    "capabilities": ["ram_patch", "readback_verify", "revert"],
+                    "bus_coexistence": "shared_can_control",
+                },
+                "tables": [
+                    {
+                        "id": "fuel_main",
+                        "name": "Primary Fuel Map",
+                        "category": "Fuel",
+                        "type": "3D",
+                        "storage_type": "uint16",
+                        "endian": "big",
+                        "size_x": 4,
+                        "size_y": 4,
+                        "address": FUEL_MAIN_ADDR,
+                        "mirrors": [FUEL_MAIN_MIRROR_ADDR],
+                        "scaling": {
+                            "units": "AFR",
+                            "expression": "x*0.01",
+                            "to_raw": "x*100",
+                            "format": "0.00",
+                            "fine": 0.1,
+                            "coarse": 0.5,
+                        },
+                        "x_axis": {
+                            "kind": "rom",
+                            "address": 0x0120,
+                            "storage_type": "uint16",
+                            "endian": "big",
+                            "length": 4,
+                            "name": "Engine RPM",
+                            "scaling": {
+                                "units": "RPM",
+                                "expression": "x",
+                                "to_raw": "x",
+                                "format": "0",
+                            },
+                        },
+                        "y_axis": {
+                            "kind": "rom",
+                            "address": 0x0140,
+                            "storage_type": "uint16",
+                            "endian": "big",
+                            "length": 4,
+                            "name": "Throttle",
+                            "scaling": {
+                                "units": "%",
+                                "expression": "x*0.1",
+                                "to_raw": "x*10",
+                                "format": "0.0",
+                            },
+                        },
+                        "live_tuning": {"live_tunable": True, "mode": "ram_patch"},
+                    },
+                    {
+                        "id": "boost_flash_only",
+                        "name": "Target Boost (Flash-Only)",
+                        "category": "Boost",
+                        "type": "2D",
+                        "storage_type": "uint16",
+                        "endian": "big",
+                        "size_x": 4,
+                        "size_y": 1,
+                        "address": 0x0240,
+                        "mirrors": [0x0340],
+                        "scaling": {
+                            "units": "kPa",
+                            "expression": "x*0.1",
+                            "to_raw": "x*10",
+                            "format": "0.0",
+                            "fine": 1.0,
+                            "coarse": 5.0,
+                        },
+                        "x_axis": {
+                            "kind": "rom",
+                            "address": 0x0120,
+                            "storage_type": "uint16",
+                            "endian": "big",
+                            "length": 4,
+                            "name": "Engine RPM",
+                            "scaling": {
+                                "units": "RPM",
+                                "expression": "x",
+                                "to_raw": "x",
+                                "format": "0",
+                            },
+                        },
+                    },
+                ],
+            }
+        ],
+    }
+    return pack_doc, bytes(buf)
+
+
+def _extract_flash_only_toasts(state: dict[str, Any]) -> list[dict[str, Any]]:
+    toasts = state.get("toasts") or []
+    return [
+        t
+        for t in toasts
+        if isinstance(t, dict) and str(t.get("toast_key") or "") == "rom.live.flash_only"
+    ]
+
+
+def _flash_only_toasts(session: StudioSession) -> list[dict[str, Any]]:
+    return _extract_flash_only_toasts(session.client.get_state())
+
+
+def _has_amber_pixels(session: StudioSession, locator: dict[str, Any]) -> bool:
+    shot = session.client.screenshot(locator=locator)
+    encoded = shot.get("png_b64") or shot.get("data_b64")
+    assert isinstance(encoded, str) and encoded, f"Expected PNG screenshot payload: {shot!r}"
+    img = Image.open(io.BytesIO(base64.b64decode(encoded))).convert("RGB")
+    arr = np.asarray(img, dtype=np.int16)
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    # Both Dark (#ffc34c) and Day (#854d00) theme.amber satisfy R > G > B and R - B >= 60.
+    amber_mask = (r > g) & (g > b) & ((r - b) >= 60)
+    return int(np.count_nonzero(amber_mask)) >= 8
+
+
+def test_live_tuning_flash_only_badge_amber_and_nonblocking_toast(
+    studio_launcher: Callable[..., StudioSession],
+    tmp_path: Path,
+) -> None:
+    """Verify LOCAL ONLY amber badge and rom.live.flash_only toast on flash-only edits."""
+    pack_doc, rom_bytes = _build_flash_only_live_fixture()
+    pack_path = tmp_path / "flash_only_live.romdef.json"
+    rom_path = tmp_path / "flash_only_live.bin"
+    pack_path.write_text(json.dumps(pack_doc), encoding="utf-8")
+    rom_path.write_bytes(rom_bytes)
+
+    with VirtualEcuProcess(broadcast_hz=20.0) as ecu:
+        session = studio_launcher(
+            demo=False,
+            no_auto_connect=True,
+            extra_plugin_dirs=(_ECU_PACK_DIR,),
+            extra_enabled_plugins=(_ECU_PACK_ID,),
+            extra_env={"NULZ_E2E_VIRTUAL_ECU_ADDR": ecu.address},
+            settings_overrides=_virtual_can_settings(ecu.address, listen_only=False),
+        )
+        client = session.client
+        mcp = session.mcp_http()
+        mcp.initialize()
+
+        try:
+            client.click({"ui_id": "shell.btn.connect"})
+            _wait_until(
+                lambda: (
+                    _parse_tool_payload(
+                        mcp.call_tool("get_dashboard_state", {"section": "connection"})
+                    )["connection"].get("control_active")
+                    is True
+                ),
+                timeout=10.0,
+                description="active/ACK VirtualECU connection ready",
+            )
+
+            _parse_tool_payload(
+                mcp.call_tool(
+                    "open_rom_session",
+                    {"action": "open", "path": str(rom_path), "defs_path": str(pack_path)},
+                )
+            )
+            tab_id = str(
+                _parse_tool_payload(
+                    mcp.call_tool("manage_tabs", {"action": "create", "name": "LiveFlashOnly"})
+                )["tab_id"]
+            )
+            card_res = _parse_tool_payload(
+                mcp.call_tool(
+                    "manage_widgets",
+                    {
+                        "action": "add",
+                        "tab_id": tab_id,
+                        "type": "rom2d",
+                        "title": "Flash-Only Boost",
+                        "x": 0,
+                        "y": 0,
+                        "w": 14,
+                        "h": 8,
+                        "options": {"table_id": "boost_flash_only"},
+                    },
+                )
+            )
+            card_wid = str(card_res["widget_id"])
+            card_loc = {"ui_id": f"card.{card_wid}"}
+            client.wait_for(card_loc)
+
+            client.trigger_action(ui_id="menu.rom.live.toggle_arm")
+            _wait_for_toast(session, "Live Edit enabled")
+
+            badge_loc = {
+                "object_name": "RomLiveSyncBadge",
+                "within": card_loc,
+                "visible_only": True,
+            }
+            client.wait_for(badge_loc, timeout=8.0)
+            assert client.get_widget_info(badge_loc)["text"] == "FLASH-ONLY"
+            assert _flash_only_toasts(session) == []
+
+            # 1. Edit flash-only 2D table while armed -> amber LOCAL ONLY + non-blocking toast.
+            orig_val = float(
+                _parse_tool_payload(
+                    mcp.call_tool("read_rom_table", {"table_id": "boost_flash_only"})
+                )["values"][0][0]
+            )
+            rev = int(_parse_tool_payload(mcp.call_tool("get_rom_info"))["revision"])
+            _parse_tool_payload(
+                mcp.call_tool(
+                    "edit_rom_cells",
+                    {
+                        "table_id": "boost_flash_only",
+                        "op": "set_cells",
+                        "expected_revision": rev,
+                        "rationale": "E2E flash-only table edit while armed",
+                        "updates": [{"row": 0, "col": 0, "value": orig_val + 10.0}],
+                    },
+                )
+            )
+
+            st_toast = client.wait_for_state(
+                lambda s: len(_extract_flash_only_toasts(s)) == 1,
+                timeout=8.0,
+                description="rom.live.flash_only toast surfaced",
+            )
+            assert st_toast.get("active_modal") is None
+            toast_text = str(_extract_flash_only_toasts(st_toast)[0].get("text") or "")
+            assert "Target Boost (Flash-Only) is flash-only" in toast_text
+            assert "local ROM buffer only" in toast_text
+
+            # Repeated edit to the same flash-only table within the 5s window deduplicates toasts.
+            rev2 = int(_parse_tool_payload(mcp.call_tool("get_rom_info"))["revision"])
+            _parse_tool_payload(
+                mcp.call_tool(
+                    "edit_rom_cells",
+                    {
+                        "table_id": "boost_flash_only",
+                        "op": "set_cells",
+                        "expected_revision": rev2,
+                        "rationale": "E2E repeat flash-only edit dedup",
+                        "updates": [{"row": 0, "col": 1, "value": 145.0}],
+                    },
+                )
+            )
+            client.process_events(rounds=3, delay_ms=100)
+            assert len(_flash_only_toasts(session)) == 1
+
+            _wait_until(
+                lambda: client.get_widget_info(badge_loc)["text"] == "LOCAL ONLY",
+                timeout=8.0,
+                description="RomLiveSyncBadge switches to LOCAL ONLY",
+            )
+            badge_info = client.get_widget_info(badge_loc)
+            badge_tip = str(badge_info.get("tooltip") or "").lower()
+            assert "edited locally in rom buffer only" in badge_tip
+            assert _has_amber_pixels(session, badge_loc), (
+                "Expected LOCAL ONLY badge to render with amber accent color"
+            )
+
+            pill_tip = str(client.get_widget_info({"ui_id": "rom.pill.live"}).get("tooltip") or "")
+            assert "last error:" not in pill_tip.lower()
+
+            with ecu.control_client() as ctrl:
+                assert int(ctrl.get_stats()["live_ram_patch_count"]) == 0
+
+            # Confirm the flash-only toast is still active before reverting so dismissal is real.
+            assert len(_flash_only_toasts(session)) == 1
+
+            # 2. Reverting flash-only table back to stock restores FLASH-ONLY and dismisses toast.
+            rev3 = int(_parse_tool_payload(mcp.call_tool("get_rom_info"))["revision"])
+            _parse_tool_payload(
+                mcp.call_tool(
+                    "edit_rom_cells",
+                    {
+                        "table_id": "boost_flash_only",
+                        "op": "set_cells",
+                        "expected_revision": rev3,
+                        "rationale": "E2E restore flash-only cells to stock",
+                        "updates": [
+                            {"row": 0, "col": 0, "value": orig_val},
+                            {"row": 0, "col": 1, "value": 135.0},
+                        ],
+                    },
+                )
+            )
+            _wait_until(
+                lambda: (
+                    client.get_widget_info(badge_loc)["text"] == "FLASH-ONLY"
+                    and not _flash_only_toasts(session)
+                ),
+                timeout=8.0,
+                description="flash-only badge restored and rom.live.flash_only toast dismissed",
+            )
+
+            # 3. Edit flash-only X axis on a live-tunable 3D table -> axis-specific toast.
+            rev4 = int(_parse_tool_payload(mcp.call_tool("get_rom_info"))["revision"])
+            _parse_tool_payload(
+                mcp.call_tool(
+                    "edit_rom_cells",
+                    {
+                        "table_id": "fuel_main",
+                        "op": "edit_axis",
+                        "axis": "x",
+                        "expected_revision": rev4,
+                        "rationale": "E2E flash-only axis edit on live-tunable table",
+                        "updates": [{"index": 0, "value": 1050.0}],
+                    },
+                )
+            )
+            st_axis = client.wait_for_state(
+                lambda s: any(
+                    "Engine RPM axis" in str(t.get("text") or "")
+                    for t in _extract_flash_only_toasts(s)
+                ),
+                timeout=8.0,
+                description="axis-specific rom.live.flash_only toast surfaced",
+            )
+            axis_toasts = _extract_flash_only_toasts(st_axis)
+            assert len(axis_toasts) == 1
+            axis_toast = str(axis_toasts[0].get("text") or "")
+            assert "Primary Fuel Map (Engine RPM axis) is flash-only" in axis_toast
+
+            # Confirm the toast is still active before disarming so dismissal is verified directly.
+            assert len(_flash_only_toasts(session)) == 1
+
+            # Disarming Live Edit prompts for confirmation and dismisses active flash-only toast.
+            client.trigger_action(ui_id="menu.rom.live.toggle_arm", async_dispatch=True)
+            client.wait_for_modal(class_name="QMessageBox")
+            client.dialog_action(
+                "button",
+                button="Keep changes active in RAM (until ignition off)",
+            )
+            client.wait_for_no_modal()
+            _wait_for_toast(session, "Live Edit disabled")
+            _wait_until(
+                lambda: not _flash_only_toasts(session),
+                timeout=8.0,
+                description="rom.live.flash_only toast dismissed on disarm",
+            )
         finally:
             _dismiss_active_modal_if_any(session)

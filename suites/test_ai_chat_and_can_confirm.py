@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import time
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import pytest
+from PIL import Image
 
 from harness.app_launcher import REPO_ROOT
-from lab.mock_cli_agent import create_mock_cli_wrapper, format_mcp_directive
+from lab.mock_cli_agent import (
+    CAN_TX_DANGEROUS_TRIGGER,
+    create_mock_cli_wrapper,
+    format_mcp_directive,
+)
 from lab.virtual_ecu.client import VirtualEcuProcess
 
 if TYPE_CHECKING:
@@ -401,3 +409,166 @@ def test_agent_can_tx_card_deny_approve_once_and_approve_session(
         assert len(tx_log) == 3
         assert int(tx_log[2]["can_id"]) == 0x321
         assert str(tx_log[2]["data_hex"]).lower() == "9988776655443322"
+
+
+def _screenshot_mean_luma(session: StudioSession, locator: dict[str, Any]) -> float:
+    shot = session.client.screenshot(locator=locator)
+    encoded = shot.get("png_b64") or shot.get("data_b64")
+    assert isinstance(encoded, str) and encoded, f"Expected PNG payload, got: {shot!r}"
+    img = Image.open(io.BytesIO(base64.b64decode(encoded))).convert("RGB")
+    arr = np.asarray(img, dtype=np.float32)
+    return float((0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]).mean())
+
+
+def _extract_append_system_prompt(argv: list[Any]) -> str:
+    str_argv = [str(a) for a in argv]
+    for idx, arg in enumerate(str_argv[:-1]):
+        if arg == "--append-system-prompt":
+            return str_argv[idx + 1]
+    raise AssertionError(f"--append-system-prompt not found in CLI argv: {str_argv!r}")
+
+
+def test_can_tx_confirm_card_layout_theme_warning_and_system_prompt(
+    studio_launcher: Callable[..., StudioSession],
+    tmp_path: Path,
+) -> None:
+    """Verify CanTxConfirmCard button separation, semantic flags, theme banner, and prompt."""
+    cli_log_path = tmp_path / "mock_cli_can_tx_layout.jsonl"
+    mock_cli_wrapper = create_mock_cli_wrapper(tmp_path, name="mock-cli-claude-layout")
+
+    with VirtualEcuProcess(broadcast_hz=10.0) as ecu:
+        session = studio_launcher(
+            demo=False,
+            no_auto_connect=True,
+            extra_plugin_dirs=(_LAB_PLUGINS_DIR,),
+            extra_enabled_plugins=(_ECU_PACK_PLUGIN_ID,),
+            extra_env={
+                _ECU_ADDR_ENV: ecu.address,
+                _CLI_LOG_ENV: str(cli_log_path),
+            },
+            settings_overrides={
+                "theme": "dark",
+                "dock_widths": {"agent_chat": 520},
+                "connection": {
+                    "provider_id": "e2e-virtual-can",
+                    "interface": "virtual-can",
+                    "channel": ecu.address,
+                    "bitrate": 500_000,
+                    "listen_only": False,
+                },
+                "agent": {
+                    "engine": "claude",
+                    "cli_paths": {"claude": str(mock_cli_wrapper)},
+                    "mcp_auto_start": True,
+                    "mcp_port": 0,
+                    "cli_tool_policy": "allow_all",
+                    "desktop_notifications": False,
+                },
+            },
+        )
+        client = session.client
+        client.set_window_size(1280, 800, x=0, y=0)
+        client.wait_for({"ui_id": "shell.btn.connect"})
+        client.click({"ui_id": "shell.btn.connect"})
+
+        mcp = session.mcp_http()
+        mcp.initialize()
+        deadline = time.monotonic() + 15.0
+        while True:
+            conn_payload = _parse_mcp_call_payload(
+                mcp.call_tool("get_dashboard_state", {"section": "connection"})
+            )
+            conn = conn_payload.get("connection")
+            if (
+                isinstance(conn, dict)
+                and conn.get("mode") == "live"
+                and conn.get("control_active") is True
+                and not conn.get("demo_source_id")
+            ):
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Timed out waiting for live active/ACK VirtualECU connection; "
+                    f"last={conn_payload!r}"
+                )
+            time.sleep(0.05)
+
+        _open_agent_chat_dock(session)
+        _send_chat_prompt(session, f"Trigger sensitive UDS probe {CAN_TX_DANGEROUS_TRIGGER}")
+
+        card_loc = {"ui_id": "agent.card.can_confirm"}
+        client.wait_for(card_loc, timeout=15.0)
+        deny_info = client.get_widget_info({"ui_id": "agent.card.can_confirm.deny_btn"})
+        once_info = client.get_widget_info({"ui_id": "agent.card.can_confirm.approve_once_btn"})
+        sess_info = client.get_widget_info({"ui_id": "agent.card.can_confirm.approve_session_btn"})
+
+        # Semantic button properties and sensitive-service session-grant disablement.
+        assert deny_info["properties"].get("danger") == "true"
+        assert once_info["properties"].get("accent") == "true"
+        assert sess_info["enabled"] is False
+        assert "disabled for sensitive services" in str(sess_info.get("tooltip") or "").lower()
+
+        warn_loc = {
+            "class_name": "QLabel",
+            "text_contains": "WARNING: Sensitive ECU service detected",
+            "within": card_loc,
+            "visible_only": True,
+        }
+        client.wait_for(warn_loc, timeout=5.0)
+
+        def _assert_button_layout() -> None:
+            d_geo = client.get_widget_info({"ui_id": "agent.card.can_confirm.deny_btn"})[
+                "global_geometry"
+            ]
+            o_geo = client.get_widget_info({"ui_id": "agent.card.can_confirm.approve_once_btn"})[
+                "global_geometry"
+            ]
+            s_geo = client.get_widget_info({"ui_id": "agent.card.can_confirm.approve_session_btn"})[
+                "global_geometry"
+            ]
+            d_cy = d_geo["y"] + d_geo["h"] / 2.0
+            o_cy = o_geo["y"] + o_geo["h"] / 2.0
+            s_cy = s_geo["y"] + s_geo["h"] / 2.0
+            assert abs(d_cy - o_cy) <= 2.0, f"Deny and Approve Once misaligned: {d_geo} vs {o_geo}"
+            assert abs(o_cy - s_cy) <= 2.0, f"Approval buttons misaligned: {o_geo} vs {s_geo}"
+            deny_right = d_geo["x"] + d_geo["w"]
+            once_right = o_geo["x"] + o_geo["w"]
+            stretch_gap = o_geo["x"] - deny_right
+            approval_gap = s_geo["x"] - once_right
+            assert approval_gap > 0, f"Expected Allow TX IDs right of Approve Once: {o_geo}/{s_geo}"
+            assert stretch_gap >= 12, f"Expected stretch gap separating Deny: {stretch_gap}px"
+            assert stretch_gap > approval_gap, (
+                f"Expected Deny stretch gap ({stretch_gap}px) > approval spacing ({approval_gap}px)"
+            )
+
+        _assert_button_layout()
+        dark_warn_luma = _screenshot_mean_luma(session, warn_loc)
+
+        # Switch Dark -> Day while card is visible: warning banner repaints to light red palette.
+        _parse_mcp_call_payload(mcp.call_tool("update_ui_settings", {"theme": "day"}))
+        client.wait_for_state(
+            lambda s: s.get("theme") == "day",
+            description="theme switched to day",
+        )
+        client.process_events(rounds=3, delay_ms=100)
+        _assert_button_layout()
+        day_warn_luma = _screenshot_mean_luma(session, warn_loc)
+        assert day_warn_luma > dark_warn_luma + 40.0, (
+            f"Expected theme-aware warning banner repaint (dark luma={dark_warn_luma:.1f}, "
+            f"day luma={day_warn_luma:.1f})"
+        )
+
+        _parse_mcp_call_payload(mcp.call_tool("update_ui_settings", {"theme": "dark"}))
+        client.wait_for_state(lambda s: s.get("theme") == "dark", description="theme restored")
+
+        client.click({"ui_id": "agent.card.can_confirm.deny_btn"})
+        client.wait_gone(card_loc)
+        turn_record = _wait_for_turn_complete(session, cli_log_path, expected_turns=1)
+
+        # Verify updated BASE_SYSTEM_PROMPT delivered to the agent CLI.
+        sys_prompt = _extract_append_system_prompt(turn_record["argv"])
+        assert "inline confirmation card" in sys_prompt
+        assert "redundant plain-text confirmation" in sys_prompt
+        assert "ring-buffer eviction" in sys_prompt
+        assert "unverified/candidate" in sys_prompt
+        assert "Prefer native" in sys_prompt
