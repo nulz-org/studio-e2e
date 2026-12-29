@@ -17,6 +17,15 @@ from typing import Any
 from .protocol import VirtualEcuCore
 
 
+def _parse_positive_baudrate(raw: object) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+        raise TypeError("baudrate must be a positive integer")
+    baudrate = int(raw)
+    if baudrate <= 0:
+        raise ValueError(f"baudrate must be positive, got {baudrate}")
+    return baudrate
+
+
 @dataclass
 class _ClientConn:
     sock: socket.socket
@@ -25,6 +34,7 @@ class _ClientConn:
     subscribed_can: bool = False
     used_data: bool = False
     closed: bool = False
+    kline_baudrate: int | None = None
 
     def send(self, payload: dict[str, Any]) -> bool:
         raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
@@ -350,11 +360,34 @@ class VirtualEcuServer:
         for rx_id, rx_data, is_ext in responses:
             self._broadcast_can_frame(_frame_message(rx_id, rx_data, is_extended_id=is_ext))
 
+    def _handle_kline_set_baudrate(self, client: _ClientConn, msg: dict[str, Any]) -> None:
+        client.used_data = True
+        try:
+            baudrate = _parse_positive_baudrate(msg["baudrate"])
+            with self._lock:
+                setter = getattr(self.core, "handle_kline_set_baudrate", None)
+                if callable(setter):
+                    setter(baudrate)
+                client.kline_baudrate = baudrate
+        except (KeyError, ValueError, TypeError) as exc:
+            client.send({"type": "error", "error": str(exc)})
+            return
+        client.send({"type": "kline_baudrate", "baudrate": baudrate})
+
     def _handle_kline_tx(self, client: _ClientConn, msg: dict[str, Any]) -> None:
         client.used_data = True
         try:
             raw = bytes.fromhex(str(msg.get("data_hex", "")))
             with self._lock:
+                setter = getattr(self.core, "handle_kline_set_baudrate", None)
+                if callable(setter):
+                    effective_baud = client.kline_baudrate
+                    if effective_baud is None:
+                        default_baud = getattr(self.core, "default_kline_baudrate", None)
+                        if isinstance(default_baud, int) and not isinstance(default_baud, bool):
+                            effective_baud = default_baud
+                    if effective_baud is not None:
+                        setter(effective_baud)
                 resp = self.core.handle_kline_bytes(raw)
         except (KeyError, ValueError, TypeError) as exc:
             client.send({"type": "error", "error": str(exc)})
@@ -368,6 +401,7 @@ class VirtualEcuServer:
             "can_subscribe": lambda: self._handle_can_subscribe(client, msg),
             "vbat_read": lambda: self._handle_vbat_read(client),
             "can_tx": lambda: self._handle_can_tx(client, msg),
+            "kline_set_baudrate": lambda: self._handle_kline_set_baudrate(client, msg),
             "kline_tx": lambda: self._handle_kline_tx(client, msg),
         }
         handler = handlers.get(mtype)

@@ -1092,3 +1092,118 @@ print(json.dumps(payload))
     assert data["ok"] is True
     assert data["pyside6_imported"] is False
     assert data["shiboken6_imported"] is False
+
+
+def test_virtual_kline_connection_set_baudrate_contract(
+    studio_dir: Path,
+    studio_python: Path,
+) -> None:
+    with VirtualEcuProcess(broadcast_hz=0.0) as proc:
+        script = f"""
+import json, socket, threading
+from pathlib import Path
+
+from nulz.plugins.host import PluginHost
+from nulz.rom.providers import default_format_registry
+from nulz.transport.base import TransportConfig, TransportError
+
+ecu_addr = {proc.address!r}
+plugins_dir = Path({str(LAB_PLUGINS_DIR)!r})
+
+host = PluginHost(rom_formats=default_format_registry())
+recs = host.load_core(
+    include_entry_points=False,
+    plugin_dirs=(plugins_dir,),
+    enabled_ids=({ECU_PACK_ID!r},),
+)
+assert any(r.plugin_id == {ECU_PACK_ID!r} and r.state == "loaded" for r in recs)
+
+kline_provider = host.transports.get("e2e-virtual-kline")
+assert kline_provider is not None
+
+cfg = TransportConfig(interface="kline", channel=ecu_addr, bitrate=10400)
+conn = kline_provider.open(cfg)
+try:
+    assert conn.baudrate == 10400
+    conn.set_baudrate(125000)
+    assert conn.baudrate == 125000
+
+    for bad, exc_type in ((0, ValueError), (-1, ValueError), (True, TypeError)):
+        raised = False
+        try:
+            conn.set_baudrate(bad)
+        except exc_type:
+            raised = True
+        assert raised, (bad, exc_type)
+        assert conn.baudrate == 125000
+finally:
+    conn.close()
+
+# Closed connection raises TransportError without mutating baudrate.
+closed_raised = False
+try:
+    conn.set_baudrate(62500)
+except TransportError:
+    closed_raised = True
+assert closed_raised is True
+assert conn.baudrate == 125000
+
+# Reopening resets local baudrate to config.bitrate to stay aligned with fresh TCP socket.
+conn.open()
+try:
+    assert conn.baudrate == 10400
+    conn.set_baudrate(62500)
+    assert conn.baudrate == 62500
+finally:
+    conn.close()
+
+# Server error or mismatched response type must raise TransportError without mutating baudrate.
+responses = [
+    {{"type": "error", "error": "rejected"}},
+    {{"type": "pong"}},
+    {{"type": "kline_baudrate", "baudrate": -5}},
+]
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.bind(("127.0.0.1", 0))
+srv.listen(4)
+srv_port = int(srv.getsockname()[1])
+
+def _serve() -> None:
+    try:
+        client, _addr = srv.accept()
+        with client:
+            buf = b""
+            for payload in responses:
+                while b"\\n" not in buf:
+                    chunk = client.recv(4096)
+                    if not chunk:
+                        return
+                    buf += chunk
+                _line, buf = buf.split(b"\\n", 1)
+                client.sendall((json.dumps(payload) + "\\n").encode("utf-8"))
+    finally:
+        srv.close()
+
+t = threading.Thread(target=_serve, daemon=True)
+t.start()
+
+err_conn = kline_provider.open(
+    TransportConfig(interface="kline", channel=f"127.0.0.1:{{srv_port}}", bitrate=10400)
+)
+try:
+    for target in (62500, 100000, 125000):
+        raised = False
+        try:
+            err_conn.set_baudrate(target)
+        except TransportError:
+            raised = True
+        assert raised is True, target
+        assert err_conn.baudrate == 10400
+finally:
+    err_conn.close()
+t.join(timeout=2.0)
+
+print(json.dumps({{"ok": True}}))
+"""
+        data = _run_studio_python(studio_dir, studio_python, script)
+        assert data["ok"] is True

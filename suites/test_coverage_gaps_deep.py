@@ -357,13 +357,31 @@ def test_cursor_agent_store_db_protobuf_and_wal_json_context_usage(
             description="context_label showing 64.0k / 128k (50%) from WAL JSON store.db",
         )
 
+        def _read_cursor_store_usages() -> dict[int, dict[str, Any]]:
+            found: dict[int, dict[str, Any]] = {}
+            sessions_dir = session.config_dir / "agent_sessions"
+            if not sessions_dir.is_dir():
+                return found
+            for meta_file in sessions_dir.rglob("session.json"):
+                with contextlib.suppress(OSError, ValueError):
+                    doc = json.loads(meta_file.read_text(encoding="utf-8"))
+                    cu = doc.get("context_usage") if isinstance(doc, dict) else None
+                    if isinstance(cu, dict) and cu.get("source") == "cursor_store_db":
+                        found[int(cu.get("used_tokens", 0))] = cu
+            return found
+
         usages: dict[int, dict[str, Any]] = {}
-        for meta_file in (session.config_dir / "agent_sessions").rglob("*.json"):
-            with contextlib.suppress(OSError, ValueError):
-                doc = json.loads(meta_file.read_text(encoding="utf-8"))
-                cu = doc.get("context_usage") if isinstance(doc, dict) else None
-                if isinstance(cu, dict) and cu.get("source") == "cursor_store_db":
-                    usages[int(cu.get("used_tokens", 0))] = cu
+
+        def _both_usages_persisted() -> bool:
+            nonlocal usages
+            usages = _read_cursor_store_usages()
+            return {40_000, 64_000} <= usages.keys()
+
+        _wait_until(
+            _both_usages_persisted,
+            timeout=10.0,
+            description="persisted cursor_store_db context_usage in agent_sessions/*/session.json",
+        )
 
         assert usages[40_000]["input_tokens"] == 24_000
         assert usages[40_000]["output_tokens"] == 6_000

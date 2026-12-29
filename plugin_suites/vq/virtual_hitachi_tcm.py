@@ -17,7 +17,20 @@ from __future__ import annotations
 import struct
 from typing import Any
 
-from .vq_rom_fixture import build_tcm_mpc555_synthetic_rom
+from .virtual_hitachi_tcm_bl import (
+    AN50_SRAM_PCB_TEMP_C_P40,
+    AN50_SRAM_PCB_TEMP_MV,
+    TCM_KLINE_INIT_BAUDRATE,
+    an50_raw_to_celsius,
+    celsius_to_an50_raw,
+    dispatch_tcm_bootloader_pdu,
+    handle_tcm_bl_sid1a,
+    handle_tcm_sid10,
+    handle_tcm_sid11,
+    power_cycle_tcm,
+    sync_tcm_an50_sram,
+)
+from .vq_rom_fixture import MPC555_ROM_SIZE, build_tcm_mpc555_synthetic_rom
 
 TCM_FLASH_START = 0x000000
 TCM_FLASH_END = 0x06FFFF
@@ -124,6 +137,11 @@ def build_initial_tcm_kline_sram() -> dict[int, int]:
         assert len(raw) == expected_len
         for off, byte in enumerate(raw):
             sram[ram_addr + off] = byte
+    an50_raw = celsius_to_an50_raw(35.0)
+    an50_mv = round(an50_raw * 5000.0 / 1023.0)
+    sram[AN50_SRAM_PCB_TEMP_MV] = (an50_mv >> 8) & 0xFF
+    sram[AN50_SRAM_PCB_TEMP_MV + 1] = an50_mv & 0xFF
+    sram[AN50_SRAM_PCB_TEMP_C_P40] = max(0, min(255, round(an50_raw_to_celsius(an50_raw)) + 40))
     return sram
 
 
@@ -188,7 +206,11 @@ def _handle_tcm_sid23(st: Any, pdu: bytes) -> bytes:
     addr = (pdu[1] << 16) | (pdu[2] << 8) | pdu[3]
     length = pdu[4]
     data = _read_tcm_mem(st, addr, length)
-    return b"\x63" + data if data is not None else _kline_nrc(st, 0x23, 0x31)
+    if data is not None:
+        if addr < MPC555_ROM_SIZE:
+            st.tcm_bl.flash_read_count += 1
+        return b"\x63" + data
+    return _kline_nrc(st, 0x23, 0x31)
 
 
 def _handle_tcm_sid22(st: Any, pdu: bytes) -> bytes:
@@ -368,7 +390,7 @@ def _handle_tcm_sid14(st: Any, pdu: bytes) -> bytes:
 
 
 def _record_tcm_pdu(st: Any, pdu: bytes) -> None:
-    if pdu[0] == 0x23:
+    if pdu[0] in (0x23, 0x36):
         return
     log = st.tcm_kline_pdu_log
     if len(log) >= _PDU_LOG_MAX:
@@ -388,24 +410,30 @@ def _handle_tcm_legacy_dtc(st: Any, pdu: bytes) -> bytes:
 
 def _handle_tcm_session_or_comm(st: Any, pdu: bytes) -> bytes | None:
     sid = pdu[0]
+    bl = st.tcm_bl
+    resp: bytes | None = None
     if sid == 0x81:
+        bl.comm_active = True
         st.tcm_kline_session = 0x81
         st.tcm_kline_monitor_entries.clear()
         st.tcm_kline_dynamic_2c_spans.clear()
-        return b"\xc1\xe9\x8f"
-    if sid == 0x82:
+        resp = b"\xc1\xdf\x8f" if bl.in_bootloader else b"\xc1\xe9\x8f"
+    elif sid == 0x82:
+        bl.comm_active = False
         st.tcm_kline_session = 0x81
+        bl.ecu_baudrate = TCM_KLINE_INIT_BAUDRATE
         st.tcm_kline_monitor_entries.clear()
         st.tcm_kline_dynamic_2c_spans.clear()
-        return b"\xc2"
-    if sid == 0x3E:
-        return b"\x7e"
-    if sid == 0x10 and len(pdu) >= 2:
-        st.tcm_kline_session = pdu[1]
-        return b"\x50" + pdu[1:]
-    if sid == 0x83:
-        return b"\xc3" + pdu[1:]
-    return None
+        resp = b"\xc2"
+    elif sid == 0x3E:
+        resp = b"\x7e"
+    elif sid == 0x10:
+        resp = handle_tcm_sid10(st, pdu)
+    elif sid == 0x11:
+        resp = handle_tcm_sid11(st, pdu)
+    elif sid == 0x83:
+        resp = b"\xc3" + pdu[1:]
+    return resp
 
 
 _TCM_SID_DISPATCH = {
@@ -427,11 +455,17 @@ def dispatch_tcm_kline_pdu(st: Any, pdu: bytes) -> bytes | None:
     """Dispatch one RE5R05A ``31000-JK04C`` K-Line KWP2000 / DDL2 request PDU."""
     if not pdu:
         return None
+    if st.tcm_bl.host_baudrate != st.tcm_bl.ecu_baudrate:
+        return None
     _record_tcm_pdu(st, pdu)
     sid = pdu[0]
     comm_resp = _handle_tcm_session_or_comm(st, pdu)
     if comm_resp is not None:
         return comm_resp
+    if st.tcm_bl.in_bootloader:
+        if sid == 0x1A:
+            return handle_tcm_bl_sid1a(st, pdu)
+        return dispatch_tcm_bootloader_pdu(st, pdu)
     handler = _TCM_SID_DISPATCH.get(sid)
     return handler(st, pdu) if handler is not None else _kline_nrc(st, sid, 0x11)
 
@@ -455,6 +489,40 @@ def _clamp_s8(val: float) -> int:
     return max(-128, min(127, round(val))) & 0xFF
 
 
+def _apply_tcm_bl_patch(st: Any, msg: dict[str, Any]) -> None:
+    bl = st.tcm_bl
+    if msg.get("tcm_rom_hex") is not None:
+        raw_rom = bytes.fromhex(str(msg["tcm_rom_hex"]))
+        if len(raw_rom) != MPC555_ROM_SIZE:
+            raise ValueError(f"tcm_rom_hex must be {MPC555_ROM_SIZE} bytes, got {len(raw_rom)}")
+        st.tcm_rom = bytearray(raw_rom)
+    if msg.get("pcb_temp_c") is not None:
+        bl.an50_raw = celsius_to_an50_raw(float(msg["pcb_temp_c"]))
+        sync_tcm_an50_sram(st)
+    if msg.get("atf_temp_1_c") is not None:
+        _set_tcm_did_bytes(st, 0x110B, bytes((_clamp_u8(float(msg["atf_temp_1_c"]) + 40.0),)))
+    if msg.get("atf_temp_2_c") is not None:
+        _set_tcm_did_bytes(st, 0x110C, bytes((_clamp_u8(float(msg["atf_temp_2_c"]) + 40.0),)))
+    if msg.get("engine_rpm") is not None:
+        _set_tcm_did_bytes(st, 0x1107, bytes((_clamp_u8(float(msg["engine_rpm"]) / 32.0),)))
+    if msg.get("battery_voltage_v") is not None:
+        _set_tcm_did_bytes(st, 0x110F, bytes((_clamp_u8(float(msg["battery_voltage_v"]) / 0.08),)))
+    for key in ("erase_pending_polls", "sum16_pending_polls"):
+        if msg.get(key) is not None:
+            setattr(bl, key, max(0, int(msg[key])))
+    for key in ("vpp_present", "inject_sum16_mismatch"):
+        if msg.get(key) is not None:
+            setattr(bl, key, bool(msg[key]))
+    for key in ("abort_after_transfer_chunks", "inject_transfer_nrc"):
+        if key in msg:
+            raw = msg[key]
+            setattr(bl, key, None if raw is None else int(raw))
+    if msg.get("in_bootloader") is not None:
+        bl.in_bootloader = bool(msg["in_bootloader"])
+    if msg.get("power_cycle"):
+        power_cycle_tcm(st)
+
+
 def apply_tcm_kline_state_patch(st: Any, msg: dict[str, Any]) -> dict[str, Any]:
     """Apply control-channel updates to TCM K-Line SRAM DIDs, IDs, freeze-frame, and flags."""
     for flag in ("allow_0xa2", "allow_0xac", "allow_0x2c", "allow_0x12"):
@@ -469,6 +537,10 @@ def apply_tcm_kline_state_patch(st: Any, msg: dict[str, Any]) -> dict[str, Any]:
     if msg.get("clear_logs"):
         st.tcm_kline_pdu_log.clear()
         st.tcm_kline_sid14_levels.clear()
+        st.tcm_bl.erase_history.clear()
+        st.tcm_bl.download_history.clear()
+        st.tcm_bl.flash_read_count = 0
+        st.tcm_bl.baud_history = [st.tcm_bl.ecu_baudrate]
     raw_dids = msg.get("dids")
     if isinstance(raw_dids, dict):
         for raw_key, raw_hex in raw_dids.items():
@@ -480,6 +552,7 @@ def apply_tcm_kline_state_patch(st: Any, msg: dict[str, Any]) -> dict[str, Any]:
             addr = int(raw_key, 0) if isinstance(raw_key, str) else int(raw_key)
             for off, byte in enumerate(bytes.fromhex(str(raw_hex))):
                 st.tcm_kline_sram[addr + off] = byte
+    _apply_tcm_bl_patch(st, msg)
     if "freeze_frame" in msg:
         ff = msg["freeze_frame"]
         if ff is None:
@@ -521,6 +594,7 @@ def apply_tcm_kline_state_patch(st: Any, msg: dict[str, Any]) -> dict[str, Any]:
         "allow_0xac": st.tcm_kline_allow_0xac,
         "allow_0x2c": st.tcm_kline_allow_0x2c,
         "allow_0x12": st.tcm_kline_allow_0x12,
+        "in_bootloader": st.tcm_bl.in_bootloader,
     }
 
 

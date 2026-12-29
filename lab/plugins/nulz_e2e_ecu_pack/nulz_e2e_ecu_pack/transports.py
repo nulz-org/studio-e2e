@@ -366,6 +366,7 @@ class VirtualKlineConnection(TransportConnection):
             self._link = _TcpJsonLines(host, port)
         except OSError as exc:
             raise TransportError(f"failed to connect to VirtualECU {host}:{port}: {exc}") from exc
+        self._baudrate = int(self.config.bitrate)
         self._open = True
 
     def write_bytes(self, data: bytes, *, strip_echo: bool = True) -> int:
@@ -411,7 +412,28 @@ class VirtualKlineConnection(TransportConnection):
         return self.read_bytes(4096)
 
     def set_baudrate(self, baudrate: int) -> None:
-        self._baudrate = int(baudrate)
+        if isinstance(baudrate, bool):
+            raise TypeError("baudrate must be a positive integer")
+        baud = int(baudrate)
+        if baud <= 0:
+            raise ValueError(f"baudrate must be positive, got {baud}")
+        with self._io_lock:
+            if not self._open or self._link is None:
+                raise TransportError("VirtualKline connection is closed")
+            self._link.send({"type": "kline_set_baudrate", "baudrate": baud})
+            resp = self._link.recv_json(timeout_s=2.0)
+            if resp is None:
+                raise TransportError("VirtualECU kline_set_baudrate timed out")
+            if resp.get("type") == "error":
+                raise TransportError(str(resp.get("error", "VirtualECU kline_set_baudrate error")))
+            if resp.get("type") != "kline_baudrate":
+                raise TransportError(
+                    f"unexpected VirtualECU kline_set_baudrate response: {resp.get('type')!r}"
+                )
+            raw_baud = resp.get("baudrate", baud)
+            if isinstance(raw_baud, bool) or not isinstance(raw_baud, int) or raw_baud <= 0:
+                raise TransportError(f"invalid VirtualECU kline_baudrate payload: {raw_baud!r}")
+            self._baudrate = raw_baud
 
     @property
     def baudrate(self) -> int:

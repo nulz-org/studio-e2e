@@ -859,17 +859,21 @@ def test_vq_tcm_kline_jk04d_verified_sram_0x2c_gating_and_flasher_id(
 
 
 _TCM_FLASHER_FSM_PROBE_SCRIPT = r"""
-import hashlib, importlib, json, sys
+import hashlib, json, sys
 from pathlib import Path
 from nulz.flashing.engine import FlashStateMachine
 from nulz.flashing.types import FlashPolicy, expected_confirmation_token
 from nulz.plugins.builtins import create_plugin_host
 from nulz.plugins.host_discovery import load_dir_plugin
 from nulz.rom.defs import load_definition_pack
+from nulz_studio_sdk import TransportConfig
+from lab.virtual_ecu.client import VirtualEcuControlClient
 
 vq_dir = Path(sys.argv[1])
-jk04c_stock = Path(sys.argv[2]).read_bytes()
-backup_dir = Path(sys.argv[3])
+ecu_pack_dir = Path(sys.argv[2])
+addr = sys.argv[3]
+jk04c_stock = Path(sys.argv[4]).read_bytes()
+backup_dir = Path(sys.argv[5])
 
 host = create_plugin_host(
     include_dbc=False,
@@ -878,21 +882,23 @@ host = create_plugin_host(
     include_entry_points=False,
 )
 vq_rec = load_dir_plugin(host, vq_dir, disabled=frozenset())
+ecu_rec = load_dir_plugin(
+    host,
+    ecu_pack_dir,
+    disabled=frozenset(),
+    enabled=frozenset({"nulz.e2e.ecu_pack"}),
+)
 assert vq_rec.state == "loaded", f"nulz.vq failed: {vq_rec.state} {vq_rec.error}"
+assert ecu_rec.state == "loaded", f"ecu pack failed: {ecu_rec.state} {ecu_rec.error}"
 
 pack = load_definition_pack(host.bundled_rom_definition_paths()[0])
 jk04c_def = pack.match_image(jk04c_stock)
 assert jk04c_def is not None, "Bundled ROM defs failed to match JK04C"
 
 bosch = next((p for p in host.checksums.providers() if p.provider_id == "bosch-mpc555"), None)
+kline_prov = host.transports.get("e2e-virtual-kline")
 tcm = host.flash_providers.get("nissan.tcm.re5r05a_mpc555")
-assert bosch is not None and tcm is not None
-
-pkg_name = tcm.__class__.__module__.rsplit(".", 1)[0]
-sim_mod = importlib.import_module(f"{pkg_name}.tcm_flasher_sim")
-sim = sim_mod.BoschGs19TcmSimulator(jk04c_stock)
-sim.erase_pending_polls = 0
-sim.sum16_pending_polls = 0
+assert bosch is not None and kline_prov is not None and tcm is not None
 
 tcm.set_read_baudrate(125_000)
 tcm.set_write_baudrate(125_000)
@@ -909,6 +915,18 @@ abort_dirty = bytearray(cobb_tuned)
 abort_dirty[0x0602C8] ^= 0x09
 dac_abort = bosch.recalculate(abort_dirty, jk04c_def)
 
+stock_sha = hashlib.sha256(jk04c_stock).hexdigest()
+boot_sha = hashlib.sha256(jk04c_stock[:0x10000]).hexdigest()
+dac_sha = hashlib.sha256(dac_tuned).hexdigest()
+cobb_sha = hashlib.sha256(cobb_tuned).hexdigest()
+
+kline_cfg = TransportConfig(
+    provider_id="e2e-virtual-kline",
+    interface="kline",
+    channel=addr,
+    bitrate=10400,
+    listen_only=False,
+)
 machine = FlashStateMachine(checksum_registry=host.checksums)
 pol_block = FlashPolicy(
     read_only=False,
@@ -961,146 +979,160 @@ def _summary(outcome):
     }
 
 
-ident0 = tcm.identify_ecu(sim)
+with VirtualEcuControlClient.from_addr(addr) as ctrl, kline_prov.open(kline_cfg) as kline_conn:
+    ctrl.command("set_vbat", voltage=12.6)
+    ctrl.command(
+        "set_tcm_kline_state",
+        pcb_temp_c=35.0,
+        atf_temp_1_c=35.0,
+        atf_temp_2_c=35.0,
+        engine_rpm=0.0,
+        battery_voltage_v=12.6,
+        erase_pending_polls=0,
+        sum16_pending_polls=0,
+    )
+    ident0 = tcm.identify_ecu(kline_conn)
 
-# 1. DAC14933 block write via FlashStateMachine (prime_reference + write_blocks + 125k 0x06 baud).
-sim.rx_pdus.clear()
-sim.erase_history.clear()
-sim.download_history.clear()
-tok_dac = expected_confirmation_token(ident0.display_id, hashlib.sha256(dac_tuned).hexdigest())
-dac_out = machine.write_rom(
-    tcm,
-    sim,
-    dac_tuned,
-    rom_definition=jk04c_def,
-    policy=pol_block,
-    confirmed=True,
-    confirm_token=tok_dac,
-    mode="block",
-    reference_image=jk04c_stock,
-)
-dac_flash_reads = sum(
-    1 for p in sim.rx_pdus if p and p[0] == 0x23 and int.from_bytes(p[1:4], "big") < 0x70000
-)
-dac_state = {
-    "outcome": _summary(dac_out),
-    "flash_matches": bytes(sim.flash) == dac_tuned,
-    "in_bootloader": bool(sim.in_bootloader),
-    "erase_history": [[int(s), int(e)] for s, e in sim.erase_history],
-    "download_history": [[int(a), int(n), int(f)] for a, n, f in sim.download_history],
-    "baud_125k_used": 125_000 in sim.baud_history and b"\x10\x85\x06\x01\xe8\x48" in sim.rx_pdus,
-    "flash_read_count": dac_flash_reads,
-}
+    # 1. DAC14933 block write via FlashStateMachine (prime_reference + write_blocks + 125k 0x06).
+    ctrl.command("set_tcm_kline_state", clear_logs=True)
+    tok_dac = expected_confirmation_token(ident0.display_id, dac_sha)
+    dac_out = machine.write_rom(
+        tcm,
+        kline_conn,
+        dac_tuned,
+        rom_definition=jk04c_def,
+        policy=pol_block,
+        confirmed=True,
+        confirm_token=tok_dac,
+        mode="block",
+        reference_image=jk04c_stock,
+    )
+    st_dac = ctrl.get_stats()
+    dac_state = {
+        "outcome": _summary(dac_out),
+        "flash_matches": st_dac["tcm_rom_sha256"] == dac_sha,
+        "in_bootloader": bool(st_dac["tcm_in_bootloader"]),
+        "erase_history": st_dac["tcm_erase_history"],
+        "download_history": st_dac["tcm_download_history"],
+        "baud_125k_used": (
+            125_000 in st_dac["tcm_baud_history"]
+            and "10850601E848" in st_dac["tcm_kline_pdu_log"]
+        ),
+        "flash_read_count": int(st_dac["tcm_flash_read_count"]),
+    }
 
-# 2. COBB0202 block write with require_readback_backup=True (read_rom -> _last_read ->
-#    write_blocks) promotes cleanly to 384 KiB non-BL commit-last write.
-sim.rx_pdus.clear()
-sim.erase_history.clear()
-sim.download_history.clear()
-tok_cobb = expected_confirmation_token(ident0.display_id, hashlib.sha256(cobb_tuned).hexdigest())
-cobb_out = machine.write_rom(
-    tcm,
-    sim,
-    cobb_tuned,
-    rom_definition=jk04c_def,
-    policy=pol_block_backup,
-    confirmed=True,
-    confirm_token=tok_cobb,
-    mode="block",
-)
-cobb_flash_reads = sum(
-    1 for p in sim.rx_pdus if p and p[0] == 0x23 and int.from_bytes(p[1:4], "big") < 0x70000
-)
-cobb_backup_path = cobb_out.backup_path
-cobb_state = {
-    "outcome": _summary(cobb_out),
-    "backup_path": "" if cobb_backup_path is None else str(cobb_backup_path),
-    "backup_matches_pre_write": (
-        cobb_backup_path is not None and cobb_backup_path.read_bytes() == dac_tuned
-    ),
-    "flash_read_count": cobb_flash_reads,
-    "flash_matches": bytes(sim.flash) == cobb_tuned,
-    "boot_untouched": bytes(sim.flash[:0x10000]) == jk04c_stock[:0x10000],
-    "in_bootloader": bool(sim.in_bootloader),
-    "erase_history": [[int(s), int(e)] for s, e in sim.erase_history],
-    "download_history": [[int(a), int(n), int(f)] for a, n, f in sim.download_history],
-}
+    # 2. COBB0202 block write with require_readback_backup=True (read_rom -> _last_read ->
+    #    write_blocks) promotes cleanly to 384 KiB non-BL commit-last write.
+    ctrl.command("set_tcm_kline_state", clear_logs=True)
+    tok_cobb = expected_confirmation_token(ident0.display_id, cobb_sha)
+    cobb_out = machine.write_rom(
+        tcm,
+        kline_conn,
+        cobb_tuned,
+        rom_definition=jk04c_def,
+        policy=pol_block_backup,
+        confirmed=True,
+        confirm_token=tok_cobb,
+        mode="block",
+    )
+    st_cobb = ctrl.get_stats()
+    cobb_backup_path = cobb_out.backup_path
+    cobb_state = {
+        "outcome": _summary(cobb_out),
+        "backup_path": "" if cobb_backup_path is None else str(cobb_backup_path),
+        "backup_matches_pre_write": (
+            cobb_backup_path is not None and cobb_backup_path.read_bytes() == dac_tuned
+        ),
+        "flash_read_count": int(st_cobb["tcm_flash_read_count"]),
+        "flash_matches": st_cobb["tcm_rom_sha256"] == cobb_sha,
+        "boot_untouched": st_cobb["tcm_boot_sha256"] == boot_sha,
+        "in_bootloader": bool(st_cobb["tcm_in_bootloader"]),
+        "erase_history": st_cobb["tcm_erase_history"],
+        "download_history": st_cobb["tcm_download_history"],
+    }
 
-# 3. Running engine preflight guard fails closed BEFORE sending SID 0x10 0x85.
-sim.rx_pdus.clear()
-sim.erase_history.clear()
-sim.engine_rpm = 900.0
-koeo_out = machine.write_rom(
-    tcm,
-    sim,
-    dac_tuned,
-    rom_definition=jk04c_def,
-    policy=pol_block,
-    confirmed=True,
-    confirm_token=tok_dac,
-    mode="block",
-    reference_image=cobb_tuned,
-)
-koeo_state = {
-    "outcome": _summary(koeo_out),
-    "sent_10_85": any(p.startswith(b"\x10\x85") for p in sim.rx_pdus),
-    "erase_history": [[int(s), int(e)] for s, e in sim.erase_history],
-    "flash_unchanged": bytes(sim.flash) == cobb_tuned,
-}
-sim.engine_rpm = 0.0
+    # 3. Running engine preflight guard fails closed BEFORE sending SID 0x10 0x85.
+    ctrl.command("set_tcm_kline_state", clear_logs=True, engine_rpm=900.0)
+    koeo_out = machine.write_rom(
+        tcm,
+        kline_conn,
+        dac_tuned,
+        rom_definition=jk04c_def,
+        policy=pol_block,
+        confirmed=True,
+        confirm_token=tok_dac,
+        mode="block",
+        reference_image=cobb_tuned,
+    )
+    st_koeo = ctrl.get_stats()
+    koeo_state = {
+        "outcome": _summary(koeo_out),
+        "sent_10_85": any(p.startswith("1085") for p in st_koeo["tcm_kline_pdu_log"]),
+        "erase_history": st_koeo["tcm_erase_history"],
+        "flash_unchanged": st_koeo["tcm_rom_sha256"] == cobb_sha,
+    }
+    ctrl.command("set_tcm_kline_state", engine_rpm=0.0)
 
-# 4. Mid-transfer abort leaves commit sentinel erased -> resident BL -> recover_ecu + verify_rom.
-sim.abort_after_transfer_chunks = 5
-tok_abort = expected_confirmation_token(ident0.display_id, hashlib.sha256(dac_abort).hexdigest())
-abort_out = machine.write_rom(
-    tcm,
-    sim,
-    dac_abort,
-    rom_definition=jk04c_def,
-    policy=pol_block,
-    confirmed=True,
-    confirm_token=tok_abort,
-    mode="block",
-    reference_image=cobb_tuned,
-)
-sentinel_erased = bytes(sim.flash[0x060000:0x060040]) == b"\xff" * 64
-sim.power_cycle()
-bl_ident = tcm.identify_ecu(sim)
+    # 4. Mid-transfer abort leaves commit sentinel erased -> resident BL -> recover_ecu + verify.
+    ctrl.command("set_tcm_kline_state", abort_after_transfer_chunks=5)
+    abort_sha = hashlib.sha256(dac_abort).hexdigest()
+    tok_abort = expected_confirmation_token(ident0.display_id, abort_sha)
+    abort_out = machine.write_rom(
+        tcm,
+        kline_conn,
+        dac_abort,
+        rom_definition=jk04c_def,
+        policy=pol_block,
+        confirmed=True,
+        confirm_token=tok_abort,
+        mode="block",
+        reference_image=cobb_tuned,
+    )
+    sentinel_hex = ctrl.command("read_tcm_flash_slice", addr=0x060000, size=64)["data_hex"]
+    sentinel_erased = sentinel_hex == ("FF" * 64)
+    ctrl.command("set_tcm_kline_state", power_cycle=True, abort_after_transfer_chunks=None)
+    bl_ident = tcm.identify_ecu(kline_conn)
 
-sim.abort_after_transfer_chunks = None
-bl_token = expected_confirmation_token(
-    bl_ident.display_id,
-    hashlib.sha256(jk04c_stock).hexdigest(),
-    operation="recovery",
-)
-rec_out = machine.recover_ecu(
-    tcm,
-    sim,
-    jk04c_stock,
-    rom_definition=jk04c_def,
-    policy=pol_recover,
-    confirmed=True,
-    confirm_token=bl_token,
-)
-assert rec_out.ok, f"FlashStateMachine.recover_ecu failed: {rec_out!r}"
-recovery_state = {
-    "abort_outcome": _summary(abort_out),
-    "sentinel_erased": sentinel_erased,
-    "bl_ident": {
-        "ecu_id": bl_ident.ecu_id,
-        "in_bootloader": bool(bl_ident.in_bootloader),
-        "bootloader_hw": bl_ident.extra.get("bootloader_hw", ""),
-    },
-    "recover_outcome": _summary(rec_out),
-    "flash_restored": bytes(sim.flash) == jk04c_stock,
-    "in_bootloader_after": bool(sim.in_bootloader),
-}
+    bl_token = expected_confirmation_token(
+        bl_ident.display_id,
+        stock_sha,
+        operation="recovery",
+    )
+    rec_out = machine.recover_ecu(
+        tcm,
+        kline_conn,
+        jk04c_stock,
+        rom_definition=jk04c_def,
+        policy=pol_recover,
+        confirmed=True,
+        confirm_token=bl_token,
+    )
+    assert rec_out.ok, f"FlashStateMachine.recover_ecu failed: {rec_out!r}"
+    st_rec = ctrl.get_stats()
+    recovery_state = {
+        "abort_outcome": _summary(abort_out),
+        "sentinel_erased": sentinel_erased,
+        "bl_ident": {
+            "ecu_id": bl_ident.ecu_id,
+            "in_bootloader": bool(bl_ident.in_bootloader),
+            "bootloader_hw": bl_ident.extra.get("bootloader_hw", ""),
+        },
+        "recover_outcome": _summary(rec_out),
+        "flash_restored": st_rec["tcm_rom_sha256"] == stock_sha,
+        "in_bootloader_after": bool(st_rec["tcm_in_bootloader"]),
+    }
 
-# 5. Direct read_sram() (26 KiB) and reboot_ecu() (SID 0x11 0x01) on recovered Application TCM.
-sim.sram[0:16] = b"GS19_E2E_SRAM_OK"
-sim.sram[-8:] = b"TAIL_555"
-sram_bytes = tcm.read_sram(sim)
-reboot_res = tcm.reboot_ecu(sim)
+    # 5. Direct read_sram() (26 KiB) and reboot_ecu() (SID 0x11 0x01) on recovered Application TCM.
+    ctrl.command(
+        "set_tcm_kline_state",
+        sram={
+            "0x3F9800": b"GS19_E2E_SRAM_OK".hex().upper(),
+            "0x3FFFF8": b"TAIL_555".hex().upper(),
+        },
+    )
+    sram_bytes = tcm.read_sram(kline_conn)
+    reboot_res = tcm.reboot_ecu(kline_conn)
+    st_reboot = ctrl.get_stats()
 
 payload = {
     "dac": dac_state,
@@ -1116,7 +1148,7 @@ payload = {
         "ok": bool(reboot_res.ok),
         "ecu_modified": bool(reboot_res.ecu_modified),
         "detail": str(reboot_res.detail),
-        "in_bootloader": bool(sim.in_bootloader),
+        "in_bootloader": bool(st_reboot["tcm_in_bootloader"]),
     },
 }
 print("__NULZ_VQ_E2E_JSON__:" + json.dumps(payload))
@@ -1130,11 +1162,10 @@ def test_vq_tcm_mpc555_flash_state_machine_write_recovery_and_reboot(
     vq_plugin_dir: Path,
     tmp_path: Path,
 ) -> None:
-    """Verify FlashStateMachine <-> NissanTcmFlashProvider write/recovery/SRAM/reboot flows."""
+    """Verify FlashStateMachine <-> NissanTcmFlashProvider flows over e2e-virtual-kline."""
     if studio_bin is not None:
         reason = (
-            "VQ TCM FlashStateMachine integration harness requires source checkout "
-            "(uses in-memory BoschGs19TcmSimulator from nulz.vq plugin)"
+            "Direct FlashStateMachine <-> NissanTcmFlashProvider probe requires source checkout"
         )
         pytest.skip(reason)  # ty: ignore[invalid-argument-type, too-many-positional-arguments]
 
@@ -1144,13 +1175,25 @@ def test_vq_tcm_mpc555_flash_state_machine_write_recovery_and_reboot(
     backup_dir.mkdir()
     stock_path.write_bytes(jk04c_stock)
 
-    probe = _run_studio_python_json(
-        studio_dir,
-        studio_python,
-        _TCM_FLASHER_FSM_PROBE_SCRIPT,
-        [str(vq_plugin_dir / _VQ_PLUGIN_ID), str(stock_path), str(backup_dir)],
-        timeout=120.0,
-    )
+    server = VirtualHitachiServer(host="127.0.0.1", port=0, broadcast_hz=0.0, cal_id="JK08A")
+    server.start()
+    try:
+        addr = f"{server.host}:{server.port}"
+        probe = _run_studio_python_json(
+            studio_dir,
+            studio_python,
+            _TCM_FLASHER_FSM_PROBE_SCRIPT,
+            [
+                str(vq_plugin_dir / _VQ_PLUGIN_ID),
+                str(_ECU_PACK_PLUGIN_DIR),
+                addr,
+                str(stock_path),
+                str(backup_dir),
+            ],
+            timeout=180.0,
+        )
+    finally:
+        server.stop()
 
     dac = probe["dac"]
     assert dac["outcome"]["ok"] is True, dac
