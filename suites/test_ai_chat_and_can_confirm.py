@@ -448,7 +448,10 @@ def test_can_tx_confirm_card_layout_theme_warning_and_system_prompt(
             },
             settings_overrides={
                 "theme": "dark",
-                "dock_widths": {"agent_chat": 520},
+                # Request the full agent dock max_width (640, clamped to 580 on initial
+                # settings load) so Windows offscreen fallback glyphs still leave slack
+                # for the stretch spacer between Deny and Approve Once.
+                "dock_widths": {"agent_chat": 640},
                 "connection": {
                     "provider_id": "e2e-virtual-can",
                     "interface": "virtual-can",
