@@ -622,6 +622,7 @@ class TurnCtx:
     def record(self, *, reply: str = "", cancelled: bool = False, error: str = "") -> None:
         trace: dict[str, Any] = {
             "engine": self.engine,
+            "pid": os.getpid(),
             "argv": list(self.argv),
             "mcp_url": self.mcp_url,
             "prompt": self.prompt,

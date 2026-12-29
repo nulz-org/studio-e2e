@@ -19,6 +19,11 @@ if __package__ in (None, ""):
     if _REPO_ROOT not in sys.path:
         sys.path.insert(0, _REPO_ROOT)
 
+from lab.mock_cli_agent._acp_triggers import (
+    ACP_MCP_ONLY_GUARD_TRIGGER,
+    ACP_TOOL_ACTIVITIES_TRIGGER,
+    run_acp_extra_triggers,
+)
 from lab.mock_cli_agent._triggers import (
     CAN_TX_DANGEROUS_TRIGGER,
     CODEX_PERMISSION_TRIGGER,
@@ -87,6 +92,8 @@ _parse_slow_turn_seconds = parse_slow_turn_seconds
 _extract_agreements = extract_agreements
 _recoverable_marker_path = recoverable_marker_path
 _TRIGGER_EXPORTS = (
+    ACP_MCP_ONLY_GUARD_TRIGGER,
+    ACP_TOOL_ACTIVITIES_TRIGGER,
     CAN_TX_DANGEROUS_TRIGGER,
     CODEX_PERMISSION_TRIGGER,
     ECHO_AGREEMENTS_TRIGGER,
@@ -620,6 +627,19 @@ def _handle_acp_prompt(  # noqa: PLR0913
         return
     if ctx.error_message:
         _rpc_error(req_id, -32001 if ctx.recoverable_error else -32000, ctx.error_message)
+        return
+    if not _is_auto_title_prompt(ctx.prompt, mcp_url=mcp_url) and run_acp_extra_triggers(
+        _user_prompt_text(ctx.prompt),
+        sid=sid,
+        mcp_url=mcp_url,
+        bearer_token=bearer_token,
+        io=io,
+        emit_json=_emit_json,
+        rpc_notify=_rpc_notify,
+        extra_lines=ctx.extra_lines,
+    ):
+        ctx.record(cancelled=True)
+        _rpc_result(req_id, {"stopReason": "cancelled"})
         return
     ctx.finish_reply(_emit_acp_text)
     u = (

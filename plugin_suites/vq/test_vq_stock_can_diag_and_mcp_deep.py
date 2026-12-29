@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import struct
 import sys
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +25,10 @@ from plugin_suites.vq.test_vq_telemetry_presets_events import (
 )
 from plugin_suites.vq.virtual_hitachi_ecu import VQ_STOCK_CAN_IDS
 from plugin_suites.vq.virtual_hitachi_server import VirtualHitachiServer
+from plugin_suites.vq.vq_rom_fixture import (
+    build_vq_synthetic_rom,
+    recalculate_vq_rom_checksums,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -841,3 +846,323 @@ def test_vq_mcp_kb_proxy_deep_cross_platform(
             assert not res["isError"], f"consult_{sub} failed: {res!r}"
             parsed = json.loads(res["content"][0]["text"])
             assert parsed["ok"] is True
+
+
+_JK08A_ACCEL_PEDAL_TABLE_ID = "0x1482A:Accelerator Pedal Map - Normal Fast"
+_JK08A_TARGET_DRIVE_FORCE_A_ID = "0x0DE8E:Target Drive Force A"
+_JK08A_IDLE_TARGET_UPPER_ID = "0x12738:Idle Target RPM - Upper"
+_JK08A_GEAR_RATIO_8_ID = "0x1521C:Gear Ratio Table (8-Gear)"
+
+_JK08A_ACCEL_PEDAL_X_ADDR = 0x14F82
+_JK08A_ACCEL_PEDAL_X_MIRROR = 0x18F76
+_JK08A_TDF_X_ADDR = 0x13D14
+_JK08A_TDF_X_MIRROR = 0x18916
+_JK08A_TDF_Y_ADDR = 0x13D34
+_JK08A_TDF_Y_MIRROR = 0x18936
+
+_VQ_COOLANT_DEGF_PROBE_SCRIPT = r"""
+import json, sys
+from pathlib import Path
+from nulz.plugins.builtins import create_plugin_host
+from nulz.plugins.host_discovery import load_dir_plugin
+from nulz.rom import RomSession
+from nulz.rom.defs import load_definition_pack
+from nulz.rom.tracker import RomLiveTracker
+
+vq_dir = Path(sys.argv[1])
+rom_path = Path(sys.argv[2])
+table_id = sys.argv[3]
+
+host = create_plugin_host(
+    include_dbc=False,
+    include_flashers=False,
+    include_subaru=False,
+    include_entry_points=False,
+)
+rec = load_dir_plugin(host, vq_dir, disabled=frozenset())
+assert rec.state == "loaded", f"nulz.vq failed: {rec.state} {rec.error}"
+
+pack = load_definition_pack(host.bundled_rom_definition_paths()[0])
+rom_bytes = rom_path.read_bytes()
+rdef = pack.match_image(rom_bytes)
+assert rdef is not None
+
+sess = RomSession(rdef, rom_bytes, checksum_registry=host.checksums)
+tracker = RomLiveTracker(sess)
+tracker.watch_table(table_id)
+binding = tracker.binding_for(table_id)
+
+# 194.0 degF == 90.0 degC (index 13.0 on [-40..110] step 10); 140.0 degF == 60.0 degC (index 10.0).
+tracker.observe({"coolant_551_c": 194.0}, 1.0, channel_units={"coolant_551_c": "degF"})
+st_hot = tracker.state_for(table_id)
+hot_fx, hot_x = float(st_hot.fx), float(st_hot.x_val)
+
+tracker.observe({"coolant_551_c": 140.0}, 2.0, channel_units={"coolant_551_c": "degF"})
+st_warm = tracker.state_for(table_id)
+warm_fx, warm_x = float(st_warm.fx), float(st_warm.x_val)
+
+print("__NULZ_VQ_E2E_JSON__:" + json.dumps({
+    "plugin_version": str(rec.manifest.version),
+    "x_channel": binding.x_channel,
+    "hot_fx": hot_fx,
+    "hot_x_val": hot_x,
+    "warm_fx": warm_fx,
+    "warm_x_val": warm_x,
+}))
+"""
+
+
+def _build_jk08a_rom_with_stock_can_axes() -> bytes:
+    buf = bytearray(build_vq_synthetic_rom("JK08A"))
+    # Accelerator Pedal Map & Target Drive Force X: 0..120% in 8% steps (raw = pct * 8).
+    pedal_raw = [idx * 64 for idx in range(16)]
+    for base in (
+        _JK08A_ACCEL_PEDAL_X_ADDR,
+        _JK08A_ACCEL_PEDAL_X_MIRROR,
+        _JK08A_TDF_X_ADDR,
+        _JK08A_TDF_X_MIRROR,
+    ):
+        for idx, raw_val in enumerate(pedal_raw):
+            struct.pack_into(">H", buf, base + idx * 2, raw_val)
+
+    # Target Drive Force A Y: 0..240 km/h in 16 km/h steps (raw = km/h * 10).
+    speed_raw = [idx * 160 for idx in range(16)]
+    for base in (_JK08A_TDF_Y_ADDR, _JK08A_TDF_Y_MIRROR):
+        for idx, raw_val in enumerate(speed_raw):
+            struct.pack_into(">H", buf, base + idx * 2, raw_val)
+
+    return recalculate_vq_rom_checksums(buf, "JK08A")
+
+
+def test_vq_v131_stock_can_axis_bindings_live_overlay_and_coolant_degf_conversion(
+    studio_launcher: Callable[..., StudioSession],
+    studio_dir: Path,
+    studio_python: Path,
+    studio_bin: Path | None,
+    vq_plugin_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """Verify nulz.vq v1.13.1 stock CAN axis channel_key bindings, live overlay, and degF->degC."""
+    # 1. Inspect bundled ECM shards for stock CAN channel_key bindings and degC static axes.
+    vq_root = vq_plugin_dir / _VQ_PLUGIN_ID
+    romdef_files = sorted(vq_root.rglob("*.romdef.json"))
+    ecm_shards = [
+        p for p in romdef_files if p.name not in {"jk04c.romdef.json", "supersessions.romdef.json"}
+    ]
+    assert len(ecm_shards) >= 34
+
+    bound_counts: dict[str, int] = {}
+    coolant_degc_static = 0
+    for shard_path in ecm_shards:
+        shard_doc = json.loads(shard_path.read_text(encoding="utf-8"))
+        for rom_doc in shard_doc.get("roms", ()):
+            for tbl in rom_doc.get("tables", ()):
+                for ax_key in ("x_axis", "y_axis"):
+                    ax = tbl.get(ax_key)
+                    if not isinstance(ax, dict):
+                        continue
+                    ck = ax.get("channel_key")
+                    if isinstance(ck, str) and ck.strip():
+                        bound_counts[ck] = bound_counts.get(ck, 0) + 1
+                        units = (ax.get("scaling") or {}).get("units")
+                        if ck == "coolant_551_c" and ax.get("kind") == "static" and units == "degC":
+                            coolant_degc_static += 1
+
+    expected_keys = {
+        "app_180_pct",
+        "stock_rpm",
+        "vehicle_speed_kmh",
+        "coolant_551_c",
+        "tcm_gear",
+    }
+    assert expected_keys <= set(bound_counts)
+    assert sum(bound_counts[k] for k in expected_keys) >= 1100
+    assert coolant_degc_static >= 476
+
+    # 2. Live ROM Editor overlay targeting on JK08A driven by stock CAN frames + Imperial units.
+    jk08a_path = tmp_path / "jk08a_stock_axes.bin"
+    jk08a_path.write_bytes(_build_jk08a_rom_with_stock_can_axes())
+
+    server = VirtualHitachiServer(host="127.0.0.1", port=0, broadcast_hz=25.0, cal_id="JK08A")
+    server.start()
+    try:
+        with VirtualEcuControlClient(server.host, server.port) as ctrl:
+            ctrl.command(
+                "set_vq_state",
+                rpm=2400.0,
+                throttle_pct=50.0,
+                vehicle_speed_kmh=80.0,
+                coolant_c=90.0,
+                tcm_gear=3,
+            )
+
+        session, mcp = _connect_live_virtual_can(studio_launcher, vq_plugin_dir, server)
+        client = session.client
+        _wait_for_live_values(
+            mcp,
+            {
+                "app_180_pct": (50.0, 1.0),
+                "vehicle_speed_kmh": (80.0, 1.0),
+                "coolant_551_c": (90.0, 1.0),
+                "tcm_gear": (3.0, 0.1),
+                "stock_rpm": (2400.0, 50.0),
+            },
+            timeout=12.0,
+        )
+        _parse_mcp_json(
+            mcp.call_tool("open_rom_session", {"action": "open", "path": str(jk08a_path)})
+        )
+
+        # Verify MCP read_rom_table exposes canonical channel_key & degC units on JK08A.
+        pedal_tbl = _parse_mcp_json(
+            mcp.call_tool("read_rom_table", {"table_id": _JK08A_ACCEL_PEDAL_TABLE_ID})
+        )
+        assert pedal_tbl["x_axis"]["channel_key"] == "app_180_pct"
+
+        tdf_tbl = _parse_mcp_json(
+            mcp.call_tool("read_rom_table", {"table_id": _JK08A_TARGET_DRIVE_FORCE_A_ID})
+        )
+        assert tdf_tbl["x_axis"]["channel_key"] is None
+        assert tdf_tbl["y_axis"]["channel_key"] == "vehicle_speed_kmh"
+
+        idle_tbl = _parse_mcp_json(
+            mcp.call_tool("read_rom_table", {"table_id": _JK08A_IDLE_TARGET_UPPER_ID})
+        )
+        assert idle_tbl["x_axis"]["channel_key"] == "coolant_551_c"
+        assert idle_tbl["x_axis"]["unit"] == "degC"
+
+        gear_tbl = _parse_mcp_json(
+            mcp.call_tool("read_rom_table", {"table_id": _JK08A_GEAR_RATIO_8_ID})
+        )
+        assert gear_tbl["x_axis"]["channel_key"] == "tcm_gear"
+
+        # Open Accelerator Pedal Map in ROM Editor UI and watch tables without bind_axes.
+        client.select_list_item(
+            {"ui_id": "dock.rom_tree.tree"},
+            text_contains="Accelerator Pedal Map - Normal Fast",
+            double_click=True,
+            expand=True,
+        )
+        client.wait_for({"ui_id": "rom2d.curve_canvas"}, timeout=10.0)
+
+        for tid in (
+            _JK08A_ACCEL_PEDAL_TABLE_ID,
+            _JK08A_IDLE_TARGET_UPPER_ID,
+            _JK08A_TARGET_DRIVE_FORCE_A_ID,
+        ):
+            _parse_mcp_json(
+                mcp.call_tool("configure_rom_tracker", {"action": "watch", "table_id": tid})
+            )
+
+        def _tracker_cursor(table_id: str) -> dict[str, Any]:
+            return _parse_mcp_json(mcp.call_tool("get_rom_tracker_state", {"table_id": table_id}))
+
+        def _cursor_matches(
+            table_id: str,
+            *,
+            fx: float | None = None,
+            fy: float | None = None,
+            x_channel: str | None = None,
+        ) -> bool:
+            state = _tracker_cursor(table_id)
+            cur = state.get("cursor")
+            if not isinstance(cur, dict):
+                return False
+            if x_channel is not None and state["binding"]["x_channel"] != x_channel:
+                return False
+            if fx is not None:
+                raw_fx = cur.get("fx")
+                if not isinstance(raw_fx, (int, float)) or not math.isclose(
+                    float(raw_fx), fx, abs_tol=0.15
+                ):
+                    return False
+            if fy is not None:
+                raw_fy = cur.get("fy")
+                if not isinstance(raw_fy, (int, float)) or not math.isclose(
+                    float(raw_fy), fy, abs_tol=0.15
+                ):
+                    return False
+            return True
+
+        # Accelerator Pedal Map auto-binds app_180_pct: 50% -> fx == 6.25 (step 8%).
+        _wait_until(
+            lambda: _cursor_matches(_JK08A_ACCEL_PEDAL_TABLE_ID, fx=6.25, x_channel="app_180_pct"),
+            timeout=10.0,
+            description="Accelerator Pedal Map live cursor targets 50% app_180_pct",
+        )
+
+        # Idle Target RPM - Upper auto-binds coolant_551_c: 90 degC -> fx == 13.0.
+        _wait_until(
+            lambda: _cursor_matches(
+                _JK08A_IDLE_TARGET_UPPER_ID, fx=13.0, x_channel="coolant_551_c"
+            ),
+            timeout=10.0,
+            description="Idle Target RPM live cursor targets 90 degC coolant_551_c",
+        )
+
+        # Target Drive Force A auto-binds y_channel=vehicle_speed_kmh with x_channel unbound.
+        tdf_state0 = _tracker_cursor(_JK08A_TARGET_DRIVE_FORCE_A_ID)
+        assert tdf_state0["binding"]["y_channel"] == "vehicle_speed_kmh"
+        assert tdf_state0["binding"]["x_channel"] is None
+        _parse_mcp_json(
+            mcp.call_tool(
+                "configure_rom_tracker",
+                {
+                    "action": "bind_axes",
+                    "table_id": _JK08A_TARGET_DRIVE_FORCE_A_ID,
+                    "x_channel": "app_180_pct",
+                    "y_channel": "vehicle_speed_kmh",
+                },
+            )
+        )
+        _wait_until(
+            lambda: _cursor_matches(_JK08A_TARGET_DRIVE_FORCE_A_ID, fy=5.0),
+            timeout=10.0,
+            description="Target Drive Force A live cursor targets 80 km/h vehicle_speed_kmh",
+        )
+
+        # Switch Studio UI to Imperial (degF/mph) and move live CAN telemetry:
+        # pedal 50->75% (fx 9.375), speed 80->128 km/h (fy 8.0), coolant 90->60 degC (fx 10.0).
+        client.trigger_action(ui_id="menu.view.units.imperial")
+        with VirtualEcuControlClient(server.host, server.port) as ctrl:
+            ctrl.command(
+                "set_vq_state",
+                throttle_pct=75.0,
+                vehicle_speed_kmh=128.0,
+                coolant_c=60.0,
+            )
+
+        _wait_until(
+            lambda: _cursor_matches(_JK08A_ACCEL_PEDAL_TABLE_ID, fx=9.375),
+            timeout=10.0,
+            description="Accelerator Pedal Map cursor tracks 75% app_180_pct",
+        )
+        _wait_until(
+            lambda: _cursor_matches(_JK08A_TARGET_DRIVE_FORCE_A_ID, fy=8.0),
+            timeout=10.0,
+            description="Target Drive Force A cursor tracks 128 km/h under Imperial display",
+        )
+        _wait_until(
+            lambda: _cursor_matches(_JK08A_IDLE_TARGET_UPPER_ID, fx=10.0),
+            timeout=10.0,
+            description="Idle Target RPM static degC axis tracks 60 degC in Imperial mode",
+        )
+    finally:
+        server.stop()
+
+    # 3. Verify explicit degF -> degC unit conversion on static coolant axis in RomLiveTracker.
+    if studio_bin is None:
+        probe = _run_studio_python_json(
+            studio_dir,
+            studio_python,
+            _VQ_COOLANT_DEGF_PROBE_SCRIPT,
+            [str(vq_root), str(jk08a_path), _JK08A_IDLE_TARGET_UPPER_ID],
+            timeout=60.0,
+        )
+        ver_parts = tuple(int(p) for p in str(probe["plugin_version"]).split(".")[:3])
+        assert ver_parts >= (1, 13, 1)
+        assert probe["x_channel"] == "coolant_551_c"
+        assert math.isclose(float(probe["hot_x_val"]), 90.0, abs_tol=1e-3)
+        assert math.isclose(float(probe["hot_fx"]), 13.0, abs_tol=1e-3)
+        assert math.isclose(float(probe["warm_x_val"]), 60.0, abs_tol=1e-3)
+        assert math.isclose(float(probe["warm_fx"]), 10.0, abs_tol=1e-3)
