@@ -191,6 +191,8 @@ def registry_checks(entry: PluginManifestEntry) -> tuple[tuple[str, tuple[str, .
         ("dyno_presets", entry.expected_dyno_presets),
         ("event_rules", entry.expected_event_rules),
         ("diagnostic_targets", entry.expected_diagnostic_targets),
+        ("rom_image_resolvers", entry.expected_rom_image_resolvers),
+        ("rom_overlay_providers", entry.expected_rom_overlay_providers),
         ("mcp_extensions", entry.expected_mcp_extensions),
     )
 

@@ -42,6 +42,14 @@ def _serialize_plugin_record(rec: object) -> dict[str, Any]:
     }
 
 
+def _optional_provider_ids(host: Any, registry_attr: str, *id_attrs: str) -> list[str]:  # noqa: ANN401
+    registry = getattr(host, registry_attr, None)
+    providers_fn = getattr(registry, "providers", None)
+    if not callable(providers_fn):
+        return []
+    return sorted(_extract_id(p, *id_attrs) for p in providers_fn())
+
+
 def _collect_registries(ctrl: Any, host: Any) -> dict[str, Any]:  # noqa: ANN401
     all_presets_fn = getattr(ctrl, "all_presets", None)
     preset_items = all_presets_fn() if callable(all_presets_fn) else host.presets.all_presets()
@@ -67,6 +75,12 @@ def _collect_registries(ctrl: Any, host: Any) -> dict[str, Any]:  # noqa: ANN401
         ),
         "rom_formats": sorted(
             _extract_id(p, "format_id", "provider_id") for p in host.rom_formats.providers()
+        ),
+        "rom_image_resolvers": _optional_provider_ids(
+            host, "rom_image_resolvers", "resolver_id", "provider_id"
+        ),
+        "rom_overlay_providers": _optional_provider_ids(
+            host, "rom_overlay_providers", "provider_id"
         ),
         "rom_definition_sources": int(host.rom_definition_source_count()),
         "rom_definition_paths": [str(p) for p in host.bundled_rom_definition_paths()],

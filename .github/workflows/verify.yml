@@ -57,6 +57,7 @@ jobs:
           tests/test_virtual_lab_extended_unit.py
           tests/test_platform_stubs_unit.py
           tests/test_plugin_suites_unit.py
+          tests/test_conformance_sdk_v15_unit.py
           tests/test_measure_coverage_unit.py
           tests/test_perf_client_and_report_unit.py
           tests/test_perf_lab_load_unit.py
