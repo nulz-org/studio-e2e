@@ -279,6 +279,10 @@ with kline_prov.open(kline_cfg) as kline_conn:
     tcm_read_res = machine.read_rom(tcm, kline_conn, output_path=tcm_dump_path)
     tcm_read_s = round(time.monotonic() - tcm_t0, 3)
 
+tcm_dump_bytes = tcm_dump_path.read_bytes()
+tcm_cs_report = tcm.verify_image_checksums(tcm_dump_bytes)
+tcm_matched_def = pack.match_image(tcm_dump_bytes)
+
 payload = {
     "hitachi_ident": {
         "ecu_id": ident.ecu_id,
@@ -311,6 +315,12 @@ payload = {
     },
     "tcm_write": _outcome_summary(tcm_write_res),
     "tcm_read": {**_outcome_summary(tcm_read_res), "elapsed_s": tcm_read_s},
+    "tcm_plugin_cs": {
+        "valid": bool(tcm_cs_report.valid),
+        "provider_id": str(tcm_cs_report.provider_id),
+        "domain_count": len(tcm_cs_report.domains),
+    },
+    "tcm_matched_xmlid": None if tcm_matched_def is None else str(tcm_matched_def.rom_id.xmlid),
 }
 print("__NULZ_VQ_E2E_JSON__:" + json.dumps(payload))
 """
@@ -1273,6 +1283,7 @@ def test_vq_flashers_hitachi_can_and_tcm_mpc555(
     assert tcm_ident["rom_id"] == "JK04C_RX2339"
     assert tcm_ident["mcu"] == "MPC555"
     assert tcm_ident["rom_size"] == MPC555_ROM_SIZE
+    assert tcm_ident["extra"].get("cal_header") == "DAC14933"
 
     tcm_write = probe["tcm_write"]
     assert tcm_write["ok"] is False
@@ -1286,6 +1297,13 @@ def test_vq_flashers_hitachi_can_and_tcm_mpc555(
     assert len(tcm_bytes) == MPC555_ROM_SIZE
     tcm_cs = verify_tcm_mpc555_checksums(tcm_bytes)
     assert tcm_cs.valid is True, f"TCM MPC555 checksums invalid: {tcm_cs.mismatches!r}"
+    assert len(tcm_cs.domains) == 22
+    assert probe["tcm_plugin_cs"] == {
+        "valid": True,
+        "provider_id": "bosch-mpc555",
+        "domain_count": 22,
+    }
+    assert probe["tcm_matched_xmlid"] == "JK04C"
 
 
 def test_vq_mcp_knowledge_base_tools(

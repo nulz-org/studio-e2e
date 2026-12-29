@@ -1,0 +1,858 @@
+"""E2E tests for RE5R05A Bosch MPC555 TCM (JK04C/JK04D) ROMs, checksums, and K-Line gating."""
+
+from __future__ import annotations
+
+import json
+import struct
+from collections import Counter
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from harness.app_launcher import REPO_ROOT
+from lab.virtual_ecu.client import VirtualEcuControlClient
+from plugin_suites.vq.test_vq_rom_diagnostics_flash_mcp import (
+    _call_diag_tool_with_confirm,
+    _parse_mcp_json,
+    _run_studio_python_json,
+    _virtual_kline_settings,
+)
+from plugin_suites.vq.test_vq_telemetry_presets_events import _wait_for_live_values, _wait_until
+from plugin_suites.vq.virtual_hitachi_server import VirtualHitachiServer
+from plugin_suites.vq.vq_rom_fixture import (
+    MPC555_BOOT_END,
+    MPC555_INTERNAL_ID_ADDR,
+    MPC555_ROM_SIZE,
+    build_tcm_mpc555_synthetic_rom,
+    build_vq_synthetic_rom,
+    verify_tcm_mpc555_checksums,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    from harness.app_launcher import StudioSession
+    from harness.mcp_client import McpHttpClient
+
+pytestmark = [pytest.mark.e2e, pytest.mark.plugin, pytest.mark.plugin_vq]
+
+_VQ_PLUGIN_ID = "nulz.vq"
+_ECU_PACK_DIR = REPO_ROOT / "lab" / "plugins"
+_ECU_PACK_PLUGIN_DIR = _ECU_PACK_DIR / "nulz_e2e_ecu_pack"
+_ECU_PACK_ID = "nulz.e2e.ecu_pack"
+
+_TCM_MIN_TABLE_COUNT = 118
+_TCM_MIN_COBB_COUNT = 98
+_TCM_MIN_DAC_COUNT = 20
+_TCM_MIN_TYPE_COUNTS = {"1D": 47, "2D": 49, "3D": 20, "Switch": 2}
+_TCM_EXPECTED_DOMAIN_COUNT = 22
+_MIN_SHARD_COUNT = 35
+_MIN_ROM_COUNT = 189
+
+_TCM_CAN_TELEM_SWITCH_ID = "0x54EC5:TCM Engineering CAN Telemetry (0x25D / 0x25E) Switch"
+_TCM_CAN_TELEM_SWITCH_ADDR = 0x054EC5
+_TCM_CAVITATION_SWITCH_ID = "0x57072:TCM Pump Cavitation Line-Pressure Ceiling Switch"
+_TCM_CAVITATION_SWITCH_ADDR = 0x057072
+_TCM_VSS_FACTOR_1D_ID = "0x54F34:TCM Output-Shaft to Vehicle Speed Conversion Factor"
+_TCM_VSS_FACTOR_1D_ADDR = 0x054F34
+_TCM_SHIFT_PHASE_3D_ID = "0x558DC:TCM Shift Phase Matrix - Oncoming Normal D"
+_TCM_SHIFT_PHASE_3D_ADDR = 0x0558DC
+_TCM_PCB_OVERTEMP_DAC_2D_ID = "0x602C8:TCM PCB Over-Temperature vs Battery Voltage Derating"
+_TCM_PCB_OVERTEMP_DAC_2D_ADDR = 0x0602C8
+_COBB_BLOCK_CRC_OFFSET = 0x05FF7C
+_DAC_BLOCK_CRC_OFFSET = 0x06FFFC
+
+
+_PACK_AND_BOSCH_CHECKSUM_PROBE_SCRIPT = r"""
+import json, sys
+from pathlib import Path
+from nulz.plugins.builtins import create_plugin_host
+from nulz.plugins.host_discovery import load_dir_plugin
+from nulz.rom.defs import load_definition_pack
+from nulz_studio_sdk import ChecksumError
+
+vq_dir = Path(sys.argv[1])
+jk04c_bytes = Path(sys.argv[2]).read_bytes()
+jk04d_bytes = Path(sys.argv[3]).read_bytes()
+jk08a_bytes = Path(sys.argv[4]).read_bytes()
+
+host = create_plugin_host(
+    include_dbc=False,
+    include_flashers=False,
+    include_subaru=False,
+    include_entry_points=False,
+)
+vq_rec = load_dir_plugin(host, vq_dir, disabled=frozenset())
+assert vq_rec.state == "loaded", f"nulz.vq failed: {vq_rec.state} {vq_rec.error}"
+
+rom_paths = host.bundled_rom_definition_paths()
+assert rom_paths, "nulz.vq registered no bundled ROM definition paths"
+rom_defs_root = rom_paths[0]
+index_doc = json.loads((rom_defs_root / "index.json").read_text(encoding="utf-8"))
+shards = index_doc["shards"]
+index_roms = [r for s in shards for r in s["roms"]]
+jk04c_shard = next((s for s in shards if s["file"] == "jk04c.romdef.json"), None)
+
+pack = load_definition_pack(rom_defs_root)
+jk04c_def = pack.match_image(jk04c_bytes)
+jk04d_def = pack.match_image(jk04d_bytes)
+jk08a_def = pack.match_image(jk08a_bytes)
+assert jk04c_def is not None and jk04d_def is not None and jk08a_def is not None
+
+bosch = next((p for p in host.checksums.providers() if p.provider_id == "bosch-mpc555"), None)
+tcm_flasher = host.flash_providers.get("nissan.tcm.re5r05a_mpc555")
+assert bosch is not None and tcm_flasher is not None
+
+rep_c = bosch.verify(jk04c_bytes, jk04c_def)
+rep_d = bosch.verify(jk04d_bytes, jk04d_def)
+flash_rep_c = tcm_flasher.verify_image_checksums(jk04c_bytes)
+flash_rep_d = tcm_flasher.verify_image_checksums(jk04d_bytes)
+
+# Repair a corrupted DAC end descriptor CRC (recomputed before full-block CRC).
+desc_dirty = bytearray(jk04c_bytes)
+desc_dirty[0x06FFFA] ^= 0xFF
+desc_repaired_ok = bosch.recalculate(desc_dirty, jk04c_def) == jk04c_bytes
+
+def _expect_checksum_error(buf, defn):
+    try:
+        bosch.recalculate(buf, defn)
+    except ChecksumError as exc:
+        return str(exc)
+    return ""
+
+err_size = _expect_checksum_error(jk04c_bytes[:0x60000], jk04c_def)
+
+bad_sentinel = bytearray(jk04c_bytes)
+bad_sentinel[0x060000] = 0xAA
+err_sentinel = _expect_checksum_error(bad_sentinel, jk04c_def)
+
+bad_peer = bytearray(jk04c_bytes)
+bad_peer[0x060088:0x06008C] = b"\x00\x00\x00\x00"
+err_peer = _expect_checksum_error(bad_peer, jk04c_def)
+
+bad_ref = bytearray(jk04c_bytes)
+bad_ref[0x060080:0x060088] = b"DAC99999"
+bad_ref[0x06FFEC:0x06FFF4] = b"DAC99999"
+err_ref = _expect_checksum_error(bad_ref, jk04c_def)
+
+bad_boot = bytearray(jk04c_bytes)
+bad_boot[0x002000] ^= 0x55
+err_boot = _expect_checksum_error(bad_boot, jk04c_def)
+
+payload = {
+    "pack_format": index_doc.get("pack_format"),
+    "shard_count": len(shards),
+    "index_rom_count": len(index_roms),
+    "loaded_rom_count": len(pack.roms),
+    "jk04c_shard_roms": None if jk04c_shard is None else list(jk04c_shard["roms"]),
+    "jk04c_xmlid": jk04c_def.rom_id.xmlid,
+    "jk04d_xmlid": jk04d_def.rom_id.xmlid,
+    "jk04c_checksum_module": jk04c_def.rom_id.checksum_module,
+    "jk04d_checksum_module": jk04d_def.rom_id.checksum_module,
+    "jk04c_table_count": len(jk04c_def.tables),
+    "jk04d_table_count": len(jk04d_def.tables),
+    "tables_identical": [t.id for t in jk04c_def.tables] == [t.id for t in jk04d_def.tables],
+    "can_handle_c": bool(bosch.can_handle(jk04c_def)),
+    "can_handle_d": bool(bosch.can_handle(jk04d_def)),
+    "can_handle_jk08a": bool(bosch.can_handle(jk08a_def)),
+    "verify_c": {
+        "valid": bool(rep_c.valid),
+        "layout_key": rep_c.layout_key,
+        "provider_id": rep_c.provider_id,
+        "domain_count": len(rep_c.domains),
+    },
+    "verify_d": {
+        "valid": bool(rep_d.valid),
+        "layout_key": rep_d.layout_key,
+        "provider_id": rep_d.provider_id,
+        "domain_count": len(rep_d.domains),
+    },
+    "flash_verify_c_ok": bool(flash_rep_c.valid and len(flash_rep_c.domains) == 22),
+    "flash_verify_d_ok": bool(flash_rep_d.valid and len(flash_rep_d.domains) == 22),
+    "desc_repaired_ok": bool(desc_repaired_ok),
+    "errors": {
+        "size": err_size,
+        "sentinel": err_sentinel,
+        "peer": err_peer,
+        "ref_tag": err_ref,
+        "bootloader": err_boot,
+    },
+}
+print("__NULZ_VQ_E2E_JSON__:" + json.dumps(payload))
+"""
+
+
+_TCM_KLINE_SIBLING_PROBE_SCRIPT = r"""
+import json, sys
+from pathlib import Path
+from nulz.plugins.builtins import create_plugin_host
+from nulz.plugins.host_discovery import load_dir_plugin
+from nulz_studio_sdk import TransportConfig
+from lab.virtual_ecu.client import VirtualEcuControlClient
+
+vq_dir = Path(sys.argv[1])
+ecu_pack_dir = Path(sys.argv[2])
+addr = sys.argv[3]
+
+host = create_plugin_host(
+    include_dbc=False,
+    include_flashers=False,
+    include_subaru=False,
+    include_entry_points=False,
+)
+assert load_dir_plugin(host, vq_dir, disabled=frozenset()).state == "loaded"
+assert (
+    load_dir_plugin(
+        host,
+        ecu_pack_dir,
+        disabled=frozenset(),
+        enabled=frozenset({"nulz.e2e.ecu_pack"}),
+    ).state
+    == "loaded"
+)
+
+kline_prov = host.transports.get("e2e-virtual-kline")
+tcm_proto = host.protocols.get("nissan-tcm-kline")
+tcm_flash = host.flash_providers.get("nissan.tcm.re5r05a_mpc555")
+assert kline_prov is not None and tcm_proto is not None and tcm_flash is not None
+
+kline_cfg = TransportConfig(
+    provider_id="e2e-virtual-kline",
+    interface="kline",
+    channel=addr,
+    bitrate=10400,
+    listen_only=False,
+)
+
+cases = [
+    ("jk04c_verified", "JK04C", "RX2339"),
+    ("jk04d_verified", "JK04D", "RX2502"),
+    ("cross_jk04d_rx2339", "JK04D", "RX2339"),
+    ("cross_jk04c_rx2502", "JK04C", "RX2502"),
+    ("unknown_jk05a", "JK05A", "RX9999"),
+]
+results = {}
+
+with VirtualEcuControlClient.from_addr(addr) as ctrl, kline_prov.open(kline_cfg) as conn:
+    for label, hw_id, cal_id in cases:
+        ctrl.command(
+            "set_tcm_kline_state",
+            clear_logs=True,
+            hw_id=hw_id,
+            cal_id=cal_id,
+            allow_0xac=False,
+            allow_0x2c=True,
+            dids={"0x1101": "4B", "0x1107": "28"},  # vss_at=75 km/h, engine_speed=1280 RPM
+        )
+        sess = tcm_proto.create_session(conn, fast_poll_mode="auto")
+        sess.open()
+        try:
+            info = sess.read_ecu_info()
+            ctrl.command("set_tcm_kline_state", clear_logs=True)
+            sess.select_parameters(("tcm:vss_at", "tcm:engine_speed"))
+            sample = sess.poll_once()
+            pdus = ctrl.get_stats()["tcm_kline_pdu_log"]
+        finally:
+            sess.close()
+        results[label] = {
+            "part_number": info.part_number,
+            "cal_id": info.cal_id,
+            "values": dict(sample.values),
+            "pdus": pdus,
+        }
+
+    # Verify NissanTcmFlashProvider.identify_ecu() on JK04D / RX2502.
+    ctrl.command(
+        "set_tcm_kline_state",
+        clear_logs=True,
+        hw_id="JK04D",
+        cal_id="RX2502",
+        tcm_rom_variant="JK04D",
+    )
+    jk04d_ident = tcm_flash.identify_ecu(conn)
+
+payload = {
+    "cases": results,
+    "jk04d_flash_ident": {
+        "ecu_id": jk04d_ident.ecu_id,
+        "rom_id": jk04d_ident.rom_id,
+        "mcu": jk04d_ident.mcu,
+        "rom_size": jk04d_ident.rom_size,
+        "extra": dict(jk04d_ident.extra),
+    },
+}
+print("__NULZ_VQ_E2E_JSON__:" + json.dumps(payload))
+"""
+
+
+def _call_mcp_read_all(
+    mcp: McpHttpClient,
+    tool_name: str,
+    arguments: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    page = _parse_mcp_json(mcp.call_tool(tool_name, arguments or {}))
+    if "text" not in page or "nextOffset" not in page:
+        return page
+    chunks = [str(page["text"])]
+    cursor = page
+    while cursor.get("nextOffset") is not None:
+        nxt = cursor["next"]
+        cursor = _parse_mcp_json(mcp.call_tool(nxt["tool"], nxt["arguments"]))
+        chunks.append(str(cursor["text"]))
+    parsed = json.loads("".join(chunks))
+    assert isinstance(parsed, dict)
+    return parsed
+
+
+def _extract_mcp_error_text(result: dict[str, Any]) -> str:
+    assert result.get("isError") is True, f"Expected MCP error response, got: {result!r}"
+    content = result.get("content")
+    assert isinstance(content, list) and content, f"Expected non-empty error content: {result!r}"
+    return "\n".join(str(item.get("text", "")) for item in content if isinstance(item, dict))
+
+
+def _connection_mode(mcp: McpHttpClient) -> str:
+    state = _parse_mcp_json(mcp.call_tool("get_dashboard_state", {"section": "connection"}))
+    return str(state.get("connection", {}).get("mode", ""))
+
+
+def _wait_kline_disconnected(
+    mcp: McpHttpClient,
+    *,
+    timeout: float = 10.0,
+    description: str,
+) -> None:
+    _wait_until(
+        lambda: (
+            _connection_mode(mcp) != "protocol"
+            and not bool(
+                _parse_mcp_json(mcp.call_tool("list_diagnostic_targets"))["adapter"][
+                    "live_bus_busy"
+                ]
+            )
+        ),
+        timeout=timeout,
+        description=description,
+    )
+
+
+def test_vq_tcm_jk04c_and_jk04d_rom_session_and_bosch_checksums(
+    studio_launcher: Callable[..., StudioSession],
+    vq_plugin_dir: Path,
+    tmp_path: Path,
+) -> None:
+    jk04c_stock = build_tcm_mpc555_synthetic_rom("JK04C")
+    jk04d_stock = build_tcm_mpc555_synthetic_rom("JK04D")
+    assert len(jk04c_stock) == MPC555_ROM_SIZE
+    assert len(jk04d_stock) == MPC555_ROM_SIZE
+
+    jk04c_path = tmp_path / "jk04c_stock.bin"
+    jk04d_path = tmp_path / "jk04d_stock.bin"
+    jk04c_export_path = tmp_path / "jk04c_edited.bin"
+    jk04d_export_path = tmp_path / "jk04d_edited.bin"
+    jk04c_path.write_bytes(jk04c_stock)
+    jk04d_path.write_bytes(jk04d_stock)
+
+    session = studio_launcher(
+        demo=False,
+        no_auto_connect=True,
+        extra_plugin_dirs=(vq_plugin_dir,),
+        extra_enabled_plugins=(_VQ_PLUGIN_ID,),
+    )
+    client = session.client
+    mcp = session.mcp_http()
+    mcp.initialize()
+
+    host_info = client.get_plugin_host_info()
+    checksum_ids = set(host_info["registries"]["checksums"])
+    assert {"hitachi-sh705x", "nissan-std", "bosch-mpc555"} <= checksum_ids
+
+    # 1. Open JK04C ROM session: verify partition-tagged tables and 22 Bosch MPC555 domains.
+    open_c = _parse_mcp_json(
+        mcp.call_tool("open_rom_session", {"action": "open", "path": str(jk04c_path)})
+    )
+    assert open_c["rom_id"] == "JK04C"
+    assert open_c["memmodel"] == "MPC555"
+    jk04c_table_count = int(open_c["table_count"])
+    assert jk04c_table_count >= _TCM_MIN_TABLE_COUNT
+
+    info_c = _parse_mcp_json(mcp.call_tool("get_rom_info"))
+    assert info_c["loaded"] is True
+    assert info_c["xmlid"] == "JK04C"
+    cs_c = info_c["checksums"]
+    assert isinstance(cs_c, dict)
+    assert cs_c["all_ok"] is True
+    assert cs_c["layout_key"] == "JK04C:bosch-mpc555"
+    assert len(cs_c["domains"]) == _TCM_EXPECTED_DOMAIN_COUNT
+    assert all(bool(d["ok"]) for d in cs_c["domains"])
+
+    tables_c = _call_mcp_read_all(mcp, "list_rom_tables")
+    assert int(tables_c["count"]) == jk04c_table_count
+    c_rows = tables_c["tables"]
+    assert len(c_rows) == jk04c_table_count
+    cobb_rows = [r for r in c_rows if str(r["category"]).startswith("TCM [COBB0202] / ")]
+    dac_rows = [r for r in c_rows if str(r["category"]).startswith("TCM [DAC14933] / ")]
+    assert len(cobb_rows) >= _TCM_MIN_COBB_COUNT
+    assert len(dac_rows) >= _TCM_MIN_DAC_COUNT
+    assert len(cobb_rows) + len(dac_rows) == len(c_rows)
+    type_counts = Counter(str(r["type"]) for r in c_rows)
+    assert set(type_counts) >= set(_TCM_MIN_TYPE_COUNTS)
+    for table_type, min_count in _TCM_MIN_TYPE_COUNTS.items():
+        assert type_counts[table_type] >= min_count, (table_type, type_counts)
+
+    # 2. Edit Switch, 1D, 3D (COBB0202) and 2D (DAC14933), check mismatches, export with recalc.
+    rev = int(info_c["revision"])
+    sw_edit = _parse_mcp_json(
+        mcp.call_tool(
+            "edit_rom_cells",
+            {
+                "table_id": _TCM_CAN_TELEM_SWITCH_ID,
+                "op": "set_switch",
+                "state_name": "Enabled (100 Hz Live CAN 0x25D/0x25E)",
+                "expected_revision": rev,
+                "rationale": "E2E JK04C COBB0202 Switch toggle",
+            },
+        )
+    )
+    rev = int(sw_edit["revision"])
+
+    scalar_edit = _parse_mcp_json(
+        mcp.call_tool(
+            "edit_rom_cells",
+            {
+                "table_id": _TCM_VSS_FACTOR_1D_ID,
+                "op": "set_cells",
+                "expected_revision": rev,
+                "rationale": "E2E JK04C COBB0202 1D scalar edit",
+                "updates": [{"row": 0, "col": 0, "value": 3135}],
+            },
+        )
+    )
+    rev = int(scalar_edit["revision"])
+
+    dac_edit = _parse_mcp_json(
+        mcp.call_tool(
+            "edit_rom_cells",
+            {
+                "table_id": _TCM_PCB_OVERTEMP_DAC_2D_ID,
+                "op": "set_cells",
+                "expected_revision": rev,
+                "rationale": "E2E JK04C DAC14933 2D edit",
+                "updates": [{"row": 0, "col": 0, "value": 112}],
+            },
+        )
+    )
+    rev = int(dac_edit["revision"])
+
+    map3d_edit = _parse_mcp_json(
+        mcp.call_tool(
+            "edit_rom_cells",
+            {
+                "table_id": _TCM_SHIFT_PHASE_3D_ID,
+                "op": "set_cells",
+                "expected_revision": rev,
+                "rationale": "E2E JK04C COBB0202 3D edit",
+                "updates": [{"row": 0, "col": 1, "value": 30}],
+            },
+        )
+    )
+    assert int(map3d_edit["revision"]) > rev
+
+    dirty_info = _parse_mcp_json(mcp.call_tool("get_rom_info"))
+    dirty_cs = dirty_info["checksums"]
+    assert dirty_cs["all_ok"] is False
+    bad_keys = {str(d["key"]) for d in dirty_cs["domains"] if not bool(d["ok"])}
+    assert bad_keys == {"cobb_block_crc", "dac_block_crc"}
+
+    export_c = _parse_mcp_json(
+        mcp.call_tool(
+            "export_rom_bin",
+            {
+                "output_path": str(jk04c_export_path),
+                "recalculate_checksums": True,
+                "overwrite": True,
+                "rationale": "E2E JK04C Bosch MPC555 checksum export",
+            },
+        )
+    )
+    assert export_c["exported"] is True
+    assert export_c["checksums_recalculated"] is True
+    assert export_c["checksums"]["valid"] is True
+
+    exported_c = jk04c_export_path.read_bytes()
+    assert len(exported_c) == MPC555_ROM_SIZE
+    assert exported_c[:MPC555_BOOT_END] == jk04c_stock[:MPC555_BOOT_END]
+    assert exported_c[_TCM_CAN_TELEM_SWITCH_ADDR] == 0x00
+    assert struct.unpack_from(">H", exported_c, _TCM_VSS_FACTOR_1D_ADDR)[0] == 3135
+    assert struct.unpack_from(">H", exported_c, _TCM_PCB_OVERTEMP_DAC_2D_ADDR)[0] == 152
+    assert struct.unpack_from(">H", exported_c, _TCM_SHIFT_PHASE_3D_ADDR + 2)[0] == 30
+    assert (
+        exported_c[_COBB_BLOCK_CRC_OFFSET : _COBB_BLOCK_CRC_OFFSET + 2]
+        != jk04c_stock[_COBB_BLOCK_CRC_OFFSET : _COBB_BLOCK_CRC_OFFSET + 2]
+    )
+    assert (
+        exported_c[_DAC_BLOCK_CRC_OFFSET : _DAC_BLOCK_CRC_OFFSET + 2]
+        != jk04c_stock[_DAC_BLOCK_CRC_OFFSET : _DAC_BLOCK_CRC_OFFSET + 2]
+    )
+    cs_verify_c = verify_tcm_mpc555_checksums(exported_c)
+    assert cs_verify_c.valid is True, f"Exported JK04C invalid: {cs_verify_c.mismatches!r}"
+    assert len(cs_verify_c.domains) == _TCM_EXPECTED_DOMAIN_COUNT
+
+    # 3. Open exact-code sibling JK04D (inherits_tables_from JK04C) and export COBB0202 edit.
+    open_d = _parse_mcp_json(
+        mcp.call_tool("open_rom_session", {"action": "open", "path": str(jk04d_path)})
+    )
+    assert open_d["rom_id"] == "JK04D"
+    assert open_d["memmodel"] == "MPC555"
+    assert int(open_d["table_count"]) == jk04c_table_count
+
+    info_d = _parse_mcp_json(mcp.call_tool("get_rom_info"))
+    assert info_d["loaded"] is True
+    assert info_d["xmlid"] == "JK04D"
+    cs_d = info_d["checksums"]
+    assert cs_d["all_ok"] is True
+    assert cs_d["layout_key"] == "JK04D:bosch-mpc555"
+    assert len(cs_d["domains"]) == _TCM_EXPECTED_DOMAIN_COUNT
+    assert all(bool(d["ok"]) for d in cs_d["domains"])
+
+    tables_d = _call_mcp_read_all(mcp, "list_rom_tables")
+    assert [(r["id"], r["category"]) for r in tables_d["tables"]] == [
+        (r["id"], r["category"]) for r in c_rows
+    ]
+
+    _parse_mcp_json(
+        mcp.call_tool(
+            "edit_rom_cells",
+            {
+                "table_id": _TCM_CAVITATION_SWITCH_ID,
+                "op": "set_switch",
+                "state_name": "Disabled",
+                "expected_revision": int(info_d["revision"]),
+                "rationale": "E2E JK04D COBB0202 Switch toggle",
+            },
+        )
+    )
+    export_d = _parse_mcp_json(
+        mcp.call_tool(
+            "export_rom_bin",
+            {
+                "output_path": str(jk04d_export_path),
+                "recalculate_checksums": True,
+                "overwrite": True,
+                "rationale": "E2E JK04D Bosch MPC555 checksum export",
+            },
+        )
+    )
+    assert export_d["exported"] is True
+    assert export_d["checksums_recalculated"] is True
+    assert export_d["checksums"]["valid"] is True
+
+    exported_d = jk04d_export_path.read_bytes()
+    assert len(exported_d) == MPC555_ROM_SIZE
+    assert exported_d[:MPC555_BOOT_END] == jk04d_stock[:MPC555_BOOT_END]
+    assert exported_d[MPC555_INTERNAL_ID_ADDR : MPC555_INTERNAL_ID_ADDR + 11] == b"JK04DRX2502"
+    assert exported_d[_TCM_CAVITATION_SWITCH_ADDR : _TCM_CAVITATION_SWITCH_ADDR + 2] == b"\x00\x00"
+    assert (
+        exported_d[_COBB_BLOCK_CRC_OFFSET : _COBB_BLOCK_CRC_OFFSET + 2]
+        != jk04d_stock[_COBB_BLOCK_CRC_OFFSET : _COBB_BLOCK_CRC_OFFSET + 2]
+    )
+    assert (
+        exported_d[_DAC_BLOCK_CRC_OFFSET : _DAC_BLOCK_CRC_OFFSET + 2]
+        == jk04d_stock[_DAC_BLOCK_CRC_OFFSET : _DAC_BLOCK_CRC_OFFSET + 2]
+    )
+    cs_verify_d = verify_tcm_mpc555_checksums(exported_d)
+    assert cs_verify_d.valid is True, f"Exported JK04D invalid: {cs_verify_d.mismatches!r}"
+
+    # 4. End-to-end fail-closed Bosch MPC555 export guardrails through Studio export_rom_bin.
+    bad_boot = bytearray(jk04c_stock)
+    bad_boot[0x002000] ^= 0x55
+    bad_boot_path = tmp_path / "jk04c_bad_boot.bin"
+    bad_boot_export = tmp_path / "jk04c_bad_boot_out.bin"
+    bad_boot_path.write_bytes(bad_boot)
+
+    open_bad_boot = _parse_mcp_json(
+        mcp.call_tool("open_rom_session", {"action": "open", "path": str(bad_boot_path)})
+    )
+    assert open_bad_boot["rom_id"] == "JK04C"
+    info_bad_boot = _parse_mcp_json(mcp.call_tool("get_rom_info"))
+    assert info_bad_boot["checksums"]["all_ok"] is False
+    boot_bad_keys = {
+        str(d["key"]) for d in info_bad_boot["checksums"]["domains"] if not bool(d["ok"])
+    }
+    assert "bb_block_crc" in boot_bad_keys
+
+    boot_err_text = _extract_mcp_error_text(
+        mcp.call_tool(
+            "export_rom_bin",
+            {
+                "output_path": str(bad_boot_export),
+                "recalculate_checksums": True,
+                "overwrite": True,
+                "rationale": "E2E fail-closed bootloader export guard",
+            },
+        )
+    )
+    assert "bb_block_crc" in boot_err_text
+    assert not bad_boot_export.exists()
+
+    bad_sentinel = bytearray(jk04c_stock)
+    bad_sentinel[0x060000] = 0xAA
+    bad_sentinel_path = tmp_path / "jk04c_bad_sentinel.bin"
+    bad_sentinel_export = tmp_path / "jk04c_bad_sentinel_out.bin"
+    bad_sentinel_path.write_bytes(bad_sentinel)
+
+    open_bad_sentinel = _parse_mcp_json(
+        mcp.call_tool("open_rom_session", {"action": "open", "path": str(bad_sentinel_path)})
+    )
+    assert open_bad_sentinel["rom_id"] == "JK04C"
+    info_bad_sentinel = _parse_mcp_json(mcp.call_tool("get_rom_info"))
+    assert info_bad_sentinel["checksums"]["all_ok"] is False
+    sentinel_bad_keys = {
+        str(d["key"]) for d in info_bad_sentinel["checksums"]["domains"] if not bool(d["ok"])
+    }
+    assert "dac_commit_zero" in sentinel_bad_keys
+
+    sentinel_err_text = _extract_mcp_error_text(
+        mcp.call_tool(
+            "export_rom_bin",
+            {
+                "output_path": str(bad_sentinel_export),
+                "recalculate_checksums": True,
+                "overwrite": True,
+                "rationale": "E2E fail-closed commit sentinel export guard",
+            },
+        )
+    )
+    assert "dac_commit_zero" in sentinel_err_text
+    assert not bad_sentinel_export.exists()
+
+
+def test_vq_tcm_sharded_pack_and_bosch_checksum_guardrails(
+    studio_dir: Path,
+    studio_python: Path,
+    studio_bin: Path | None,
+    vq_plugin_dir: Path,
+    tmp_path: Path,
+) -> None:
+    if studio_bin is not None:
+        pytest.skip("Direct BoschMpc555ChecksumProvider / sharded pack probe requires source")  # ty: ignore[invalid-argument-type, too-many-positional-arguments]
+
+    jk04c_bytes = build_tcm_mpc555_synthetic_rom("JK04C")
+    jk04d_bytes = build_tcm_mpc555_synthetic_rom("JK04D")
+    jk08a_bytes = build_vq_synthetic_rom("JK08A")
+
+    c_path = tmp_path / "jk04c.bin"
+    d_path = tmp_path / "jk04d.bin"
+    e_path = tmp_path / "jk08a.bin"
+    c_path.write_bytes(jk04c_bytes)
+    d_path.write_bytes(jk04d_bytes)
+    e_path.write_bytes(jk08a_bytes)
+
+    probe = _run_studio_python_json(
+        studio_dir,
+        studio_python,
+        _PACK_AND_BOSCH_CHECKSUM_PROBE_SCRIPT,
+        [str(vq_plugin_dir / _VQ_PLUGIN_ID), str(c_path), str(d_path), str(e_path)],
+        timeout=90.0,
+    )
+
+    assert probe["pack_format"] == "sharded-v1"
+    assert probe["shard_count"] >= _MIN_SHARD_COUNT
+    assert probe["index_rom_count"] >= _MIN_ROM_COUNT
+    assert probe["loaded_rom_count"] == probe["index_rom_count"]
+    assert isinstance(probe["jk04c_shard_roms"], list)
+    assert {"JK04C", "JK04D"} <= set(probe["jk04c_shard_roms"])
+    assert probe["jk04c_xmlid"] == "JK04C"
+    assert probe["jk04d_xmlid"] == "JK04D"
+    assert probe["jk04c_checksum_module"] == "bosch-mpc555"
+    assert probe["jk04d_checksum_module"] == "bosch-mpc555"
+    assert probe["jk04c_table_count"] >= _TCM_MIN_TABLE_COUNT
+    assert probe["jk04d_table_count"] == probe["jk04c_table_count"]
+    assert probe["tables_identical"] is True
+
+    assert probe["can_handle_c"] is True
+    assert probe["can_handle_d"] is True
+    assert probe["can_handle_jk08a"] is False
+    assert probe["verify_c"] == {
+        "valid": True,
+        "layout_key": "JK04C:bosch-mpc555",
+        "provider_id": "bosch-mpc555",
+        "domain_count": _TCM_EXPECTED_DOMAIN_COUNT,
+    }
+    assert probe["verify_d"] == {
+        "valid": True,
+        "layout_key": "JK04D:bosch-mpc555",
+        "provider_id": "bosch-mpc555",
+        "domain_count": _TCM_EXPECTED_DOMAIN_COUNT,
+    }
+    assert probe["flash_verify_c_ok"] is True
+    assert probe["flash_verify_d_ok"] is True
+    assert probe["desc_repaired_ok"] is True
+
+    errors = probe["errors"]
+    assert "expected 458752 bytes" in errors["size"]
+    assert "commit sentinel dac_commit_zero" in errors["sentinel"]
+    assert "block descriptor pair dac" in errors["peer"]
+    assert "block descriptor pair dac" in errors["ref_tag"]
+    assert "protected bootloader domain bb_block_crc" in errors["bootloader"]
+
+
+def test_vq_tcm_kline_jk04d_verified_sram_0x2c_gating_and_flasher_id(
+    studio_launcher: Callable[..., StudioSession],
+    studio_dir: Path,
+    studio_python: Path,
+    studio_bin: Path | None,
+    vq_plugin_dir: Path,
+) -> None:
+    server = VirtualHitachiServer(host="127.0.0.1", port=0, broadcast_hz=0.0, cal_id="JK08A")
+    server.start()
+    try:
+        addr = f"{server.host}:{server.port}"
+
+        if studio_bin is None:
+            probe = _run_studio_python_json(
+                studio_dir,
+                studio_python,
+                _TCM_KLINE_SIBLING_PROBE_SCRIPT,
+                [str(vq_plugin_dir / _VQ_PLUGIN_ID), str(_ECU_PACK_PLUGIN_DIR), addr],
+                timeout=90.0,
+            )
+            cases = probe["cases"]
+            for verified_key, exp_hw, exp_cal in (
+                ("jk04c_verified", "JK04C", "RX2339"),
+                ("jk04d_verified", "JK04D", "RX2502"),
+            ):
+                entry = cases[verified_key]
+                assert entry["part_number"] == exp_hw
+                assert entry["cal_id"] == exp_cal
+                assert entry["values"] == {"tcm:vss_at": 75.0, "tcm:engine_speed": 1280.0}
+                assert any(pdu.startswith("2CF0") for pdu in entry["pdus"]), entry
+                assert "21F0" in entry["pdus"], entry
+
+            for unverified_key in ("cross_jk04d_rx2339", "cross_jk04c_rx2502", "unknown_jk05a"):
+                entry = cases[unverified_key]
+                assert entry["values"] == {"tcm:vss_at": 75.0, "tcm:engine_speed": 1280.0}
+                assert not any(pdu.startswith("2C") for pdu in entry["pdus"]), entry
+                assert "21F0" not in entry["pdus"], entry
+                assert "2211010401" in entry["pdus"], entry
+                assert "2211070401" in entry["pdus"], entry
+
+            ident = probe["jk04d_flash_ident"]
+            assert ident["ecu_id"] == "JK04D"
+            assert ident["rom_id"] == "JK04D_RX2502"
+            assert ident["mcu"] == "MPC555"
+            assert ident["rom_size"] == MPC555_ROM_SIZE
+            assert ident["extra"].get("cal_header") == "DAC14933"
+
+        # Out-of-process Studio live K-Line polling (works in both source and --studio-bin):
+        # 1) Verified sibling (JK04D, RX2502) unlocks Bosch SID 0x2C / 0x21 0xF0 polling.
+        # 2) Cross-paired (JK04D, RX2339) fails closed to individual SID 0x22 polling.
+        proto_settings = _virtual_kline_settings(addr)
+        proto_settings["connection"]["connect_mode"] = "protocol"
+        proto_settings["connection"]["connect_target_id"] = "nissan.vq.tcm_kline"
+
+        with VirtualEcuControlClient(server.host, server.port) as ctrl:
+            ctrl.command(
+                "set_tcm_kline_state",
+                clear_logs=True,
+                hw_id="JK04D",
+                cal_id="RX2502",
+                tcm_rom_variant="JK04D",
+                allow_0xa2=True,
+                allow_0xac=False,
+                allow_0x2c=True,
+                dids={"0x1101": "4B", "0x1107": "28"},  # vss_at=75 km/h, engine_speed=1280 RPM
+            )
+
+            kline_session = studio_launcher(
+                demo=False,
+                no_auto_connect=True,
+                extra_plugin_dirs=(_ECU_PACK_DIR, vq_plugin_dir),
+                extra_enabled_plugins=(_ECU_PACK_ID, _VQ_PLUGIN_ID),
+                extra_env={"NULZ_E2E_VIRTUAL_ECU_ADDR": addr},
+                settings_overrides=proto_settings,
+            )
+            kline_client = kline_session.client
+            kline_mcp = kline_session.mcp_http()
+            kline_mcp.initialize()
+
+            kline_client.click({"ui_id": "shell.btn.connect"})
+            _wait_until(
+                lambda: _connection_mode(kline_mcp) == "protocol",
+                timeout=12.0,
+                description="Studio enters protocol mode for nissan.vq.tcm_kline (JK04D/RX2502)",
+            )
+            _wait_for_live_values(
+                kline_mcp,
+                {"tcm:vss_at": (75.0, 0.5), "tcm:engine_speed": (1280.0, 1.0)},
+                timeout=12.0,
+            )
+            kline_client.click({"ui_id": "shell.btn.connect"})
+            _wait_kline_disconnected(
+                kline_mcp,
+                timeout=10.0,
+                description="nissan.vq.tcm_kline disconnected and worker retired (JK04D/RX2502)",
+            )
+            jk04d_pdus = ctrl.get_stats()["tcm_kline_pdu_log"]
+            assert "1A81" in jk04d_pdus, jk04d_pdus
+            assert "1A84" in jk04d_pdus, jk04d_pdus
+            assert any(pdu.startswith("2CF0") for pdu in jk04d_pdus), jk04d_pdus
+            assert "21F0" in jk04d_pdus, jk04d_pdus
+
+            # Negative case: cross-paired (JK04D, RX2339) must NOT issue 0x2C or 0x21 0xF0.
+            ctrl.command(
+                "set_tcm_kline_state",
+                clear_logs=True,
+                hw_id="JK04D",
+                cal_id="RX2339",
+                allow_0xac=False,
+                allow_0x2c=True,
+                dids={"0x1101": "50", "0x1107": "32"},  # vss_at=80 km/h, engine_speed=1600 RPM
+            )
+            kline_client.click({"ui_id": "shell.btn.connect"})
+            _wait_until(
+                lambda: _connection_mode(kline_mcp) == "protocol",
+                timeout=12.0,
+                description="Studio enters protocol mode for cross-paired JK04D/RX2339",
+            )
+            _wait_for_live_values(
+                kline_mcp,
+                {"tcm:vss_at": (80.0, 0.5), "tcm:engine_speed": (1600.0, 1.0)},
+                timeout=12.0,
+            )
+            kline_client.click({"ui_id": "shell.btn.connect"})
+            _wait_kline_disconnected(
+                kline_mcp,
+                timeout=10.0,
+                description="nissan.vq.tcm_kline disconnected and worker retired (JK04D/RX2339)",
+            )
+            cross_pdus = ctrl.get_stats()["tcm_kline_pdu_log"]
+            assert "1A81" in cross_pdus, cross_pdus
+            assert "1A84" in cross_pdus, cross_pdus
+            assert not any(pdu.startswith("2C") for pdu in cross_pdus), cross_pdus
+            assert "21F0" not in cross_pdus, cross_pdus
+            assert "2211010401" in cross_pdus, cross_pdus
+            assert "2211070401" in cross_pdus, cross_pdus
+
+            # One-shot K-Line DTC read against JK04D / RX2502 while disconnected.
+            ctrl.command(
+                "set_tcm_kline_state",
+                clear_logs=True,
+                hw_id="JK04D",
+                cal_id="RX2502",
+                allow_0xa2=True,
+            )
+            ctrl.set_dtcs(tcm_kline_dtcs=[[0x1757, 0x60]])
+            kline_read = _call_diag_tool_with_confirm(
+                kline_client,
+                kline_mcp,
+                "read_dtcs",
+                {"target_id": "nissan.vq.tcm_kline", "rationale": "Read JK04D TCM K-Line DTCs"},
+                allow_session=False,
+            )
+            assert kline_read["approved"] is True
+            assert kline_read["protocol_id"] == "nissan-tcm-kline"
+            assert any(d.get("code") == "P1757" for d in kline_read["dtcs"])
+    finally:
+        server.stop()

@@ -17,6 +17,8 @@ from __future__ import annotations
 import struct
 from typing import Any
 
+from .vq_rom_fixture import build_tcm_mpc555_synthetic_rom
+
 TCM_FLASH_START = 0x000000
 TCM_FLASH_END = 0x06FFFF
 TCM_SRAM_START = 0x3F9800
@@ -39,8 +41,6 @@ TCM_SUPPORTED_LIDS: frozenset[int] = frozenset(
 
 _TCM_NISSAN_1A: dict[int, bytes] = {
     0x80: b"\x5a\x01\x08",
-    0x81: b"\x5a\x00JK04C",
-    0x84: b"\x5aRX2339",
 }
 _TCM_BOSCH_1A: dict[int, bytes] = {
     0x89: b"\x5a\x89BOSCH-HW1",
@@ -62,7 +62,7 @@ _TCM_BLOB_LIDS: dict[int, bytes] = {
     0x38: bytes(16),
 }
 
-_PDU_LOG_MAX = 256
+_PDU_LOG_MAX = 4096
 
 
 def _build_tcm_did_layout() -> dict[int, tuple[int, int, int]]:
@@ -169,6 +169,12 @@ def _handle_tcm_sid1a(st: Any, pdu: bytes) -> bytes:
     if len(pdu) != 2:
         return _kline_nrc(st, 0x1A, 0x13)
     sub = pdu[1]
+    if sub == 0x81:
+        hw_id = str(getattr(st, "tcm_kline_hw_id", "JK04C"))
+        return b"\x5a\x00" + hw_id.encode("ascii")
+    if sub == 0x84:
+        cal_id = str(getattr(st, "tcm_kline_cal_id", "RX2339"))
+        return b"\x5a" + cal_id.encode("ascii")
     if sub in _TCM_NISSAN_1A:
         return _TCM_NISSAN_1A[sub]
     if sub in _TCM_BOSCH_1A:
@@ -450,10 +456,16 @@ def _clamp_s8(val: float) -> int:
 
 
 def apply_tcm_kline_state_patch(st: Any, msg: dict[str, Any]) -> dict[str, Any]:
-    """Apply control-channel updates to TCM K-Line SRAM DIDs, freeze-frame, and feature flags."""
+    """Apply control-channel updates to TCM K-Line SRAM DIDs, IDs, freeze-frame, and flags."""
     for flag in ("allow_0xa2", "allow_0xac", "allow_0x2c", "allow_0x12"):
         if msg.get(flag) is not None:
             setattr(st, f"tcm_kline_{flag}", bool(msg[flag]))
+    if msg.get("hw_id") is not None:
+        st.tcm_kline_hw_id = str(msg["hw_id"])
+    if msg.get("cal_id") is not None:
+        st.tcm_kline_cal_id = str(msg["cal_id"])
+    if msg.get("tcm_rom_variant") is not None:
+        st.tcm_rom = bytearray(build_tcm_mpc555_synthetic_rom(str(msg["tcm_rom_variant"])))
     if msg.get("clear_logs"):
         st.tcm_kline_pdu_log.clear()
         st.tcm_kline_sid14_levels.clear()
@@ -503,6 +515,8 @@ def apply_tcm_kline_state_patch(st: Any, msg: dict[str, Any]) -> dict[str, Any]:
     return {
         "ok": True,
         "cmd": "set_tcm_kline_state",
+        "hw_id": st.tcm_kline_hw_id,
+        "cal_id": st.tcm_kline_cal_id,
         "allow_0xa2": st.tcm_kline_allow_0xa2,
         "allow_0xac": st.tcm_kline_allow_0xac,
         "allow_0x2c": st.tcm_kline_allow_0x2c,
