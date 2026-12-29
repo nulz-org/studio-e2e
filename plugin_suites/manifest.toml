@@ -6,7 +6,7 @@ name = "Nissan VQ HR / Hitachi Platform"
 github_repo = "nulz-org/vq"
 asset_prefix = "nulz-plugin-vq-"
 asset_suffix = ".zip"
-api_version = "1.0"
+api_version = "1.3"
 default_enabled = true
 requires_restart_on_toggle = false
 suite_path = "plugin_suites/vq"
@@ -22,11 +22,16 @@ expected_capabilities = [
     "event_rule",
     "axis_binding",
     "diagnostics",
+    "service_action",
     "mcp_extension",
     "can_decoder",
     "demo_source",
     "dynamic_watch",
     "rom_definition_source",
+    "toolbar",
+    "status_pill",
+    "menu",
+    "protocol_info_contributor",
 ]
 expected_protocols = ["vq-telemetry-v3", "nissan_ncs", "nissan-tcm-kline"]
 expected_can_decoders = ["nulz.vq.can_v3"]

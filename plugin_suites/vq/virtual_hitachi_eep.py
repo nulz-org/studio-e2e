@@ -11,6 +11,7 @@ from typing import Any
 
 from lab.virtual_ecu.isotp import IsoTpEcuLink
 
+from .virtual_hitachi_ncs import build_ecm_did_payload_full
 from .virtual_hitachi_tcm import (
     apply_tcm_kline_state_patch,
     build_initial_tcm_kline_sram,
@@ -503,36 +504,9 @@ def handle_bl_download(st: Any, pdu: bytes) -> bytes | None:
     return _bl_nrc(st, 0x34, 0x12) if resp is None else resp
 
 
-def _clamp_u(value: float, low: int, high: int) -> int:
-    return max(low, min(high, round(value)))
-
-
 def build_ecm_did_payload(st: Any, part: bytes, active_cal: str, did: int) -> bytes | None:
-    """Encode a Nissan NCS ``0x22`` DID payload from ``VirtualHitachiVqState``."""
-    table: dict[int, bytes] = {
-        0x1101: bytes((_clamp_u(st.coolant_c + 50.0, 0, 0xFF),)),
-        0x1102: bytes((_clamp_u(st.vehicle_speed_kmh / 2.0, 0, 0xFF),)),
-        0x1103: bytes((_clamp_u(st.vbat_v / 0.08, 0, 0xFF),)),
-        0x1106: bytes((_clamp_u(st.iat_c + 50.0, 0, 0xFF),)),
-        0x110A: bytes((_clamp_u(110.0 - st.final_timing_deg, 0, 0xFF),)),
-        0x1123: bytes((_clamp_u(st.stft_b1 + 100.0, 0, 0xFF),)),
-        0x1124: bytes((_clamp_u(st.stft_b2 + 100.0, 0, 0xFF),)),
-        0x1125: bytes((_clamp_u(st.ltft_b1 + 100.0, 0, 0xFF),)),
-        0x1126: bytes((_clamp_u(st.ltft_b2 + 100.0, 0, 0xFF),)),
-        0x1164: bytes((_clamp_u((st.exhaust_cvtc_b1 + 64.0) / 0.5, 0, 0xFF),)),
-        0x1165: bytes((_clamp_u((st.exhaust_cvtc_b2 + 64.0) / 0.5, 0, 0xFF),)),
-        0x1166: bytes((_clamp_u((st.exhaust_cvtc_target + 64.0) / 0.5, 0, 0xFF),)),
-        0x1201: struct.pack(">H", _clamp_u(st.rpm / 12.5, 0, 0xFFFF)),
-        0x1209: struct.pack(">H", _clamp_u(st.maf_total_gs * 100.0, 0, 0xFFFF)),
-        0x122F: struct.pack(">H", _clamp_u(st.exhaust_vtc_duty_b1 * 1024.0 / 100.0, 0, 0xFFFF)),
-        0x1230: struct.pack(">H", _clamp_u(st.exhaust_vtc_duty_b2 * 1024.0 / 100.0, 0, 0xFFFF)),
-        0xF181: active_cal.encode("ascii"),
-        0xF187: part,
-        0xF190: st.vin[:17].ljust(17, b" "),
-        0xF191: b"HW-SH705X-01",
-        0xF195: b"SW-VQHR-001",
-    }
-    return table.get(did)
+    """Encode a Nissan NCS ``0x22`` DID or support bitmap payload from ``VirtualHitachiVqState``."""
+    return build_ecm_did_payload_full(st, part, active_cal, did)
 
 
 def handle_ecm_23_read(st: Any, pdu: bytes) -> bytes:
@@ -587,9 +561,10 @@ def patch_flash_bytes(rom: bytearray, msg: dict[str, Any], code_start: int) -> d
 
 def build_ecm_21_response(st: Any, lid: int, part: bytes, cal_rec: bytes) -> bytes:
     f1 = bytes(st.rom[0x6F18 : 0x6F18 + 24])
+    vin_rec = bytes(getattr(st, "vin_record_19", b"\x00" * 19))
     table = {
         0x10: b"\x61\x10" + part,
-        0x81: b"\x61\x81" + (b"\x00" * 19),
+        0x81: b"\x61\x81" + vin_rec,
         0xFE: b"\x61\xfe" + cal_rec,
         0xF0: b"\x61\xf0" + cal_rec,
         0x83: b"\x61\x83" + part[1:6].ljust(24, b"\x00"),
