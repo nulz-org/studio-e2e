@@ -73,6 +73,10 @@ on:
         required: false
         type: string
         default: "E2E Summary"
+    outputs:
+      coverage_publishable:
+        description: "True when all coverage layers succeeded on a full master source run and report files were generated"
+        value: ${{ jobs.summary.outputs.coverage_publishable }}
 
 permissions:
   contents: read
@@ -1306,6 +1310,8 @@ jobs:
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      coverage_publishable: ${{ steps.coverage-report.outputs.publishable || 'false' }}
     env:
       SUMMARY_TITLE: ${{ inputs.summary_title }}
       RESULT_LINUX: ${{ needs.linux-e2e.result }}
@@ -1381,20 +1387,41 @@ jobs:
           path: downloaded-coverage
           merge-multiple: true
       - name: Generate combined coverage report
+        id: coverage-report
         if: ${{ inputs.collect_coverage && inputs.studio_release_tag == '' && needs.resolve-studio-sha.outputs.studio_sha != '' }}
         working-directory: studio-e2e
+        env:
+          STUDIO_REF: ${{ inputs.studio_ref }}
+          VQ_REF: ${{ inputs.vq_ref }}
+          PYTEST_ARGS: ${{ inputs.pytest_args }}
+          GITHUB_REF: ${{ github.ref }}
         run: |
+          publishable="false"
           found="$(find ../downloaded-coverage -type f -name '*.coverage' -print -quit 2>/dev/null || true)"
           if [[ -n "${found}" ]]; then
             uv run --frozen python scripts/measure_coverage.py report ../downloaded-coverage \
               --studio-dir ../studio \
               --markdown-out ../coverage-report/coverage.md \
               --json-out ../coverage-report/coverage.json \
+              --badges-dir ../coverage-report/badges \
               --html-dir ../coverage-report/html \
               --github-step-summary
+            if [[ -f ../coverage-report/coverage.md && -f ../coverage-report/coverage.json \
+              && "${STUDIO_REF}" == "master" \
+              && "${VQ_REF}" == "master" \
+              && -z "${PYTEST_ARGS}" \
+              && "${GITHUB_REF}" == "refs/heads/master" \
+              && "${RESULT_STUDIO_SELF}" == "success" \
+              && "${RESULT_LINUX}" == "success" \
+              && "${RESULT_MACOS}" == "success" \
+              && "${RESULT_WINDOWS}" == "success" \
+              && "${RESULT_PLUGINS}" == "success" ]]; then
+              publishable="true"
+            fi
           else
             echo "No coverage artifacts collected; skipping coverage report."
           fi
+          echo "publishable=${publishable}" >> "${GITHUB_OUTPUT}"
       - name: Upload combined coverage report artifact
         if: ${{ always() && inputs.collect_coverage && inputs.studio_release_tag == '' && needs.resolve-studio-sha.outputs.studio_sha != '' }}
         uses: actions/upload-artifact@v7

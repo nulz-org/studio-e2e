@@ -1,0 +1,65 @@
+name: Publish Coverage Data
+
+on:
+  workflow_call:
+    inputs:
+      branch:
+        description: "Target orphan branch name for published coverage artifacts"
+        required: false
+        type: string
+        default: "coverage-data"
+      artifact_name:
+        description: "Workflow artifact name containing coverage.md and coverage.json"
+        required: false
+        type: string
+        default: "e2e-coverage-report"
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    name: Publish coverage-data branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: coverage-data-publish
+      cancel-in-progress: false
+    steps:
+      - name: Checkout studio-e2e for coverage publish
+        uses: actions/checkout@v7
+        with:
+          path: studio-e2e
+          persist-credentials: true
+      - name: Download combined coverage report artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: coverage-report
+      - name: Publish coverage snapshot to orphan branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_BRANCH: ${{ inputs.branch }}
+          E2E_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 studio-e2e/scripts/publish_coverage_branch.py \
+            --report-dir coverage-report \
+            --repo-dir studio-e2e \
+            --branch "${TARGET_BRANCH}" \
+            --studio-repo nulz-org/studio \
+            --e2e-repo "${E2E_REPO}" \
+            --run-url "${RUN_URL}" \
+            --require-label linux-unit \
+            --require-label linux-qt \
+            --require-label linux-e2e \
+            --require-label macos-e2e \
+            --require-label macos-plugins \
+            --require-label windows-e2e \
+            --require-label windows-ui-e2e \
+            --require-label windows-plugins \
+            --require-label linux-plugins
