@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
@@ -34,6 +35,31 @@ from PySide6.QtWidgets import (
 VALID_SCOPES = frozenset({"auto", "popup", "modal", "window", "all"})
 MAX_WITHIN_DEPTH = 8
 _T = TypeVar("_T")
+
+_shiboken6: Any
+try:
+    import shiboken6 as _shiboken6
+except ImportError:
+    _shiboken6 = None
+
+
+def cpp_ptr(obj: object) -> int:
+    """Return the underlying C++ pointer address when available via shiboken6."""
+    if _shiboken6 is None:
+        return 0
+    try:
+        if not isinstance(obj, _shiboken6.Shiboken.Object) or not _shiboken6.isValid(obj):
+            return 0
+        ptrs = _shiboken6.getCppPointer(obj)
+        return int(ptrs[0]) if ptrs else 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def qt_identity(obj: object) -> int:
+    """Return a wrapper-GC-safe identity key for a Qt/Shiboken object."""
+    ptr = cpp_ptr(obj)
+    return ptr if ptr != 0 else id(obj)
 
 
 class BridgeError(Exception):
@@ -247,7 +273,7 @@ def action_info(action: QAction, *, action_key: str = "") -> dict[str, Any]:
 def _append_unique(items: list[QWidget], seen: set[int], widget: QWidget | None) -> None:
     if widget is None or not _is_alive(widget):
         return
-    wid = id(widget)
+    wid = qt_identity(widget)
     if wid in seen:
         return
     seen.add(wid)
@@ -307,16 +333,17 @@ def _walk_widgets(
     seen: set[int] = set()
     if not _is_alive(root) or (visible_only and not root.isVisible()):
         return collected
-    stack: list[QWidget] = [root] if include_root else _child_widgets(root)
+    stack: deque[QWidget] = deque([root] if include_root else _child_widgets(root))
     if not include_root:
-        seen.add(id(root))
+        seen.add(qt_identity(root))
     while stack:
-        current = stack.pop(0)
-        if not _is_alive(current) or id(current) in seen:
+        current = stack.popleft()
+        if not _is_alive(current) or (visible_only and not current.isVisible()):
             continue
-        seen.add(id(current))
-        if visible_only and not current.isVisible():
+        wid = qt_identity(current)
+        if wid in seen:
             continue
+        seen.add(wid)
         collected.append(current)
         stack.extend(_child_widgets(current))
     return collected
@@ -400,7 +427,7 @@ def _search_roots(
                 visible_only=spec.visible_only,
                 include_root=include_root,
             ):
-                wid = id(widget)
+                wid = qt_identity(widget)
                 if wid in seen:
                     continue
                 if _matches_locator(widget, spec, allow_inherits=allow_inherits):
@@ -492,10 +519,10 @@ def _auto_scope_search(main_window: QWidget, spec: _LocatorSpec) -> list[QWidget
 
     fallback_roots: list[QWidget] = []
     seen: set[int] = set()
-    if popup is not None:
-        seen.add(id(popup))
-    if modal is not None:
-        seen.add(id(modal))
+    if popup is not None and _is_alive(popup):
+        seen.add(qt_identity(popup))
+    if modal is not None and _is_alive(modal):
+        seen.add(qt_identity(modal))
     _append_unique(fallback_roots, seen, QApplication.activeWindow())
     _append_unique(fallback_roots, seen, main_window)
     for top in QApplication.topLevelWidgets():
@@ -614,7 +641,7 @@ def _collect_menu_actions(menu: QMenu, out: list[tuple[QAction, str]], seen: set
     for act in menu.actions():
         if not _is_alive(act):
             continue
-        aid = id(act)
+        aid = qt_identity(act)
         if aid not in seen:
             seen.add(aid)
             out.append((act, str(act.property("action_id") or "")))
@@ -629,7 +656,7 @@ def _collect_menubar_actions(menubar: QWidget) -> list[tuple[QAction, str]]:
     for act in menubar.actions():
         if not _is_alive(act):
             continue
-        aid = id(act)
+        aid = qt_identity(act)
         if aid not in seen:
             seen.add(aid)
             items.append((act, str(act.property("action_id") or "")))
@@ -649,9 +676,11 @@ def _collect_child_actions(main_window: QWidget) -> list[tuple[QAction, str]]:
         _append_unique(tops, seen_tops, top)
     for top in tops:
         for act in top.findChildren(QAction):
-            if _is_alive(act) and id(act) not in seen:
-                seen.add(id(act))
-                items.append((act, str(act.property("action_id") or "")))
+            if _is_alive(act):
+                aid = qt_identity(act)
+                if aid not in seen:
+                    seen.add(aid)
+                    items.append((act, str(act.property("action_id") or "")))
     return items
 
 
@@ -671,9 +700,11 @@ def _collect_action_tiers(
         dict_items: list[tuple[QAction, str]] = []
         seen_dict: set[int] = set()
         for key, act in menu_actions.items():
-            if isinstance(act, QAction) and _is_alive(act) and id(act) not in seen_dict:
-                seen_dict.add(id(act))
-                dict_items.append((act, str(key)))
+            if isinstance(act, QAction) and _is_alive(act):
+                aid = qt_identity(act)
+                if aid not in seen_dict:
+                    seen_dict.add(aid)
+                    dict_items.append((act, str(key)))
         tiers.append((dict_items, None))
 
     menubar_fn = getattr(main_window, "menuBar", None)
@@ -725,10 +756,11 @@ def find_action_with_origin(
         matches: list[tuple[QAction, str]] = []
         seen_match: set[int] = set()
         for act, key in tier:
-            if id(act) in seen_match:
+            aid = qt_identity(act)
+            if aid in seen_match:
                 continue
             if _match_action(act, key, ui_id=ui_id, action_key=action_key, text=text):
-                seen_match.add(id(act))
+                seen_match.add(aid)
                 matches.append((act, key))
         if matches:
             if strict and len(matches) > 1:
