@@ -662,24 +662,33 @@ def test_vq_events_exits_virtuals_aliases_and_road_dyno_presets(
             ctrl.command("set_vq_state", launch_phase=0)
             _wait_for_event(mcp, kind="Launch Control", expected_label="Launch Control idle")
 
-            ctrl.command("set_vq_state", afr_b1=13.5, afr_b2=14.5)
+            ctrl.command(
+                "set_vq_state",
+                afr_b1=13.5,
+                afr_b2=14.5,
+                exhaust_cvtc_b1=12.0,
+                exhaust_cvtc_b2=9.5,
+            )
 
-        # Explicitly apply VQ HR Standard preset so its fx:* virtuals are active
+        # Explicitly apply VQ Default Preset so its fx:* virtuals are active
         # (clean startup keeps Demo Preset and live CAN stays attached on preset apply).
         applied_vq = _parse_mcp_json(
-            mcp.call_tool("manage_presets", {"action": "apply", "preset_id": "vq-hr-standard"})
+            mcp.call_tool("manage_presets", {"action": "apply", "preset_id": "vq-default-preset"})
         )
-        assert applied_vq.get("preset_id") == "vq-hr-standard"
+        assert applied_vq.get("preset_id") == "vq-default-preset"
 
         _wait_for_live_values(
             mcp,
             {
                 "measured_afr_b1": (13.5, 0.05),
                 "measured_afr_b2": (14.5, 0.05),
+                "exhaust_cvtc_actual_b1": (12.0, 0.2),
+                "exhaust_cvtc_actual_b2": (9.5, 0.2),
                 "fx:afr_delta": (-1.0, 0.08),
                 "fx:maf_delta": (0.0, 0.05),
                 "fx:stft_delta": (0.0, 0.05),
                 "fx:cvtc_in_delta": (0.0, 0.05),
+                "fx:cvtc_ex_delta": (2.5, 0.2),
             },
             timeout=10.0,
         )

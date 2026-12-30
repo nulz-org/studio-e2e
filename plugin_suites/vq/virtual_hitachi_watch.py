@@ -791,7 +791,10 @@ def encode_vq_v3_frames(
         return encode_stock_can_frames(st)
     st.seq8 = (st.seq8 + 1) & 0xFF
     b, pack = base_can_id, struct.pack
-    stft_zero, cvtc_in, cvtc_ex = 25600, 148, 128
+    stft_zero, cvtc_in = 25600, 148
+    cvtc_ex_tgt = clamp((st.exhaust_cvtc_target + 64.0) / 0.5, 0, 0xFF)
+    cvtc_ex_b1 = clamp((st.exhaust_cvtc_b1 + 64.0) / 0.5, 0, 0xFF)
+    cvtc_ex_b2 = clamp((st.exhaust_cvtc_b2 + 64.0) / 0.5, 0, 0xFF)
     telemetry_status = (0x10 if getattr(st, "vq_autostart_enabled", False) else 0x00) | (
         0x20 if getattr(st, "vq_autostart_saved", False) else 0x00
     )
@@ -843,7 +846,10 @@ def encode_vq_v3_frames(
             ),
         ),
         (b + 4, pack(">hhhh", 120, 118, 122, 119)),
-        (b + 5, bytes((cvtc_in, cvtc_in, cvtc_in, 0x40, 0x40, cvtc_ex, cvtc_ex, cvtc_ex))),
+        (
+            b + 5,
+            bytes((cvtc_in, cvtc_in, cvtc_in, 0x40, 0x40, cvtc_ex_tgt, cvtc_ex_b1, cvtc_ex_b2)),
+        ),
         (b + 6, pack(">HHhh", 210, 210, stft_zero, stft_zero)),
         (
             b + 7,

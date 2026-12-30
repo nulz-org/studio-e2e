@@ -30,13 +30,23 @@ _ECU_PACK_ID = "nulz.e2e.ecu_pack"
 _VQ_PLUGIN_ID = "nulz.vq"
 _VQ_CAN_DECODER_ID = "nulz.vq.can_v3"
 _VQ_EVENT_RULES_ID = "nulz.vq.events"
-_VQ_PRESET_ID = "vq-hr-standard"
+_VQ_PRESET_ID = "vq-default-preset"
+_VQ_LEGACY_PRESET_ID = "vq-hr-standard"
+_VQ_PRESET_NAME = "VQ Default Preset"
 _VQ_DEMO_SOURCE_ID = "nulz.vq.can_v3_demo"
 _VQ_PROTOCOL_VERSION = 3.0
 _VQ_SCHEMA_CRC16 = 0x94E7
 _VQ_EXPECTED_SCHEMA_ROW = "v3 / 0x94E7 (ECU: v3 / 0x94E7)"
 _VQ_DYNO_PRESET_IDS: tuple[str, ...] = ("vq25hr_v36_5at", "vq37vhr_370z_6mt")
-_VQ_PRESET_TABS: tuple[str, ...] = ("Primary", "Extended", "Dynamics")
+_VQ_PRESET_TABS: tuple[str, ...] = (
+    "Overview",
+    "Fuel",
+    "Ignition & Knock",
+    "CVTC & Throttle",
+    "Transmission & Torque",
+    "Pull & Dyno",
+    "Dynamics",
+)
 
 _WINDOW_ROOT_LOCATOR: dict[str, str] = {"ui_id": "shell.window"}
 _CANVAS_LOCATOR: dict[str, str] = {"ui_id": "workspace.canvas"}
@@ -134,6 +144,7 @@ def _assert_vq_plugin_registered(host_info: dict[str, Any]) -> None:
     assert _VQ_CAN_DECODER_ID in (registries.get("can_decoders") or ())
     assert _VQ_EVENT_RULES_ID in (registries.get("event_rules") or ())
     assert _VQ_PRESET_ID in (registries.get("presets") or ())
+    assert _VQ_LEGACY_PRESET_ID not in (registries.get("presets") or ())
     dyno_presets = set(registries.get("dyno_presets") or ())
     for dyno_id in _VQ_DYNO_PRESET_IDS:
         assert dyno_id in dyno_presets, f"Missing dyno preset {dyno_id!r} in {dyno_presets!r}"
@@ -462,10 +473,14 @@ def test_vq_demo_source_preset_and_visual_render_sanity(
     }
     assert "demo-preset" in presets_by_id and presets_by_id["demo-preset"].get("builtin") is True
     assert presets_by_id["demo-preset"].get("tabs") == 8
+    assert _VQ_LEGACY_PRESET_ID not in presets_by_id, (
+        f"Legacy preset {_VQ_LEGACY_PRESET_ID!r} should not be registered: {presets_doc!r}"
+    )
     vq_preset_entry = presets_by_id.get(_VQ_PRESET_ID)
     assert isinstance(vq_preset_entry, dict) and vq_preset_entry.get("builtin") is True, (
         f"Expected plugin preset {_VQ_PRESET_ID!r} with builtin=True, got {presets_doc!r}"
     )
+    assert vq_preset_entry.get("name") == _VQ_PRESET_NAME
     assert vq_preset_entry.get("tabs") == len(_VQ_PRESET_TABS)
 
     # Clean startup does not silently hijack the workspace to the plugin default preset.
@@ -479,9 +494,14 @@ def test_vq_demo_source_preset_and_visual_render_sanity(
     )
     assert applied.get("preset_id") == _VQ_PRESET_ID
     workspace_doc = _parse_mcp_json(mcp.call_tool("get_workspace", {}))
-    tabs = workspace_doc.get("workspace", {}).get("tabs", ())
+    workspace = workspace_doc.get("workspace", {})
+    tabs = workspace.get("tabs", ())
     tab_names = tuple(str(tab.get("name")) for tab in tabs if isinstance(tab, dict))
     assert tab_names == _VQ_PRESET_TABS, f"Unexpected VQ preset tabs: {tab_names!r}"
+    assert workspace.get("active") == "tab-overview", f"Unexpected active tab: {workspace!r}"
+    assert all(isinstance(tab, dict) and bool(tab.get("widgets")) for tab in tabs), (
+        f"Expected non-empty widgets on every VQ preset tab: {tabs!r}"
+    )
 
     def _demo_channels_populated() -> bool:
         snap = _parse_mcp_json(
