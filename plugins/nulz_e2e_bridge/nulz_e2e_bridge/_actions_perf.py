@@ -23,7 +23,8 @@ from ._perf_sys import (
     snapshot_controller_state,
     summarize_lag_samples,
 )
-from .locators import BridgeError, _is_alive
+from .locators import BridgeError, _is_alive, qt_identity
+from .locators import cpp_ptr as _cpp_ptr
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -34,21 +35,6 @@ _MAX_INTERVAL_MS = 500
 _MAX_LAG_SAMPLES = 50_000
 _MAX_SEEN_SEG_REFS = 2_000
 _RSS_SAMPLE_STRIDE = 10
-
-
-def _cpp_ptr(obj: object) -> int:
-    """Return the underlying C++ pointer address when available via shiboken6."""
-    try:
-        import shiboken6  # noqa: PLC0415
-
-        if not isinstance(obj, shiboken6.Shiboken.Object):
-            return 0
-        ptrs = shiboken6.getCppPointer(obj)
-        if ptrs:
-            return int(ptrs[0])
-    except Exception:  # noqa: BLE001
-        return 0
-    return 0
 
 
 def _active_chat_parts(win: QWidget) -> tuple[object | None, QWidget | None, list[QWidget]]:
@@ -151,13 +137,19 @@ def _digest_identities(pairs: Sequence[tuple[str, int, int]]) -> str:
 def _tree_item_is_visible(item: object) -> bool:
     cur: object = item
     seen: set[int] = set()
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
+    visited: list[object] = []
+    while cur is not None:
+        cid = qt_identity(cur)
+        if cid in seen:
+            break
+        seen.add(cid)
+        visited.append(cur)
         is_hidden = getattr(cur, "isHidden", None)
         if callable(is_hidden) and bool(is_hidden()):
             return False
         parent_fn = getattr(cur, "parent", None)
         cur = parent_fn() if callable(parent_fn) else None
+    del visited
     return True
 
 

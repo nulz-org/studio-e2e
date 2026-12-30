@@ -26,6 +26,7 @@ from .locators import (
     _is_alive,
     _strip_mnemonic,
     optional_qt,
+    qt_identity,
     rect_to_dict,
     resolve_widget,
     widget_info,
@@ -35,14 +36,20 @@ from .locators import (
 def close_popup_chain(popup: QMenu | None) -> None:
     cur: QWidget | None = popup
     seen: set[int] = set()
-    while isinstance(cur, QMenu) and _is_alive(cur) and id(cur) not in seen:
-        seen.add(id(cur))
+    visited: list[QWidget] = []
+    while isinstance(cur, QMenu) and _is_alive(cur):
+        cid = qt_identity(cur)
+        if cid in seen:
+            break
+        seen.add(cid)
+        visited.append(cur)
         parent: QWidget | None = None
         with contextlib.suppress(RuntimeError):
             parent = cur.parentWidget()
         with contextlib.suppress(RuntimeError):
             cur.close()
         cur = parent
+    del visited
 
     active_popup = QApplication.activePopupWidget()
     if isinstance(active_popup, QMenu) and _is_alive(active_popup):
@@ -186,13 +193,17 @@ def _dialog_buttons(dlg: QWidget) -> list[QAbstractButton]:
     buttons: list[QAbstractButton] = []
     seen: set[int] = set()
     for btn in dlg.findChildren(QAbstractButton):
-        if id(btn) not in seen and btn.isVisible():
-            seen.add(id(btn))
+        if not btn.isVisible():
+            continue
+        bid = qt_identity(btn)
+        if bid not in seen:
+            seen.add(bid)
             buttons.append(btn)
     if not buttons:
         for btn in dlg.findChildren(QAbstractButton):
-            if id(btn) not in seen:
-                seen.add(id(btn))
+            bid = qt_identity(btn)
+            if bid not in seen:
+                seen.add(bid)
                 buttons.append(btn)
     return buttons
 
