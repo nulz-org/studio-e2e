@@ -59,6 +59,7 @@ def test_conformance_manifest_and_checks_support_sdk_v15_rom_registries(tmp_path
         "plugins": [
             {
                 "plugin_id": "e2e.sample.overlay",
+                "api_version": "1.5",
                 "state": "loaded",
                 "ui_loaded": True,
                 "error": "",
@@ -77,6 +78,17 @@ def test_conformance_manifest_and_checks_support_sdk_v15_rom_registries(tmp_path
         check_mcp_extra_servers=False,
     )
     assert rec["plugin_id"] == "e2e.sample.overlay"
+
+    mismatched_api_info = {
+        **loaded_host_info,
+        "plugins": [{**loaded_host_info["plugins"][0], "api_version": "1.3"}],
+    }
+    with pytest.raises(AssertionError, match="api_version='1.5', got '1.3'"):
+        assert_loaded_plugin_conformance(
+            entry,
+            mismatched_api_info,
+            check_mcp_extra_servers=False,
+        )
 
     with pytest.raises(AssertionError, match="Stale registries.rom_image_resolvers"):
         assert_unloaded_plugin_cleanup(entry, loaded_host_info)

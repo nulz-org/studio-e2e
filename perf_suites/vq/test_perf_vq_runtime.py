@@ -56,7 +56,7 @@ _ROM_LAG_CEILING_MS = 1000.0
 _MAX_COALESCED_INTERMEDIATE_REBUILDS = 2
 
 _JK08A_3D_PRIMARY_LABEL = "Intake CVTC Target - Main"
-_JK08A_3D_SECONDARY_LABEL = "Map 1 - Fuel Compensation - Main"
+_JK08A_3D_SECONDARY_LABEL = "Fuel Compensation - Main"
 _JK08A_2D_LABEL = "Accelerator Pedal High-State Hysteresis"
 
 

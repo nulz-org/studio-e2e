@@ -33,6 +33,9 @@ _VQ_PLUGIN_ID = "nulz.vq"
 _ECU_PACK_PLUGIN_DIR = REPO_ROOT / "lab" / "plugins" / "nulz_e2e_ecu_pack"
 _LTCF_CONFIG_ADDR = 0x000DBF00
 _LTCF_FP = 0x374D464B
+_MSCF_CONFIG_ADDR = 0x000D6800
+_MSCF_SELECTOR_HOOK_ADDR = 0x000CE8DC
+_MSCF_SELECTOR_HOOK_TARGET = 0x000D2108
 _ME3B_3D_ADDR = 0x0F4FC
 _ME3B_EXPECTED_CHECKSUM_KEYS: frozenset[str] = frozenset(
     {
@@ -50,6 +53,13 @@ _ME3B_EXPECTED_CHECKSUM_KEYS: frozenset[str] = frozenset(
 
 def _embed_ltcf_jk08a(rom_bytes: bytes, fingerprint: int = _LTCF_FP) -> bytes:
     buf = bytearray(rom_bytes)
+    # Embed Map Switching (selector_host_call + MSCF v2) alongside LTCF so the VQ overlay
+    # provider attaches Map 1 table renames and ms_limiter_shadow live-tuning metadata.
+    struct.pack_into(">I", buf, _MSCF_SELECTOR_HOOK_ADDR, _MSCF_SELECTOR_HOOK_TARGET)
+    buf[_MSCF_CONFIG_ADDR : _MSCF_CONFIG_ADDR + 0x20] = b"\x00" * 0x20
+    buf[_MSCF_CONFIG_ADDR : _MSCF_CONFIG_ADDR + 5] = b"MSCF\x02"
+    struct.pack_into(">I", buf, _MSCF_CONFIG_ADDR + 0x1C, 0xA55A5AA5)
+
     buf[_LTCF_CONFIG_ADDR : _LTCF_CONFIG_ADDR + 0x18] = b"\x00" * 0x18
     buf[_LTCF_CONFIG_ADDR : _LTCF_CONFIG_ADDR + 4] = b"LTCF"
     struct.pack_into(">I", buf, _LTCF_CONFIG_ADDR + 0x0C, fingerprint & 0xFFFFFFFF)
@@ -67,6 +77,7 @@ from nulz.plugins.builtins import create_plugin_host
 from nulz.plugins.host_discovery import load_dir_plugin
 from nulz.rom.defs import load_definition_pack
 from nulz.rom.engine import RomSession
+from nulz.rom.overlays import materialize_rom_overlay, resolve_rom_image
 from nulz_studio_sdk import LiveSyncState, LiveTuningError, TransportConfig, TransportError
 from lab.virtual_ecu.client import VirtualEcuControlClient
 
@@ -93,8 +104,16 @@ assert vq_rec.state == "loaded", f"nulz.vq failed: {vq_rec.state} {vq_rec.error}
 assert ecu_rec.state == "loaded", f"ecu pack failed: {ecu_rec.state} {ecu_rec.error}"
 
 pack = load_definition_pack(host.bundled_rom_definition_paths()[0])
-jk_def = pack.match_image(rom_bytes)
-assert jk_def is not None, "Failed to match JK08A ROM definition"
+jk_base, jk_res = resolve_rom_image(
+    rom_bytes,
+    pack,
+    overlay_registry=host.rom_overlay_providers,
+)
+assert jk_base is not None, "Failed to match JK08A ROM definition"
+assert jk_res is not None and jk_res.match_kind == "patched", (
+    f"Expected patched JK08A overlay resolution, got {jk_res!r}"
+)
+jk_def = materialize_rom_overlay(jk_base, jk_res)
 
 can_prov = host.transports.get("e2e-virtual-can")
 lt_prov = host.live_tuning_providers.get("vq.ramtune_v1")
@@ -170,7 +189,13 @@ def _find_table_id(session, name: str) -> str:
     raise AssertionError(f"Table {name!r} not found in JK08A definition")
 
 
-session = RomSession(jk_def, rom_bytes, checksum_registry=host.checksums)
+session = RomSession(
+    jk_def,
+    rom_bytes,
+    checksum_registry=host.checksums,
+    base_definition=jk_base,
+    resolution=jk_res,
+)
 maf_factor_tid = _find_table_id(session, "MAF Factor")
 ms_fc_tid = _find_table_id(session, "Map 1 - Engine Speed Limit - Fuel Cut")
 maf_b1_tid = _find_table_id(session, "MAF Sensor Transfer - Bank 1")
