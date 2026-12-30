@@ -122,3 +122,20 @@ def test_virtual_hitachi_ncs_bitmaps_vin_crc16_nats_and_s3_nrc80() -> None:
     assert core._dispatch_ecm_pdu(b"\x10\xc0") == b"\x50\xc0"
     ok_after = core._dispatch_ecm_pdu(b"\x22\x12\x01")
     assert ok_after is not None and ok_after[0] == 0x62
+
+
+def test_virtual_hitachi_6f5_encodes_exhaust_cvtc_state() -> None:
+    core = VirtualHitachiVqCore(cal_id="JK08A")
+    default_frames = dict(core.broadcast_frames())
+    assert default_frames[VQ_TELEMETRY_BASE_CAN_ID + 5][5:8] == bytes((128, 128, 128))
+
+    core.handle_control(
+        "set_vq_state",
+        {
+            "exhaust_cvtc_target": 12.5,
+            "exhaust_cvtc_b1": 12.0,
+            "exhaust_cvtc_b2": 9.5,
+        },
+    )
+    patched_frames = dict(core.broadcast_frames())
+    assert patched_frames[VQ_TELEMETRY_BASE_CAN_ID + 5][5:8] == bytes((153, 152, 147))

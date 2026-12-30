@@ -39,6 +39,7 @@ pytestmark = [pytest.mark.plugin_vq, pytest.mark.perf]
 _LAB_PLUGINS_DIR = REPO_ROOT / "lab" / "plugins"
 _ECU_PACK_ID = "nulz.e2e.ecu_pack"
 _VQ_PLUGIN_ID = "nulz.vq"
+_VQ_PRESET_ID = "vq-default-preset"
 
 # VirtualHitachiVqCore emits 31 CAN frames per tick (9 VQ v3 + 22 stock Nissan IDs).
 # 75 Hz * 31 frames/tick = 2,325 CAN frames/s.
@@ -149,9 +150,9 @@ def test_perf_vq_high_rate_can_and_mlg_schema(
         try:
             client.set_window_size(1440, 900)
             applied_vq = parse_mcp_payload(
-                mcp.call_tool("manage_presets", {"action": "apply", "preset_id": "vq-hr-standard"})
+                mcp.call_tool("manage_presets", {"action": "apply", "preset_id": _VQ_PRESET_ID})
             )
-            assert applied_vq.get("preset_id") == "vq-hr-standard"
+            assert applied_vq.get("preset_id") == _VQ_PRESET_ID
             client.click({"ui_id": "shell.btn.connect"})
             wait_for_mcp_section(
                 mcp,
