@@ -82,14 +82,17 @@ def _force_close_target(win: QWidget, target: QWidget) -> None:
     _close_active_popups_and_modals()
     if target is win:
         shutdown_fn = getattr(win, "shutdown", None)
-        if callable(shutdown_fn):
-            shutdown_fn()
-        if _is_alive(win):
-            with contextlib.suppress(RuntimeError):
-                win.close()
-        app = QApplication.instance()
-        if app is not None:
-            app.quit()
+        try:
+            if callable(shutdown_fn):
+                shutdown_fn()
+        finally:
+            _close_active_popups_and_modals()
+            if _is_alive(win):
+                with contextlib.suppress(RuntimeError):
+                    win.close()
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
         return
     if _is_alive(target) and target.isVisible():
         with contextlib.suppress(RuntimeError):

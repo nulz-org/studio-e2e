@@ -148,6 +148,10 @@ def test_perf_vq_high_rate_can_and_mlg_schema(
 
         try:
             client.set_window_size(1440, 900)
+            applied_vq = parse_mcp_payload(
+                mcp.call_tool("manage_presets", {"action": "apply", "preset_id": "vq-hr-standard"})
+            )
+            assert applied_vq.get("preset_id") == "vq-hr-standard"
             client.click({"ui_id": "shell.btn.connect"})
             wait_for_mcp_section(
                 mcp,

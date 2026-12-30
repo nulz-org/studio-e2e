@@ -631,6 +631,15 @@ def test_3d_surface_and_2d_curve_direct_interactions(
     mcp.initialize()
 
     try:
+        # Open a clean tab so the 3D and 2D ROM cards fit inside the viewport rather than
+        # stacking below the 14 widgets of Demo Preset's Overview tab.
+        rom_tab_id = _parse_tool_payload(
+            mcp.call_tool("manage_tabs", {"action": "create", "name": "ROM Direct"})
+        )["tab_id"]
+        _parse_tool_payload(
+            mcp.call_tool("manage_tabs", {"action": "select", "tab_id": rom_tab_id})
+        )
+
         _open_file_via_menu(
             session,
             "menu.rom.open",

@@ -882,7 +882,7 @@ def test_mcp_tabs_widgets_and_presets_lifecycle(
         mcp.call_tool("manage_widgets", {"action": "remove", "tab_id": tab_a, "widget_id": w_id})
     )
 
-    # 3. manage_presets: list, save, apply, delete, restore_default
+    # 3. manage_presets: list, save, apply, delete (and built-in / removed-action guards)
     p_saved = _parse_tool_payload(
         mcp.call_tool(
             "manage_presets",
@@ -891,7 +891,27 @@ def test_mcp_tabs_widgets_and_presets_lifecycle(
     )
     p_id = p_saved["preset_id"]
     p_list = _parse_tool_payload(mcp.call_tool("manage_presets", {"action": "list"}))
-    assert any(p["id"] == p_id for p in p_list["presets"])
+    assert "builtin" not in p_list
+    presets_by_id = {p["id"]: p for p in p_list["presets"]}
+    assert p_id in presets_by_id and presets_by_id[p_id]["builtin"] is False
+    assert "demo-preset" in presets_by_id
+    assert presets_by_id["demo-preset"]["builtin"] is True
+    assert presets_by_id["demo-preset"]["tabs"] == 8
+
+    # Removed action and built-in protection return validation errors.
+    restore_err = _tool_error_text(mcp.call_tool("manage_presets", {"action": "restore_default"}))
+    assert "must be one of" in restore_err.lower(), restore_err
+    overwrite_err = _tool_error_text(
+        mcp.call_tool(
+            "manage_presets",
+            {"action": "save", "name": "Overwrite Demo", "preset_id": "demo-preset"},
+        )
+    )
+    assert "built-in" in overwrite_err.lower(), overwrite_err
+    delete_builtin_err = _tool_error_text(
+        mcp.call_tool("manage_presets", {"action": "delete", "preset_id": "demo-preset"})
+    )
+    assert "built-in" in delete_builtin_err.lower(), delete_builtin_err
 
     _parse_tool_payload(mcp.call_tool("manage_tabs", {"action": "delete", "tab_id": tab_b}))
     p_applied = _parse_tool_payload(
@@ -903,8 +923,12 @@ def test_mcp_tabs_widgets_and_presets_lifecycle(
         for t in _parse_tool_payload(mcp.call_tool("get_workspace"))["workspace"]["tabs"]
     )
     _parse_tool_payload(mcp.call_tool("manage_presets", {"action": "delete", "preset_id": p_id}))
-    p_restored = _parse_tool_payload(mcp.call_tool("manage_presets", {"action": "restore_default"}))
-    assert p_restored["tabs"] >= 1
+    p_demo = _parse_tool_payload(
+        mcp.call_tool("manage_presets", {"action": "apply", "preset_id": "demo-preset"})
+    )
+    assert p_demo["preset_id"] == "demo-preset"
+    demo_ws = _parse_tool_payload(mcp.call_tool("get_workspace"))["workspace"]
+    assert len(demo_ws["tabs"]) == 8
 
 
 def test_mcp_chat_tools_agreements_title_and_attachments(

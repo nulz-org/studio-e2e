@@ -664,6 +664,13 @@ def test_vq_events_exits_virtuals_aliases_and_road_dyno_presets(
 
             ctrl.command("set_vq_state", afr_b1=13.5, afr_b2=14.5)
 
+        # Explicitly apply VQ HR Standard preset so its fx:* virtuals are active
+        # (clean startup keeps Demo Preset and live CAN stays attached on preset apply).
+        applied_vq = _parse_mcp_json(
+            mcp.call_tool("manage_presets", {"action": "apply", "preset_id": "vq-hr-standard"})
+        )
+        assert applied_vq.get("preset_id") == "vq-hr-standard"
+
         _wait_for_live_values(
             mcp,
             {

@@ -452,12 +452,32 @@ def test_vq_demo_source_preset_and_visual_render_sanity(
     )
 
     presets_doc = _parse_mcp_json(mcp.call_tool("manage_presets", {"action": "list"}))
-    builtin = presets_doc.get("builtin")
-    assert isinstance(builtin, dict) and builtin.get("id") == _VQ_PRESET_ID, (
-        f"Expected builtin preset {_VQ_PRESET_ID!r}, got {presets_doc!r}"
+    assert "builtin" not in presets_doc, (
+        f"Unexpected legacy top-level 'builtin' key in manage_presets list: {presets_doc!r}"
     )
+    presets_list = presets_doc.get("presets")
+    assert isinstance(presets_list, list)
+    presets_by_id = {
+        str(p.get("id")): p for p in presets_list if isinstance(p, dict) and p.get("id")
+    }
+    assert "demo-preset" in presets_by_id and presets_by_id["demo-preset"].get("builtin") is True
+    assert presets_by_id["demo-preset"].get("tabs") == 8
+    vq_preset_entry = presets_by_id.get(_VQ_PRESET_ID)
+    assert isinstance(vq_preset_entry, dict) and vq_preset_entry.get("builtin") is True, (
+        f"Expected plugin preset {_VQ_PRESET_ID!r} with builtin=True, got {presets_doc!r}"
+    )
+    assert vq_preset_entry.get("tabs") == len(_VQ_PRESET_TABS)
 
-    _parse_mcp_json(mcp.call_tool("manage_presets", {"action": "restore_default"}))
+    # Clean startup does not silently hijack the workspace to the plugin default preset.
+    initial_tabs = (
+        _parse_mcp_json(mcp.call_tool("get_workspace", {})).get("workspace", {}).get("tabs", ())
+    )
+    assert len(initial_tabs) == 8
+
+    applied = _parse_mcp_json(
+        mcp.call_tool("manage_presets", {"action": "apply", "preset_id": _VQ_PRESET_ID})
+    )
+    assert applied.get("preset_id") == _VQ_PRESET_ID
     workspace_doc = _parse_mcp_json(mcp.call_tool("get_workspace", {}))
     tabs = workspace_doc.get("workspace", {}).get("tabs", ())
     tab_names = tuple(str(tab.get("name")) for tab in tabs if isinstance(tab, dict))
