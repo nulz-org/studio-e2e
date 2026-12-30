@@ -59,19 +59,20 @@ Performance suites under `perf_suites/core/` and `perf_suites/vq/` run independe
 
 ## Coverage
 
-<!-- COVERAGE_SUMMARY_START -->
-Latest measured snapshot (`nulz-org/studio@b9d510ff05b9`, 2026-12-28):
+[![Total Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnulz-org%2Fstudio-e2e%2Fcoverage-data%2Fbadges%2Ftotal.json)](https://github.com/nulz-org/studio-e2e/blob/coverage-data/coverage.md)
+[![Runtime-Only Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnulz-org%2Fstudio-e2e%2Fcoverage-data%2Fbadges%2Fruntime-only.json)](https://github.com/nulz-org/studio-e2e/blob/coverage-data/coverage.md)
+[![Studio Snapshot](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnulz-org%2Fstudio-e2e%2Fcoverage-data%2Fbadges%2Fsnapshot.json)](https://github.com/nulz-org/studio-e2e/blob/coverage-data/coverage.md)
 
-| Scope | Raw | Runtime-Only |
-| --- | ---: | ---: |
-| Studio Self (`unit + qt`) | 82.3% | 82.5% |
-| E2E Suites (`suites/`) | 75.8% | 76.8% |
-| E2E Plugins (`plugin_suites/`) | 39.4% | 40.0% |
-| E2E All (`e2e + plugins`) | 76.6% | 77.6% |
-| Total (`unit + qt + e2e + plugins`) | 87.7% | 88.1% |
-<!-- COVERAGE_SUMMARY_END -->
+[![Studio Self Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnulz-org%2Fstudio-e2e%2Fcoverage-data%2Fbadges%2Fstudio-self.json)](https://github.com/nulz-org/studio-e2e/blob/coverage-data/coverage.md)
+[![E2E All Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnulz-org%2Fstudio-e2e%2Fcoverage-data%2Fbadges%2Fe2e-all.json)](https://github.com/nulz-org/studio-e2e/blob/coverage-data/coverage.md)
+[![E2E Suites Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnulz-org%2Fstudio-e2e%2Fcoverage-data%2Fbadges%2Fe2e-suites.json)](https://github.com/nulz-org/studio-e2e/blob/coverage-data/coverage.md)
+[![E2E Plugins Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnulz-org%2Fstudio-e2e%2Fcoverage-data%2Fbadges%2Fe2e-plugins.json)](https://github.com/nulz-org/studio-e2e/blob/coverage-data/coverage.md)
 
-See [docs/coverage.md](docs/coverage.md) for the full breakdown by subsystem and lowest-covered runtime modules.
+Live multi-layer coverage reports (combining `studio` unit/Qt, Linux/macOS/Windows E2E, and plugin suites) are published automatically to the single-commit `coverage-data` branch after every green full `master` source run:
+
+- Full report by subsystem and lowest-covered modules: [`coverage.md` (`coverage-data`)](https://github.com/nulz-org/studio-e2e/blob/coverage-data/coverage.md)
+- Machine-readable JSON payload: [`coverage.json` (`coverage-data`)](https://github.com/nulz-org/studio-e2e/blob/coverage-data/coverage.json)
+- Methodology, scopes, and local collection guide: [docs/coverage.md](docs/coverage.md)
 
 Collect and report multi-layer coverage locally without modifying any repository virtualenvs:
 
@@ -80,7 +81,7 @@ make coverage STUDIO_DIR=../studio VQ_DIR=../vq
 make coverage-report STUDIO_DIR=../studio
 ```
 
-Nightly cross-platform coverage summaries (combining Linux, macOS, and Windows source runs) are published in the `E2E Nightly` workflow step summary and uploaded as the `e2e-coverage-report` artifact.
+Cross-platform coverage summaries are also written to the workflow step summary and uploaded as the `e2e-coverage-report` artifact (including full HTML reports).
 
 ## CI Workflows
 

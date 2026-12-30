@@ -19,6 +19,11 @@ from typing import TYPE_CHECKING
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from scripts._coverage_badges import (
+    build_badges_from_json,
+    build_badges_from_report,
+    write_coverage_badges,
+)
 from scripts._coverage_ini import (
     DEFAULT_COVERAGE_VERSION,
     EXCLUDE_PREFIX_ENV,
@@ -493,6 +498,8 @@ def generate_report(config: ReportConfig) -> FullReport:
         groups=groups,
     )
     write_report_outputs(config, report)
+    if config.badges_dir is not None:
+        write_coverage_badges(config.badges_dir, build_badges_from_report(report))
     return report
 
 
@@ -540,6 +547,12 @@ def _add_report_output_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--json-out", type=Path, default=None, help="Write summary JSON")
     parser.add_argument("--html-dir", type=Path, default=None, help="Write HTML coverage report")
     parser.add_argument("--markdown-out", type=Path, default=None, help="Write Markdown report")
+    parser.add_argument(
+        "--badges-dir",
+        type=Path,
+        default=None,
+        help="Write Shields.io endpoint badge JSON files",
+    )
     parser.add_argument("--update-readme", type=Path, default=None, help="Update README markers")
     parser.add_argument("--github-step-summary", action="store_true", help="Append step summary")
 
@@ -575,6 +588,10 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_env_args(p_run)
     _add_collect_args(p_run)
     _add_report_output_args(p_run)
+
+    p_badges = sub.add_parser("badges", help="Generate Shields.io badge JSONs from coverage.json")
+    p_badges.add_argument("coverage_json", type=Path, help="Path to coverage.json")
+    p_badges.add_argument("--out", type=Path, required=True, help="Output badges directory")
     return parser
 
 
@@ -632,6 +649,7 @@ def _run_report_from_args(
             html_dir=args.html_dir or (default_out / "html" if default_out else None),
             markdown_out=args.markdown_out
             or (default_out / "coverage.md" if default_out else None),
+            badges_dir=args.badges_dir or (default_out / "badges" if default_out else None),
             update_readme=args.update_readme,
             github_step_summary=bool(args.github_step_summary),
         )
@@ -659,6 +677,14 @@ def _print_collect_result(res: CollectResult) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint."""
     args = build_parser().parse_args(argv)
+    if args.command == "badges":
+        raw = json.loads(args.coverage_json.expanduser().resolve().read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Expected JSON object in {args.coverage_json}")
+        written = write_coverage_badges(args.out, build_badges_from_json(raw))
+        print(f"Wrote {len(written)} badge files to {args.out}")
+        return 0
+
     plugin_dirs = parse_plugin_dirs(args.plugin_dir)
 
     if args.command == "collect":

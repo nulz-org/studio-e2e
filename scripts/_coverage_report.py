@@ -168,6 +168,7 @@ class ReportConfig:
     json_out: Path | None = None
     html_dir: Path | None = None
     markdown_out: Path | None = None
+    badges_dir: Path | None = None
     update_readme: Path | None = None
     github_step_summary: bool = False
 

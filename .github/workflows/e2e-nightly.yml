@@ -38,6 +38,14 @@ jobs:
       perf_mode: enforce
       summary_title: "E2E Nightly Summary (source)"
 
+  publish_coverage:
+    name: Publish coverage-data
+    needs: [e2e]
+    if: ${{ needs.e2e.result == 'success' && needs.e2e.outputs.coverage_publishable == 'true' }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/_publish-coverage.yml
+
   resolve-latest-release:
     name: Resolve latest nulz-org/studio release
     runs-on: ubuntu-24.04

@@ -207,6 +207,7 @@ coverage-report:
 		$(STUDIO_PYTHON_ARGS) \
 		--json-out "$(COVERAGE_DIR)/coverage.json" \
 		--markdown-out "$(COVERAGE_DIR)/coverage.md" \
+		--badges-dir "$(COVERAGE_DIR)/badges" \
 		--html-dir "$(COVERAGE_DIR)/html"
 
 docker-visual-build:

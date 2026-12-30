@@ -61,6 +61,11 @@ on:
         required: false
         type: boolean
         default: false
+      publish_coverage_branch:
+        description: "Update the coverage-data branch when all coverage layers pass on master"
+        required: false
+        type: boolean
+        default: true
       run_perf:
         description: "Run out-of-process performance regression suites (source runs only)"
         required: false
@@ -101,3 +106,16 @@ jobs:
       run_perf: ${{ inputs.run_perf }}
       perf_mode: ${{ inputs.perf_mode }}
       summary_title: "E2E On-Demand Summary"
+
+  publish_coverage:
+    name: Publish coverage-data
+    needs: [e2e]
+    if: >-
+      ${{
+        inputs.publish_coverage_branch
+        && needs.e2e.result == 'success'
+        && needs.e2e.outputs.coverage_publishable == 'true'
+      }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/_publish-coverage.yml
