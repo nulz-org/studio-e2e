@@ -283,12 +283,20 @@ def test_events_presets_virtuals_and_protocol_info_deep(
         client.dialog_action("reject")
         client.wait_for_no_modal()
 
-        # PresetsDialog: built-in disables rename/delete, overwrite confirm, invalid JSON import.
+        # PresetsDialog: built-in/plugin presets disable rename/delete, overwrite, invalid JSON.
         client.trigger_action(ui_id="menu.file.presets", async_dispatch=True)
         client.wait_for_modal(ui_id="dialog.presets")
-        client.select_list_item({"ui_id": "dialog.presets.list"}, text_contains="[Built-in]")
-        assert client.get_widget_info({"ui_id": "dialog.presets.rename_btn"})["enabled"] is False
-        assert client.get_widget_info({"ui_id": "dialog.presets.delete_btn"})["enabled"] is False
+        preset_rows = _list_widget_texts(client, {"ui_id": "dialog.presets.list"})
+        assert any("Demo Preset" in row and "[Built-in]" in row for row in preset_rows)
+        assert any("E2E Overview" in row and "[Built-in]" in row for row in preset_rows)
+        for protected_label in ("Demo Preset", "E2E Overview"):
+            client.select_list_item({"ui_id": "dialog.presets.list"}, text_contains=protected_label)
+            assert (
+                client.get_widget_info({"ui_id": "dialog.presets.rename_btn"})["enabled"] is False
+            )
+            assert (
+                client.get_widget_info({"ui_id": "dialog.presets.delete_btn"})["enabled"] is False
+            )
 
         for name in ("Preset A", "Preset B"):
             client.click({"ui_id": "dialog.presets.save_btn"}, async_dispatch=True)
@@ -370,6 +378,10 @@ def test_events_presets_virtuals_and_protocol_info_deep(
         # VirtualsDialog: chained virtual, cycle detection, digits_spin preview, save empty.
         client.trigger_action(ui_id="menu.ch.virtuals", async_dispatch=True)
         client.wait_for_modal(ui_id="dialog.virtuals")
+        initial_virtual_count = int(
+            client.get_widget_info({"ui_id": "dialog.virtuals.list"})["count"]
+        )
+        assert initial_virtual_count == 8
         client.click({"ui_id": "dialog.virtuals.add_btn"})
         client.set_text({"ui_id": "dialog.virtuals.name"}, "Chain A")
         client.set_text({"ui_id": "dialog.virtuals.alias"}, "chain_a")
@@ -421,7 +433,9 @@ def test_events_presets_virtuals_and_protocol_info_deep(
 
         client.trigger_action(ui_id="menu.ch.virtuals", async_dispatch=True)
         client.wait_for_modal(ui_id="dialog.virtuals")
-        for _ in range(2):
+        total_virtuals = int(client.get_widget_info({"ui_id": "dialog.virtuals.list"})["count"])
+        assert total_virtuals == initial_virtual_count + 2
+        for _ in range(total_virtuals):
             client.click({"ui_id": "dialog.virtuals.del_btn"})
             client.process_events(rounds=1)
         assert int(client.get_widget_info({"ui_id": "dialog.virtuals.list"})["count"]) == 0

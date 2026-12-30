@@ -683,16 +683,26 @@ def test_menubar_shortcuts_and_sync_transitions(
         client.trigger_action(ui_id="menu.view.reset_docks")
         _wait_for_toast(client, "reset panel and toolbar layout")
 
+        assert _has_action(client, "menu.file.restore_default") is False
+
         _create_tab(client, "Temp Before Restore")
-        client.trigger_action(ui_id="menu.file.restore_default", async_dispatch=True)
+        client.trigger_action(ui_id="menu.file.presets", async_dispatch=True)
+        client.wait_for_modal(ui_id="dialog.presets")
+        client.select_list_item({"ui_id": "dialog.presets.list"}, text_contains="Demo Preset")
+        assert client.get_widget_info({"ui_id": "dialog.presets.rename_btn"})["enabled"] is False
+        assert client.get_widget_info({"ui_id": "dialog.presets.delete_btn"})["enabled"] is False
+        client.click({"ui_id": "dialog.presets.load_btn"}, async_dispatch=True)
         client.wait_for_modal(class_name="QMessageBox")
-        _assert_message_box_text(client, "restore", required_buttons={"Cancel"})
-        btn = "Yes" if "Yes" in _modal_button_labels(client) else "Discard Changes"
+        _assert_message_box_text(client, "unsaved", required_buttons={"Cancel"})
+        btn = "Discard Changes" if "Discard Changes" in _modal_button_labels(client) else "Yes"
         client.dialog_action("button", button=btn)
         client.wait_for_no_modal()
         client.wait_for_state(
-            lambda s: all(t.get("name") != "Temp Before Restore" for t in s.get("tabs", ())),
-            description="restore_default cleared temporary tab",
+            lambda s: (
+                all(t.get("name") != "Temp Before Restore" for t in s.get("tabs", ()))
+                and len(s.get("tabs", ())) == 8
+            ),
+            description="loading Demo Preset cleared temporary tab and restored 8 tabs",
         )
     finally:
         _dismiss_active_modal_if_any(session)

@@ -13,14 +13,14 @@
       "dpr": 1.0,
       "file": "channels_dock_open.png",
       "height": 900,
-      "sha256": "9bd25e9ee9ef1ad341f2a844272316a53217bf1ecb48e9f2f5d901c27b5e06c6",
+      "sha256": "9189ebf0341619600492bb05d75607c5ed7c806b62b6651dea8f1f783dcf8da8",
       "width": 1440
     },
     "docks_pinned_both": {
       "dpr": 1.0,
       "file": "docks_pinned_both.png",
       "height": 900,
-      "sha256": "65bfd6113dcf321bb97f58e7ce2e2b8d62bb1306fe19677682ef17b7118503aa",
+      "sha256": "fcab6d16804f712af144a4a36f5742fe6c9ef7acfca45338e70a72d5ebadf574",
       "width": 1440
     },
     "empty_tab_state": {
