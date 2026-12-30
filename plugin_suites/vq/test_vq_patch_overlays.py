@@ -1,0 +1,813 @@
+"""E2E tests for nulz.vq v1.14.0 stock rom-defs and VqRomDefinitionOverlayProvider."""
+
+from __future__ import annotations
+
+import json
+import math
+import struct
+import tomllib
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from plugin_suites.vq.test_vq_rom_diagnostics_flash_mcp import (
+    _parse_mcp_json,
+    _run_studio_python_json,
+)
+from plugin_suites.vq.vq_rom_fixture import (
+    SH7058_ROM_SIZE,
+    build_tcm_mpc555_synthetic_rom,
+    build_vq_synthetic_rom,
+    recalculate_vq_rom_checksums,
+    verify_vq_rom_checksums,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    from harness.app_launcher import StudioSession
+    from harness.bridge_client import BridgeClient
+    from harness.mcp_client import McpHttpClient
+
+pytestmark = [pytest.mark.e2e, pytest.mark.plugin, pytest.mark.plugin_vq]
+
+_VQ_PLUGIN_ID = "nulz.vq"
+_VQ_OVERLAY_PROVIDER_ID = "nulz.vq.patch_overlays"
+_BASELINE_OVERLAY_LAYOUTS: frozenset[str] = frozenset(
+    {"7mfk", "1me3b", "1ek7a", "1nd", "jk00c", "jk00d", "jk78c"}
+)
+
+# JK08A (7mfk, SH7058 1 MiB) stock and patch overlay probe addresses.
+_JK08A_FUEL_COMP_ID = "0x0A29A:Fuel Compensation - Main"
+_JK08A_FUEL_COMP_ADDR = 0x0A29A
+_JK08A_SLOT2_FUEL_COMP_ID = "patch:map_switching:slot2:0x0A29A:Fuel Compensation - Main"
+_JK08A_SLOT2_FUEL_COMP_ADDR = 0x0D2400 + 3328  # MS_SLOTS + 0x0D00 = 0x0D3100
+_JK08A_SELECTOR_HOOK_ADDR = 0x0CE8DC
+_JK08A_SELECTOR_HOOK_DIRECT = 0x000D2108
+_JK08A_SELECTOR_HOOK_CHAINED = 0x000D3880
+_JK08A_MS_CFG_ADDR = 0x0D6800
+_JK08A_MS_PE_ADDR = 0x0D7200
+_JK08A_LC_CFG_ADDR = 0x0D6320
+_JK08A_RI_CFG_ADDR = 0x0D8000
+_JK08A_LT_CFG_ADDR = 0x0DBF00
+_LTCF_FP = 0x374D464B
+
+# 1ME3B (1me3b, SH7059 1.5 MiB) patch overlay probe addresses.
+_ME3B_SELECTOR_HOOK_ADDR = 0x1344C8
+_ME3B_SELECTOR_HOOK_TARGET = 0x0013B108
+_ME3B_MS_CFG_ADDR = 0x13F000
+_ME3B_MS_PE_ADDR = 0x13F800
+_ME3B_LT_CFG_ADDR = 0x142300
+
+_MSCF_CANCEL_HOLD_ID = "patch:map_switching:mscf:cancel_hold_ticks"
+_MSPE_WRITE_DELAY_ID = "patch:map_switching:mspe:write_delay_ticks"
+_LC_STAT_MASK_ID = "patch:launch_control:stationary_enable_mask"
+_LC_COOLANT_MIN_ID = "patch:launch_control:coolant_min"
+_RI_ENABLE_MASK_ID = "patch:rotational_idle:enable_mask"
+_RI_MAP1_RPM_ID = "patch:rotational_idle:map_1_target_rpm_native"
+
+
+def _call_mcp_json_full(
+    mcp: McpHttpClient,
+    tool_name: str,
+    arguments: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Call an MCP tool and transparently reassemble paginated ``ReadResults`` payloads."""
+    doc = _parse_mcp_json(mcp.call_tool(tool_name, arguments or {}))
+    if not (isinstance(doc.get("text"), str) and "revision" in doc and "nextOffset" in doc):
+        return doc
+    chunks = [doc["text"]]
+    cur = doc
+    for _ in range(64):
+        nxt = cur.get("next")
+        if not isinstance(nxt, dict):
+            break
+        nxt_tool = str(nxt.get("tool") or tool_name)
+        nxt_args = nxt.get("arguments")
+        cur = _parse_mcp_json(
+            mcp.call_tool(nxt_tool, dict(nxt_args) if isinstance(nxt_args, dict) else {})
+        )
+        assert isinstance(cur.get("text"), str), cur
+        chunks.append(cur["text"])
+    parsed = json.loads("".join(chunks))
+    assert isinstance(parsed, dict)
+    return parsed
+
+
+def _parse_mcp_allowed_windows(live_doc: dict[str, Any]) -> list[tuple[int, int]]:
+    return [
+        (int(str(w["start"]), 16), int(str(w["end"]), 16))
+        for w in (live_doc.get("allowed_windows") or ())
+    ]
+
+
+def _parse_mcp_direct_scalar_ids(live_doc: dict[str, Any]) -> list[int]:
+    meta = live_doc.get("protocol_meta") or {}
+    return sorted(int(s["scalar_id"]) for s in (meta.get("direct_scalars") or ()))
+
+
+def _dismiss_active_modal_if_any(session: StudioSession) -> None:
+    if session.process.poll() is not None:
+        return
+    for _ in range(5):
+        if session.client.get_state().get("active_modal") is None:
+            return
+        session.client.dialog_action("reject")
+        session.client.process_events(rounds=3)
+    session.client.wait_for_no_modal()
+
+
+def _ensure_rom_tree_visible(client: BridgeClient) -> None:
+    matches = client.query({"ui_id": "dock.rom_tree"}, limit=1).get("matches", [])
+    if not matches:
+        client.click({"ui_id": "dock.rail_tab.rom_tree"})
+        client.wait_for({"ui_id": "dock.rom_tree"})
+
+
+def _build_jk08a_rom(
+    *,
+    mscf: bool = False,
+    chained_hook: bool = False,
+    mspe: bool = False,
+    lc: bool = False,
+    ri: bool = False,
+    ltcf: bool = False,
+    slot2_cell0_raw: int = 128,
+) -> bytes:
+    """Build a valid JK08A ROM with selectable binary patch signatures and seeded tables."""
+    buf = bytearray(build_vq_synthetic_rom("JK08A"))
+    # Neutral 100.0% (raw=128, x*0.78125) baseline for stock Fuel Compensation - Main (16x16).
+    buf[_JK08A_FUEL_COMP_ADDR : _JK08A_FUEL_COMP_ADDR + 256] = bytes([128]) * 256
+
+    if mscf:
+        hook_val = _JK08A_SELECTOR_HOOK_CHAINED if chained_hook else _JK08A_SELECTOR_HOOK_DIRECT
+        struct.pack_into(">I", buf, _JK08A_SELECTOR_HOOK_ADDR, hook_val)
+        buf[_JK08A_MS_CFG_ADDR : _JK08A_MS_CFG_ADDR + 0x20] = b"\x00" * 0x20
+        buf[_JK08A_MS_CFG_ADDR : _JK08A_MS_CFG_ADDR + 5] = b"MSCF\x02"
+        buf[_JK08A_MS_CFG_ADDR + 5] = 0x03  # flags
+        buf[_JK08A_MS_CFG_ADDR + 6] = 10  # cancel_hold_ticks -> 512.0 ms
+        struct.pack_into(">I", buf, _JK08A_MS_CFG_ADDR + 0x1C, 0xA55A5AA5)
+
+        buf[_JK08A_SLOT2_FUEL_COMP_ADDR : _JK08A_SLOT2_FUEL_COMP_ADDR + 256] = bytes([128]) * 256
+        buf[_JK08A_SLOT2_FUEL_COMP_ADDR] = slot2_cell0_raw & 0xFF
+
+    if mspe:
+        buf[_JK08A_MS_PE_ADDR : _JK08A_MS_PE_ADDR + 0x10] = b"\x00" * 0x10
+        buf[_JK08A_MS_PE_ADDR : _JK08A_MS_PE_ADDR + 5] = b"MSPE\x01"
+        buf[_JK08A_MS_PE_ADDR + 5] = 0x01  # flags
+        struct.pack_into(">H", buf, _JK08A_MS_PE_ADDR + 6, 25)  # write_delay_ticks -> 256.0 ms
+        struct.pack_into(">I", buf, _JK08A_MS_PE_ADDR + 0x0C, 0x5AA5A55A)
+
+    if lc:
+        buf[_JK08A_LC_CFG_ADDR : _JK08A_LC_CFG_ADDR + 0x6E] = b"\x00" * 0x6E
+        buf[_JK08A_LC_CFG_ADDR : _JK08A_LC_CFG_ADDR + 5] = b"LCCF\x01"
+        buf[_JK08A_LC_CFG_ADDR + 5] = 0x05  # stationary_enable_mask (Maps 1 & 3)
+        buf[_JK08A_LC_CFG_ADDR + 7] = 160  # coolant_min -> 60.0 degC
+        struct.pack_into(">H", buf, _JK08A_LC_CFG_ADDR + 0x2E, 0xA55A)
+        struct.pack_into(">H", buf, _JK08A_LC_CFG_ADDR + 0x6C, 0xA55A)
+
+    if ri:
+        buf[_JK08A_RI_CFG_ADDR : _JK08A_RI_CFG_ADDR + 0x30] = b"\x00" * 0x30
+        buf[_JK08A_RI_CFG_ADDR : _JK08A_RI_CFG_ADDR + 5] = b"RICF\x02"
+        buf[_JK08A_RI_CFG_ADDR + 5] = 0x01  # enable_mask (Map 1)
+        struct.pack_into(">H", buf, _JK08A_RI_CFG_ADDR + 0x0C, 0xA55A)
+        struct.pack_into(">H", buf, _JK08A_RI_CFG_ADDR + 16, 72)  # map_1_target_rpm -> 900 RPM
+        struct.pack_into(">H", buf, _JK08A_RI_CFG_ADDR + 0x2E, 0xA55A)
+
+    if ltcf:
+        buf[_JK08A_LT_CFG_ADDR : _JK08A_LT_CFG_ADDR + 0x80] = b"\x00" * 0x80
+        buf[_JK08A_LT_CFG_ADDR : _JK08A_LT_CFG_ADDR + 4] = b"LTCF"
+        struct.pack_into(">I", buf, _JK08A_LT_CFG_ADDR + 0x0C, _LTCF_FP)
+        buf[_JK08A_LT_CFG_ADDR + 0x14 : _JK08A_LT_CFG_ADDR + 0x18] = b"LT01"
+
+    return recalculate_vq_rom_checksums(buf, "JK08A")
+
+
+def _build_1me3b_rom(*, mscf: bool = False, mspe: bool = False, ltcf: bool = False) -> bytes:
+    """Build a valid 1ME3B (SH7059 1.5 MiB) ROM with optional MSCF/MSPE/LTCF headers."""
+    buf = bytearray(build_vq_synthetic_rom("1ME3B"))
+    if mscf:
+        struct.pack_into(">I", buf, _ME3B_SELECTOR_HOOK_ADDR, _ME3B_SELECTOR_HOOK_TARGET)
+        buf[_ME3B_MS_CFG_ADDR : _ME3B_MS_CFG_ADDR + 0x20] = b"\x00" * 0x20
+        buf[_ME3B_MS_CFG_ADDR : _ME3B_MS_CFG_ADDR + 5] = b"MSCF\x02"
+        struct.pack_into(">I", buf, _ME3B_MS_CFG_ADDR + 0x1C, 0xA55A5AA5)
+    if mspe:
+        buf[_ME3B_MS_PE_ADDR : _ME3B_MS_PE_ADDR + 0x10] = b"\x00" * 0x10
+        buf[_ME3B_MS_PE_ADDR : _ME3B_MS_PE_ADDR + 5] = b"MSPE\x01"
+        struct.pack_into(">I", buf, _ME3B_MS_PE_ADDR + 0x0C, 0x5AA5A55A)
+    if ltcf:
+        buf[_ME3B_LT_CFG_ADDR : _ME3B_LT_CFG_ADDR + 0x80] = b"\x00" * 0x80
+        buf[_ME3B_LT_CFG_ADDR : _ME3B_LT_CFG_ADDR + 4] = b"LTCF"
+        struct.pack_into(">I", buf, _ME3B_LT_CFG_ADDR + 0x0C, _LTCF_FP)
+        buf[_ME3B_LT_CFG_ADDR + 0x14 : _ME3B_LT_CFG_ADDR + 0x18] = b"LT01"
+    return recalculate_vq_rom_checksums(buf, "1ME3B")
+
+
+_OVERLAY_PROVIDER_PROBE_SCRIPT = r"""
+import json, sys
+from pathlib import Path
+from nulz.plugins.builtins import create_plugin_host
+from nulz.plugins.host_discovery import load_dir_plugin
+from nulz.rom.defs import load_definition_pack
+from nulz.rom.overlays import materialize_rom_overlay, resolve_rom_image
+
+vq_dir = Path(sys.argv[1])
+jk_lt_only = Path(sys.argv[2]).read_bytes()
+jk_ms_lt = Path(sys.argv[3]).read_bytes()
+me3b_lt_only = Path(sys.argv[4]).read_bytes()
+me3b_ms_lt = Path(sys.argv[5]).read_bytes()
+jk04c_bytes = Path(sys.argv[6]).read_bytes()
+
+host = create_plugin_host(
+    include_dbc=False,
+    include_flashers=False,
+    include_subaru=False,
+    include_entry_points=False,
+)
+rec = load_dir_plugin(host, vq_dir, disabled=frozenset())
+assert rec.state == "loaded", f"nulz.vq failed: {rec.state} {rec.error}"
+
+overlay_prov = host.rom_overlay_providers.get("nulz.vq.patch_overlays")
+assert overlay_prov is not None, "nulz.vq.patch_overlays provider not registered"
+pack = load_definition_pack(host.bundled_rom_definition_paths()[0])
+
+
+def _count_live_axes(image: bytes) -> int:
+    base, res = resolve_rom_image(image, pack, overlay_registry=host.rom_overlay_providers)
+    assert base is not None
+    mat = materialize_rom_overlay(base, res)
+    return sum(
+        (1 if (t.x_axis is not None and t.x_axis.live_tuning is not None) else 0)
+        + (1 if (t.y_axis is not None and t.y_axis.live_tuning is not None) else 0)
+        for t in mat.tables
+    )
+
+
+# Truncated patched JK08A (active MSCF+MSPE+LTCF signatures) must fail closed to known_stock.
+jk_base = pack.match_image(jk_ms_lt)
+assert jk_base is not None
+trunc_res = overlay_prov.resolve_overlay(jk_ms_lt[:-16], jk_base)
+
+# Non-overlay ROM (JK04C TCM) must return None from VqRomDefinitionOverlayProvider.
+tcm_base = pack.match_image(jk04c_bytes)
+assert tcm_base is not None
+tcm_res = overlay_prov.resolve_overlay(jk04c_bytes, tcm_base)
+
+print(
+    "__NULZ_VQ_E2E_JSON__:"
+    + json.dumps(
+        {
+            "plugin_version": str(rec.manifest.version),
+            "api_version": str(rec.manifest.api_version),
+            "jk_lt_only_axes": _count_live_axes(jk_lt_only),
+            "jk_ms_lt_axes": _count_live_axes(jk_ms_lt),
+            "me3b_lt_only_axes": _count_live_axes(me3b_lt_only),
+            "me3b_ms_lt_axes": _count_live_axes(me3b_ms_lt),
+            "trunc_match_kind": trunc_res.match_kind if trunc_res is not None else None,
+            "trunc_has_overlay": (trunc_res.overlay is not None) if trunc_res is not None else None,
+            "trunc_warnings": list(trunc_res.warnings) if trunc_res is not None else [],
+            "tcm_res_is_none": tcm_res is None,
+        }
+    )
+)
+"""
+
+
+def test_vq_patch_overlays_stock_vs_patched_mcp_compare_and_ui(
+    studio_launcher: Callable[..., StudioSession],
+    vq_plugin_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """Verify VqRomDefinitionOverlayProvider across JK08A, 1ME3B, JK04C, compare, edit, and UI."""
+    jk_stock_path = tmp_path / "jk08a_stock.bin"
+    jk_lt_only_path = tmp_path / "jk08a_lt_only.bin"
+    jk_ms_only_path = tmp_path / "jk08a_ms_only.bin"
+    jk_full_path = tmp_path / "jk08a_full_patched.bin"
+    me3b_stock_path = tmp_path / "1me3b_stock.bin"
+    me3b_lt_only_path = tmp_path / "1me3b_lt_only.bin"
+    me3b_ms_lt_path = tmp_path / "1me3b_ms_lt.bin"
+    jk04c_path = tmp_path / "jk04c_tcm.bin"
+
+    jk_stock_path.write_bytes(_build_jk08a_rom())
+    jk_lt_only_path.write_bytes(_build_jk08a_rom(ltcf=True))
+    jk_ms_only_path.write_bytes(_build_jk08a_rom(mscf=True, slot2_cell0_raw=136))
+    jk_full_path.write_bytes(
+        _build_jk08a_rom(
+            mscf=True,
+            chained_hook=True,
+            mspe=True,
+            lc=True,
+            ri=True,
+            ltcf=True,
+            slot2_cell0_raw=136,
+        )
+    )
+    me3b_stock_path.write_bytes(_build_1me3b_rom())
+    me3b_lt_only_path.write_bytes(_build_1me3b_rom(ltcf=True))
+    me3b_ms_lt_path.write_bytes(_build_1me3b_rom(mscf=True, mspe=True, ltcf=True))
+    jk04c_path.write_bytes(build_tcm_mpc555_synthetic_rom("JK04C"))
+
+    session = studio_launcher(
+        demo=False,
+        no_auto_connect=True,
+        extra_plugin_dirs=(vq_plugin_dir,),
+        extra_enabled_plugins=(_VQ_PLUGIN_ID,),
+    )
+    client = session.client
+    mcp = session.mcp_http()
+    mcp.initialize()
+
+    try:
+        host_info = client.get_plugin_host_info()
+        vq_rec = next(
+            (
+                rec
+                for rec in (host_info.get("plugins") or ())
+                if isinstance(rec, dict) and rec.get("plugin_id") == _VQ_PLUGIN_ID
+            ),
+            None,
+        )
+        assert vq_rec is not None and vq_rec.get("state") == "loaded"
+        assert vq_rec.get("ui_loaded") is True
+        assert vq_rec.get("api_version") == "1.5"
+        ver = tuple(int(p) for p in str(vq_rec.get("version") or "0.0.0").split(".")[:3])
+        assert ver >= (1, 14, 0), f"Expected nulz.vq >= 1.14.0, got {vq_rec.get('version')!r}"
+        assert _VQ_OVERLAY_PROVIDER_ID in (
+            (host_info.get("registries") or {}).get("rom_overlay_providers") or ()
+        )
+
+        # 1. Stock JK08A: known_stock, canonical names, no patch tables, live tuning OFF.
+        open_stock = _parse_mcp_json(
+            mcp.call_tool("open_rom_session", {"action": "open", "path": str(jk_stock_path)})
+        )
+        assert open_stock["rom_id"] == "JK08A"
+        assert open_stock["match_kind"] == "known_stock"
+        assert open_stock["detected_features"] == []
+
+        info_stock = _parse_mcp_json(mcp.call_tool("get_rom_info", {}))
+        jk_stock_tables = int(info_stock["tables_count"])
+        assert jk_stock_tables >= 167
+        assert info_stock["live_tuning"]["supported"] is False
+        assert info_stock["live_tuning"]["provider_available"] is False
+        assert info_stock["live_tuning"]["live_tunable_tables"] == 0
+        assert (
+            client.get_widget_info({"ui_id": "rom.pill.live", "visible_only": False})["visible"]
+            is False
+        )
+
+        stock_tables = _call_mcp_json_full(mcp, "list_rom_tables", {})["tables"]
+        stock_by_id = {t["id"]: t for t in stock_tables}
+        assert stock_by_id[_JK08A_FUEL_COMP_ID]["name"] == "Fuel Compensation - Main"
+        assert not any(str(t["id"]).startswith("patch:") for t in stock_tables)
+        assert not any(str(t["name"]).startswith("Map 1 - ") for t in stock_tables)
+
+        # 2. LT-only JK08A: live_tuning detected, strict LT-only gating, no Map 1 rename.
+        open_lt = _parse_mcp_json(
+            mcp.call_tool("open_rom_session", {"action": "open", "path": str(jk_lt_only_path)})
+        )
+        assert open_lt["match_kind"] == "patched"
+        assert open_lt["code_layout_id"] == "7mfk"
+        assert open_lt["checksum_layout_id"] == "sh7058_7mfkavn86"
+        assert {f["id"] for f in open_lt["detected_features"]} == {"live_tuning"}
+
+        info_lt = _parse_mcp_json(mcp.call_tool("get_rom_info", {}))
+        assert info_lt["tables_count"] == jk_stock_tables
+        lt_only_meta = info_lt["live_tuning"]
+        assert lt_only_meta["supported"] is True
+        assert lt_only_meta["provider_available"] is True
+        assert lt_only_meta["live_tunable_tables"] == 23
+        assert _parse_mcp_allowed_windows(lt_only_meta) == [(0x8200, 0x20000)]
+        assert "ms_limiter_shadow" not in (lt_only_meta.get("capabilities") or ())
+        assert int(lt_only_meta["protocol_meta"]["config_addr"]) == _JK08A_LT_CFG_ADDR
+        assert _parse_mcp_direct_scalar_ids(lt_only_meta) == [0, 1, 2, 3, 4, 5, 6]
+        client.wait_for({"ui_id": "rom.pill.live"})
+
+        lt_tables = {t["id"]: t for t in _call_mcp_json_full(mcp, "list_rom_tables", {})["tables"]}
+        assert lt_tables[_JK08A_FUEL_COMP_ID]["name"] == "Fuel Compensation - Main"
+
+        # 3. MS-only JK08A (MSCF without MSPE/LTCF): Map 1 rename + 56 slot + 11 MSCF, live OFF.
+        open_ms = _parse_mcp_json(
+            mcp.call_tool("open_rom_session", {"action": "open", "path": str(jk_ms_only_path)})
+        )
+        assert open_ms["match_kind"] == "patched"
+        ms_feats = {f["id"]: f for f in open_ms["detected_features"]}
+        assert set(ms_feats) == {"map_switching"}
+        assert ms_feats["map_switching"]["details"] == {"layout_id": "7mfk", "mspe": False}
+
+        info_ms = _parse_mcp_json(mcp.call_tool("get_rom_info", {}))
+        assert info_ms["tables_count"] == jk_stock_tables + 56 + 11
+        assert info_ms["live_tuning"]["supported"] is False
+        assert (
+            client.get_widget_info({"ui_id": "rom.pill.live", "visible_only": False})["visible"]
+            is False
+        )
+
+        ms_only_tables = _call_mcp_json_full(
+            mcp, "list_rom_tables", {"feature_id": "map_switching"}
+        )["tables"]
+        assert len(ms_only_tables) == 56 + 11
+        assert not any(str(t["id"]).startswith("patch:map_switching:mspe:") for t in ms_only_tables)
+
+        # 4. Full Patched JK08A (chained hook + MSCF + MSPE + LC + RI + LTCF).
+        open_full = _parse_mcp_json(
+            mcp.call_tool("open_rom_session", {"action": "open", "path": str(jk_full_path)})
+        )
+        assert open_full["match_kind"] == "patched"
+        full_feats = {f["id"]: f for f in open_full["detected_features"]}
+        assert set(full_feats) == {
+            "map_switching",
+            "launch_control",
+            "rotational_idle",
+            "live_tuning",
+        }
+        assert full_feats["map_switching"]["details"] == {"layout_id": "7mfk", "mspe": True}
+
+        info_full = _parse_mcp_json(mcp.call_tool("get_rom_info", {}))
+        assert info_full["tables_count"] == jk_stock_tables + 145
+        ms_lt_meta = info_full["live_tuning"]
+        assert ms_lt_meta["supported"] is True
+        assert ms_lt_meta["provider_available"] is True
+        assert ms_lt_meta["live_tunable_tables"] == 87
+        ms_lt_windows = _parse_mcp_allowed_windows(ms_lt_meta)
+        # 1 base calibration window [0x8200, 0x20000] + 4 MS_SLOTS windows = 5 total.
+        assert len(ms_lt_windows) == 5
+        assert (0x8200, 0x20000) in ms_lt_windows
+        assert "ms_limiter_shadow" in (ms_lt_meta.get("capabilities") or ())
+        assert _parse_mcp_direct_scalar_ids(ms_lt_meta) == [0, 1, 2, 3, 4, 5, 6, 7, 8]
+        client.wait_for({"ui_id": "rom.pill.live"})
+
+        all_full = {t["id"]: t for t in _call_mcp_json_full(mcp, "list_rom_tables", {})["tables"]}
+        assert all_full[_JK08A_FUEL_COMP_ID]["name"] == "Map 1 - Fuel Compensation - Main"
+        assert all_full[_JK08A_SLOT2_FUEL_COMP_ID]["compare_base_table_id"] == _JK08A_FUEL_COMP_ID
+        assert all_full[_JK08A_SLOT2_FUEL_COMP_ID]["feature_id"] == "map_switching"
+
+        assert (
+            len(
+                _call_mcp_json_full(mcp, "list_rom_tables", {"feature_id": "map_switching"})[
+                    "tables"
+                ]
+            )
+            == 56 + 11 + 4
+        )
+        assert (
+            len(
+                _call_mcp_json_full(mcp, "list_rom_tables", {"feature_id": "launch_control"})[
+                    "tables"
+                ]
+            )
+            == 55
+        )
+        assert (
+            len(
+                _call_mcp_json_full(mcp, "list_rom_tables", {"feature_id": "rotational_idle"})[
+                    "tables"
+                ]
+            )
+            == 19
+        )
+
+        # Read real values from MSCF, MSPE, LC, and RI tables through MCP.
+        mscf_doc = _parse_mcp_json(
+            mcp.call_tool("read_rom_table", {"table_id": _MSCF_CANCEL_HOLD_ID})
+        )
+        assert math.isclose(float(mscf_doc["values"][0][0]), 512.0, abs_tol=0.5)
+        mspe_doc = _parse_mcp_json(
+            mcp.call_tool("read_rom_table", {"table_id": _MSPE_WRITE_DELAY_ID})
+        )
+        assert math.isclose(float(mspe_doc["values"][0][0]), 256.0, abs_tol=0.5)
+        lc_doc = _parse_mcp_json(mcp.call_tool("read_rom_table", {"table_id": _LC_COOLANT_MIN_ID}))
+        assert math.isclose(float(lc_doc["values"][0][0]), 60.0, abs_tol=0.2)
+        ri_doc = _parse_mcp_json(mcp.call_tool("read_rom_table", {"table_id": _RI_MAP1_RPM_ID}))
+        assert math.isclose(float(ri_doc["values"][0][0]), 900.0, abs_tol=1.0)
+
+        # 5. Compare Full Patched vs Stock: 56 Map 2..5 fallbacks + 89 patch-only N/A + Qt UI.
+        _parse_mcp_json(
+            mcp.call_tool(
+                "open_rom_session", {"action": "load_compare", "path": str(jk_stock_path)}
+            )
+        )
+        diff_vs_stock = _call_mcp_json_full(mcp, "get_rom_diff", {"against": "compare"})
+        assert diff_vs_stock["compare_match_kind"] == "known_stock"
+        cf_stock = diff_vs_stock["compare_features"]
+        assert cf_stock["differs"] is True
+        assert cf_stock["shared_ids"] == []
+        assert cf_stock["fallback_tables_count"] == 56
+        assert diff_vs_stock["unavailable_table_count"] == 89
+
+        diff_by_id = {t["table_id"]: t for t in diff_vs_stock["tables"]}
+        assert diff_by_id[_JK08A_SLOT2_FUEL_COMP_ID]["via_base_fallback"] is True
+        assert diff_by_id[_JK08A_SLOT2_FUEL_COMP_ID]["compare_table_id"] == _JK08A_FUEL_COMP_ID
+
+        slot2_delta = _parse_mcp_json(
+            mcp.call_tool(
+                "read_rom_table",
+                {"table_id": _JK08A_SLOT2_FUEL_COMP_ID, "mode": "delta_compare"},
+            )
+        )
+        assert slot2_delta["via_base_fallback"] is True
+        assert slot2_delta["compare_table_id"] == _JK08A_FUEL_COMP_ID
+        assert math.isclose(float(slot2_delta["values"][0][0]), 6.25, abs_tol=0.05)
+
+        lc_cur = _parse_mcp_json(
+            mcp.call_tool("read_rom_table", {"table_id": _LC_STAT_MASK_ID, "mode": "current"})
+        )
+        assert lc_cur["compare_status"]["available"] is False
+        assert "Launch Control" in str(lc_cur["compare_status"]["reason"])
+
+        # Qt UI: RomInfoDialog, RomCalibrationTreeDock delegate pills, and RomDiffSummaryDialog.
+        client.trigger_action(ui_id="menu.rom.info", async_dispatch=True)
+        client.wait_for_modal(ui_id="dialog.rom_info")
+        assert client.get_widget_info({"ui_id": "dialog.rom_info.match_kind"})["text"] == "Patched"
+        assert (
+            client.get_widget_info({"ui_id": "dialog.rom_info.layouts"})["text"]
+            == "7mfk / sh7058_7mfkavn86"
+        )
+        feats_widget = client.get_widget_info({"ui_id": "dialog.rom_info.detected_features"})
+        for label in (
+            "Map Switching (5-Slot)",
+            "Launch Control (LCCF v1)",
+            "Rotational Idle (RICF v2)",
+            "Dynamic RamTune (LTCF v1)",
+        ):
+            assert label in str(feats_widget["text"]), feats_widget["text"]
+        assert _VQ_OVERLAY_PROVIDER_ID in str(feats_widget.get("tooltip", ""))
+        client.dialog_action("accept")
+        client.wait_for_no_modal()
+
+        _ensure_rom_tree_visible(client)
+        slot2_item = client.select_list_item(
+            {"ui_id": "dock.rom_tree.tree"},
+            text="Map 2 - Fuel Compensation - Main",
+            click=False,
+            expand=True,
+        )
+        assert slot2_item["cmp_tag"] == ["\u03941 \u00b7 vs Stock", "fallback"]
+        assert "vs Stock base" in str(slot2_item.get("tooltip", ""))
+
+        ri_item = client.select_list_item(
+            {"ui_id": "dock.rom_tree.tree"},
+            text="Rotational Idle Enable by Map",
+            click=False,
+            expand=True,
+        )
+        assert ri_item["cmp_tag"] == ["N/A", "na"]
+
+        client.click({"ui_id": "dock.rom_tree.diff_btn"}, async_dispatch=True)
+        client.wait_for_modal(ui_id="dialog.rom_diff")
+        feat_banner = client.get_widget_info({"ui_id": "dialog.rom_diff.feature_summary"})
+        assert feat_banner["visible"] is True
+        assert (
+            feat_banner["text"] == "Features: +Map Switching (5-Slot), +Launch Control (LCCF v1), "
+            "+Rotational Idle (RICF v2) (+1) (vs Stock)"
+        )
+        assert "Dynamic RamTune (LTCF v1)" in str(feat_banner.get("tooltip", ""))
+        client.dialog_action("accept")
+        client.wait_for_no_modal()
+
+        # 6. Compare Full Patched vs MS-only (mspe=False): Map 2..5 match directly, 78 N/A.
+        _parse_mcp_json(
+            mcp.call_tool(
+                "open_rom_session", {"action": "load_compare", "path": str(jk_ms_only_path)}
+            )
+        )
+        diff_vs_ms = _call_mcp_json_full(mcp, "get_rom_diff", {"against": "compare"})
+        assert diff_vs_ms["compare_match_kind"] == "patched"
+        cf_ms = diff_vs_ms["compare_features"]
+        assert cf_ms["shared_ids"] == ["map_switching"]
+        assert cf_ms["fallback_tables_count"] == 0
+        # 4 MSPE (sub_feature mismatch) + 55 LC + 19 RI = 78 unavailable tables.
+        assert diff_vs_ms["unavailable_table_count"] == 4 + 55 + 19
+        unavail_ms_ids = {u["table_id"] for u in diff_vs_ms["unavailable_tables"]}
+        assert _MSPE_WRITE_DELAY_ID in unavail_ms_ids
+        assert _LC_STAT_MASK_ID in unavail_ms_ids
+        assert _RI_ENABLE_MASK_ID in unavail_ms_ids
+        assert _MSCF_CANCEL_HOLD_ID not in unavail_ms_ids
+
+        # 7. Write/export/checksum roundtrip on overlay tables (MS_CFG + MS_SLOTS) and reload.
+        rev0 = int(_parse_mcp_json(mcp.call_tool("get_rom_info", {}))["revision"])
+        edit_mscf = _parse_mcp_json(
+            mcp.call_tool(
+                "edit_rom_cells",
+                {
+                    "table_id": _MSCF_CANCEL_HOLD_ID,
+                    "op": "set_cells",
+                    "expected_revision": rev0,
+                    "rationale": "E2E overlay MS_CFG write",
+                    "updates": [{"row": 0, "col": 0, "value": 768.0}],
+                },
+            )
+        )
+        rev1 = int(edit_mscf["revision"])
+        assert rev1 > rev0
+        edit_slot2 = _parse_mcp_json(
+            mcp.call_tool(
+                "edit_rom_cells",
+                {
+                    "table_id": _JK08A_SLOT2_FUEL_COMP_ID,
+                    "op": "set_cells",
+                    "expected_revision": rev1,
+                    "rationale": "E2E overlay MS_SLOTS write",
+                    "updates": [{"row": 0, "col": 1, "value": 109.375}],
+                },
+            )
+        )
+        assert int(edit_slot2["revision"]) > rev1
+
+        exported_path = tmp_path / "jk08a_full_edited.bin"
+        export_res = _parse_mcp_json(
+            mcp.call_tool(
+                "export_rom_bin",
+                {
+                    "output_path": str(exported_path),
+                    "recalculate_checksums": True,
+                    "overwrite": True,
+                    "rationale": "E2E overlay export checksum verification",
+                },
+            )
+        )
+        assert export_res["exported"] is True
+        assert export_res["checksums_recalculated"] is True
+        assert export_res["checksums"]["valid"] is True
+
+        exported_bytes = exported_path.read_bytes()
+        assert len(exported_bytes) == SH7058_ROM_SIZE
+        assert exported_bytes[_JK08A_MS_CFG_ADDR + 6] == 15
+        assert exported_bytes[_JK08A_SLOT2_FUEL_COMP_ADDR + 1] == 140
+        cs_report = verify_vq_rom_checksums(exported_bytes, "JK08A")
+        assert cs_report.valid is True, (
+            f"Overlay export checksums invalid: {cs_report.mismatches!r}"
+        )
+
+        reopen_edited = _parse_mcp_json(
+            mcp.call_tool("open_rom_session", {"action": "open", "path": str(exported_path)})
+        )
+        assert reopen_edited["match_kind"] == "patched"
+        assert {f["id"] for f in reopen_edited["detected_features"]} == {
+            "map_switching",
+            "launch_control",
+            "rotational_idle",
+            "live_tuning",
+        }
+        mscf_reloaded = _parse_mcp_json(
+            mcp.call_tool("read_rom_table", {"table_id": _MSCF_CANCEL_HOLD_ID})
+        )
+        assert math.isclose(float(mscf_reloaded["values"][0][0]), 768.0, abs_tol=0.5)
+        slot2_reloaded = _parse_mcp_json(
+            mcp.call_tool("read_rom_table", {"table_id": _JK08A_SLOT2_FUEL_COMP_ID})
+        )
+        assert math.isclose(float(slot2_reloaded["values"][0][1]), 109.375, abs_tol=0.1)
+
+        # 8. 1ME3B (SH7059 1.5 MiB) live Studio+MCP gating matrix (runs under --studio-bin too).
+        open_me3b_stk = _parse_mcp_json(
+            mcp.call_tool("open_rom_session", {"action": "open", "path": str(me3b_stock_path)})
+        )
+        assert open_me3b_stk["rom_id"] == "1ME3B"
+        assert open_me3b_stk["match_kind"] == "known_stock"
+        assert open_me3b_stk["detected_features"] == []
+        info_me3b_stk = _parse_mcp_json(mcp.call_tool("get_rom_info", {}))
+        me3b_stock_tables = int(info_me3b_stk["tables_count"])
+        assert me3b_stock_tables >= 312
+        assert info_me3b_stk["live_tuning"]["supported"] is False
+
+        open_me3b_lt = _parse_mcp_json(
+            mcp.call_tool("open_rom_session", {"action": "open", "path": str(me3b_lt_only_path)})
+        )
+        assert open_me3b_lt["match_kind"] == "patched"
+        assert open_me3b_lt["code_layout_id"] == "1me3b"
+        assert {f["id"] for f in open_me3b_lt["detected_features"]} == {"live_tuning"}
+        info_me3b_lt = _parse_mcp_json(mcp.call_tool("get_rom_info", {}))
+        assert info_me3b_lt["tables_count"] == me3b_stock_tables
+        me3b_lt_meta = info_me3b_lt["live_tuning"]
+        assert me3b_lt_meta["supported"] is True
+        assert me3b_lt_meta["live_tunable_tables"] == 150
+        assert int(me3b_lt_meta["protocol_meta"]["config_addr"]) == _ME3B_LT_CFG_ADDR
+        assert "ms_limiter_shadow" not in (me3b_lt_meta.get("capabilities") or ())
+
+        open_me3b_ms_lt = _parse_mcp_json(
+            mcp.call_tool("open_rom_session", {"action": "open", "path": str(me3b_ms_lt_path)})
+        )
+        assert open_me3b_ms_lt["match_kind"] == "patched"
+        me3b_feats = {f["id"]: f for f in open_me3b_ms_lt["detected_features"]}
+        assert set(me3b_feats) == {"map_switching", "live_tuning"}
+        assert me3b_feats["map_switching"]["details"] == {"layout_id": "1me3b", "mspe": True}
+        info_me3b_ms_lt = _parse_mcp_json(mcp.call_tool("get_rom_info", {}))
+        assert info_me3b_ms_lt["tables_count"] == me3b_stock_tables + 87
+        me3b_ms_lt_meta = info_me3b_ms_lt["live_tuning"]
+        assert me3b_ms_lt_meta["supported"] is True
+        assert me3b_ms_lt_meta["live_tunable_tables"] == 240
+        assert "ms_limiter_shadow" in (me3b_ms_lt_meta.get("capabilities") or ())
+
+        # 9. Non-overlay ROM (JK04C TCM) resolves cleanly as known_stock without features.
+        open_tcm = _parse_mcp_json(
+            mcp.call_tool("open_rom_session", {"action": "open", "path": str(jk04c_path)})
+        )
+        assert open_tcm["rom_id"] == "JK04C"
+        assert open_tcm["match_kind"] == "known_stock"
+        assert open_tcm["detected_features"] == []
+    finally:
+        _dismiss_active_modal_if_any(session)
+
+
+def test_vq_patch_overlays_bundled_pack_invariants(vq_plugin_dir: Path) -> None:
+    """Verify bundled stock-only rom-defs shards and patch-overlays index parity."""
+    vq_root = vq_plugin_dir / _VQ_PLUGIN_ID
+
+    pack_toml = tomllib.loads((vq_root / "data" / "pack.toml").read_text(encoding="utf-8"))
+    assert pack_toml["pack"]["patch_overlays"] == "patch-overlays"
+    assert pack_toml["pack"]["assets"]["patch_overlays"] == "patch-overlays"
+
+    ov_index = json.loads(
+        (vq_root / "data" / "patch-overlays" / "index.json").read_text(encoding="utf-8")
+    )
+    assert ov_index["schema_version"] == 1
+    assert ov_index["pack_format"] == "patch-overlays-v1"
+    ov_shards = sorted((vq_root / "data" / "patch-overlays").glob("*.overlay.json"))
+    assert len(ov_shards) >= len(_BASELINE_OVERLAY_LAYOUTS)
+    indexed_layouts = {str(lay["layout_id"]) for lay in ov_index["layouts"]}
+    assert indexed_layouts >= _BASELINE_OVERLAY_LAYOUTS
+    assert {p.name for p in ov_shards} == {str(lay["file"]) for lay in ov_index["layouts"]}
+
+    rom_defs_dir = vq_root / "data" / "rom-defs"
+    rom_index = json.loads((rom_defs_dir / "index.json").read_text(encoding="utf-8"))
+    assert rom_index["pack_format"] == "sharded-v1"
+    rom_shards = sorted(rom_defs_dir.glob("*.romdef.json"))
+    assert len(rom_shards) >= 35
+
+    total_roms = 0
+    for shard_path in rom_shards:
+        shard_doc: dict[str, Any] = json.loads(shard_path.read_text(encoding="utf-8"))
+        for rom_doc in shard_doc.get("roms") or ():
+            total_roms += 1
+            assert rom_doc.get("live_tuning") is None, f"Stock ROM has live_tuning: {rom_doc}"
+            for tbl_doc in rom_doc.get("tables") or ():
+                tid = str(tbl_doc.get("id") or "")
+                tname = str(tbl_doc.get("name") or "")
+                assert not tid.startswith("patch:"), (
+                    f"Patch table in stock shard {shard_path}: {tid}"
+                )
+                assert not tname.startswith(
+                    ("Map 1 - ", "Map 2 - ", "Map 3 - ", "Map 4 - ", "Map 5 - ")
+                ), f"Map-prefixed table in stock shard {shard_path}: {tname}"
+                assert tbl_doc.get("live_tuning") is None
+                for ax_key in ("x_axis", "y_axis"):
+                    ax = tbl_doc.get(ax_key)
+                    if isinstance(ax, dict):
+                        assert ax.get("live_tuning") is None
+    assert total_roms >= 189
+
+
+def test_vq_patch_overlays_provider_axis_gating_and_truncation(
+    studio_dir: Path,
+    studio_python: Path,
+    studio_bin: Path | None,
+    vq_plugin_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """Verify per-axis live-tuning gating, truncated patched fail-closed, and TCM None return."""
+    if studio_bin is not None:
+        msg = "Direct VqRomDefinitionOverlayProvider probe requires studio_python"
+        pytest.skip(msg)  # ty: ignore[invalid-argument-type, too-many-positional-arguments]
+
+    vq_root = vq_plugin_dir / _VQ_PLUGIN_ID
+    jk_lt_p = tmp_path / "jk_lt.bin"
+    jk_ms_lt_p = tmp_path / "jk_ms_lt.bin"
+    me3b_lt_p = tmp_path / "me3b_lt.bin"
+    me3b_ms_lt_p = tmp_path / "me3b_ms_lt.bin"
+    jk04c_p = tmp_path / "jk04c.bin"
+
+    jk_lt_p.write_bytes(_build_jk08a_rom(ltcf=True))
+    jk_ms_lt_p.write_bytes(_build_jk08a_rom(mscf=True, mspe=True, ltcf=True))
+    me3b_lt_p.write_bytes(_build_1me3b_rom(ltcf=True))
+    me3b_ms_lt_p.write_bytes(_build_1me3b_rom(mscf=True, mspe=True, ltcf=True))
+    jk04c_p.write_bytes(build_tcm_mpc555_synthetic_rom("JK04C"))
+
+    probe = _run_studio_python_json(
+        studio_dir,
+        studio_python,
+        _OVERLAY_PROVIDER_PROBE_SCRIPT,
+        [
+            str(vq_root),
+            str(jk_lt_p),
+            str(jk_ms_lt_p),
+            str(me3b_lt_p),
+            str(me3b_ms_lt_p),
+            str(jk04c_p),
+        ],
+        timeout=60.0,
+    )
+    assert probe["api_version"] == "1.5"
+    ver = tuple(int(p) for p in str(probe["plugin_version"]).split(".")[:3])
+    assert ver >= (1, 14, 0)
+
+    assert probe["jk_lt_only_axes"] == 26
+    assert probe["jk_ms_lt_axes"] == 58
+    assert probe["me3b_lt_only_axes"] == 176
+    assert probe["me3b_ms_lt_axes"] == 251
+
+    assert probe["trunc_match_kind"] == "known_stock"
+    assert probe["trunc_has_overlay"] is False
+    assert any("flash size" in str(w).lower() for w in probe["trunc_warnings"]), probe[
+        "trunc_warnings"
+    ]
+    assert probe["tcm_res_is_none"] is True

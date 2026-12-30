@@ -243,6 +243,11 @@ def assert_loaded_plugin_conformance(
         raise AssertionError(
             f"Expected {entry.plugin_id!r} state='loaded', got {rec.get('state')!r}"
         )
+    actual_api = str(rec.get("api_version") or "")
+    if actual_api != entry.api_version:
+        raise AssertionError(
+            f"Expected {entry.plugin_id!r} api_version={entry.api_version!r}, got {actual_api!r}"
+        )
     if rec.get("ui_loaded") is not True:
         raise AssertionError(
             f"Expected {entry.plugin_id!r} ui_loaded=True, got {rec.get('ui_loaded')!r}"

@@ -46,7 +46,7 @@ _JK08A_2D_TABLE_ID = "0x08FDC:Accelerator Pedal High-State Hysteresis"
 _JK08A_2D_ADDR = 0x08FDC
 _JK08A_3D_TABLE_ID = "0x0B43A:Intake CVTC Target - Main"
 _JK08A_3D_ADDR = 0x0B43A
-_JK08A_FLOW_QTY_TABLE_ID = "0x0A29A:Map 1 - Fuel Compensation - Main"
+_JK08A_FLOW_QTY_TABLE_ID = "0x0A29A:Fuel Compensation - Main"
 _JK08A_FLOW_POT_TABLE_ID = "0x0E98E:Requested Torque Conversion by QH0"
 
 _JK08A_EXPECTED_CHECKSUM_KEYS: frozenset[str] = frozenset(

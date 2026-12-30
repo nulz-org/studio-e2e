@@ -112,7 +112,7 @@ def _virtual_can_settings(addr: str, *, listen_only: bool) -> dict[str, Any]:
 
 def _assert_vq_plugin_registered(host_info: dict[str, Any]) -> None:
     manifest_entry = load_plugin_manifest().get(_VQ_PLUGIN_ID)
-    assert len(manifest_entry.expected_capabilities) == 18
+    assert len(manifest_entry.expected_capabilities) == 19
 
     plugins = host_info.get("plugins")
     assert isinstance(plugins, list)
@@ -138,6 +138,7 @@ def _assert_vq_plugin_registered(host_info: dict[str, Any]) -> None:
     for dyno_id in _VQ_DYNO_PRESET_IDS:
         assert dyno_id in dyno_presets, f"Missing dyno preset {dyno_id!r} in {dyno_presets!r}"
     assert _VQ_DEMO_SOURCE_ID in (registries.get("demo_sources") or ())
+    assert "nulz.vq.patch_overlays" in (registries.get("rom_overlay_providers") or ())
 
 
 def _wait_for_live_values(
