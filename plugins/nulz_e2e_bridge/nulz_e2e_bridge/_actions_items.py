@@ -17,13 +17,23 @@ from PySide6.QtWidgets import (
 
 from . import input_synth
 from ._actions_common import ActionResult, DeferredAction, extract_locator
-from .locators import BridgeError, _is_alive, _strip_mnemonic, optional_qt, resolve_widget
+from .locators import (
+    BridgeError,
+    _is_alive,
+    _strip_mnemonic,
+    _widget_ui_id,
+    optional_qt,
+    resolve_widget,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-# Contract: matches nulz.qt_ui.rom.tree_widgets.CMP_TAG_ROLE (UserRole + 5).
+# Contract: matches nulz.qt_ui.rom.tree_widgets.CMP_TAG_ROLE (UserRole + 5)
+# and nulz.qt_ui.rom.dialogs_diff.DIFF_TAG_ROLE (UserRole + 1).
 _ROM_CMP_TAG_ROLE = int(Qt.ItemDataRole.UserRole) + 5
+_ROM_DIFF_TAG_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+_ROM_DIFF_TABLE_UI_ID = "dialog.rom_diff.table"
 
 
 @dataclass(frozen=True)
@@ -314,6 +324,12 @@ def _prepare_qtable_row(
     item_tooltip = item.toolTip() if item is not None else ""
     raw_data = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
     user_data = raw_data if isinstance(raw_data, (str, int, float, bool)) else None
+    raw_diff_tag = (
+        item.data(_ROM_DIFF_TAG_ROLE)
+        if item is not None and _widget_ui_id(widget) == _ROM_DIFF_TABLE_UI_ID
+        else None
+    )
+    diff_tag = str(raw_diff_tag) if isinstance(raw_diff_tag, str) and raw_diff_tag else None
     do_double_click = bool(params.get("double_click", False))
     do_right_click = bool(params.get("right_click", False))
     do_click = bool(params.get("click", False))
@@ -341,6 +357,7 @@ def _prepare_qtable_row(
         "text": item_text,
         "tooltip": item_tooltip,
         "user_data": user_data,
+        "diff_tag": diff_tag,
     }, _dispatch
 
 

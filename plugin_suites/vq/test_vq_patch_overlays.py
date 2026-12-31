@@ -542,7 +542,7 @@ def test_vq_patch_overlays_stock_vs_patched_mcp_compare_and_ui(
             click=False,
             expand=True,
         )
-        assert slot2_item["cmp_tag"] == ["\u03941 \u00b7 vs Stock", "fallback"]
+        assert slot2_item["cmp_tag"] == ["\u03941 \u21b3", "fallback"]
         assert "vs Stock base" in str(slot2_item.get("tooltip", ""))
 
         ri_item = client.select_list_item(
@@ -562,6 +562,20 @@ def test_vq_patch_overlays_stock_vs_patched_mcp_compare_and_ui(
             "+Rotational Idle (RICF v2) (+1) (vs Stock)"
         )
         assert "Dynamic RamTune (LTCF v1)" in str(feat_banner.get("tooltip", ""))
+        diff_tbl_info = client.get_widget_info({"ui_id": "dialog.rom_diff.table"})
+        assert diff_tbl_info["sorting_enabled"] is True
+        assert diff_tbl_info["sort_indicator_shown"] is True
+        assert diff_tbl_info["sort_indicator_section"] == 3
+        assert diff_tbl_info["sort_indicator_order"] == "descending"
+        assert diff_tbl_info["word_wrap"] is False
+        assert diff_tbl_info["text_elide_mode"] == "elide_right"
+        slot2_diff_row = client.select_list_item(
+            {"ui_id": "dialog.rom_diff.table"},
+            text="Map 2 - Fuel Compensation - Main",
+            column=0,
+            click=False,
+        )
+        assert slot2_diff_row["diff_tag"] == "\u21b3"
         client.dialog_action("accept")
         client.wait_for_no_modal()
 
@@ -698,6 +712,31 @@ def test_vq_patch_overlays_stock_vs_patched_mcp_compare_and_ui(
         assert me3b_ms_lt_meta["live_tunable_tables"] == 240
         assert "ms_limiter_shadow" in (me3b_ms_lt_meta.get("capabilities") or ())
 
+        # 8B. Reverse compare (Stock JK08A primary vs Full Patched JK08A compare, both 7mfk):
+        #     address_space_aligned is True and compare MS_SLOTS overlay bytes are mapped (not
+        #     reported as false unmapped_changed_bytes).
+        _parse_mcp_json(
+            mcp.call_tool("open_rom_session", {"action": "open", "path": str(jk_stock_path)})
+        )
+        _parse_mcp_json(
+            mcp.call_tool("open_rom_session", {"action": "load_compare", "path": str(jk_full_path)})
+        )
+        rev_bytes = _call_mcp_json_full(
+            mcp,
+            "diff_rom_bytes",
+            {
+                "against": "compare",
+                "unmapped_only": True,
+                "start_address": "0x0D2400",
+                "end_address": "0x0D3528",
+            },
+        )
+        assert rev_bytes["cross_rom"] is False
+        assert rev_bytes["address_space_aligned"] is True
+        assert rev_bytes["unmapped_changed_bytes"] == 0
+        assert rev_bytes["mapped_changed_bytes"] >= 256
+        assert rev_bytes["total_changed_bytes"] >= 256
+
         # 9. Non-overlay ROM (JK04C TCM) resolves cleanly as known_stock without features.
         open_tcm = _parse_mcp_json(
             mcp.call_tool("open_rom_session", {"action": "open", "path": str(jk04c_path)})
@@ -727,6 +766,46 @@ def test_vq_patch_overlays_bundled_pack_invariants(vq_plugin_dir: Path) -> None:
     indexed_layouts = {str(lay["layout_id"]) for lay in ov_index["layouts"]}
     assert indexed_layouts >= _BASELINE_OVERLAY_LAYOUTS
     assert {p.name for p in ov_shards} == {str(lay["file"]) for lay in ov_index["layouts"]}
+    for lay in ov_index["layouts"]:
+        anchor = lay.get("header_anchor_addr")
+        flash_size = int(lay["flash_size"])
+        assert (
+            isinstance(anchor, int)
+            and not isinstance(anchor, bool)
+            and anchor >= 0x020000
+            and anchor + 0x180 <= flash_size
+        ), f"Invalid header_anchor_addr in patch-overlays/index.json: {lay!r}"
+        shard_doc: dict[str, Any] = json.loads(
+            (vq_root / "data" / "patch-overlays" / str(lay["file"])).read_text(encoding="utf-8")
+        )
+        sections = shard_doc.get("sections")
+        assert isinstance(sections, dict)
+        assert {"MS_SLOTS", "MS_SLOTS_ALT", "MS_CFG"} <= set(sections)
+        if lay["layout_id"] == "1me3b":
+            assert "MS_SLOTS_IGN_STATE" in sections
+        if lay["layout_id"] == "7mfk":
+            assert "CAN_CFG" in sections
+        for sec_id, sec_meta in sections.items():
+            base = sec_meta.get("base")
+            size = sec_meta.get("size")
+            assert (
+                isinstance(base, int)
+                and not isinstance(base, bool)
+                and isinstance(size, int)
+                and not isinstance(size, bool)
+                and base >= 0x8200
+                and size > 0
+                and base + size <= flash_size
+            ), (lay["layout_id"], sec_id, sec_meta)
+        for raw_tbl in shard_doc.get("tables") or ():
+            sec_id = str(raw_tbl["section_id"])
+            assert sec_id in sections, (lay["layout_id"], raw_tbl.get("id"))
+            tbl_off = raw_tbl.get("offset")
+            assert (
+                isinstance(tbl_off, int)
+                and not isinstance(tbl_off, bool)
+                and 0 <= tbl_off < int(sections[sec_id]["size"])
+            ), (lay["layout_id"], raw_tbl.get("id"), tbl_off, sections[sec_id])
 
     rom_defs_dir = vq_root / "data" / "rom-defs"
     rom_index = json.loads((rom_defs_dir / "index.json").read_text(encoding="utf-8"))
@@ -811,3 +890,229 @@ def test_vq_patch_overlays_provider_axis_gating_and_truncation(
         "trunc_warnings"
     ]
     assert probe["tcm_res_is_none"] is True
+
+
+_VQBH_V2_OVERLAY_PROBE_SCRIPT = r"""
+import importlib
+import json
+import sys
+from pathlib import Path
+
+from nulz.plugins.builtins import create_plugin_host
+from nulz.plugins.host_discovery import load_dir_plugin
+from nulz.rom.defs import load_definition_pack
+
+vq_dir = Path(sys.argv[1])
+stock_path = Path(sys.argv[2])
+
+host = create_plugin_host(
+    include_dbc=False,
+    include_flashers=False,
+    include_subaru=False,
+    include_entry_points=False,
+)
+rec = load_dir_plugin(host, vq_dir, disabled=frozenset())
+assert rec.state == "loaded", f"nulz.vq failed: {rec.state} {rec.error}"
+
+ov_prov = host.rom_overlay_providers.get("nulz.vq.patch_overlays")
+assert ov_prov is not None, "nulz.vq.patch_overlays not registered"
+pack = load_definition_pack(host.bundled_rom_definition_paths()[0])
+
+stock_raw = stock_path.read_bytes()
+base_def = pack.match_image(stock_raw)
+assert base_def is not None and base_def.rom_id.xmlid == "JK08A"
+
+ov_mod = importlib.import_module(type(ov_prov).__module__)
+vqbh = importlib.import_module(f"{ov_mod.__package__}.vq_rom_builder.vqbh")
+alloc = importlib.import_module(f"{ov_mod.__package__}.vq_rom_builder.allocator")
+shard_7mfk = json.loads(
+    (vq_dir / "data" / "patch-overlays" / "7mfk.overlay.json").read_text(encoding="utf-8")
+)
+default_anchor = 0x0E1A00
+
+# 1. Relocated VQBH v2 (MS + MSPE + LT, NO legacy MSCF/LTCF markers at canonical addresses).
+reloc_secs = {
+    "MS_SLOTS": (0x0E4000, int(shard_7mfk["sections"]["MS_SLOTS"]["size"])),
+    "MS_SLOTS_ALT": (0x0E6000, int(shard_7mfk["sections"]["MS_SLOTS_ALT"]["size"])),
+    "MS_CFG": (0x0E7000, int(shard_7mfk["sections"]["MS_CFG"]["size"])),
+    "MS_PE": (0x0E7200, int(shard_7mfk["sections"]["MS_PE"]["size"])),
+    "LT_CFG": (0x0E7400, int(shard_7mfk["sections"]["LT_CFG"]["size"])),
+}
+reloc_pool_base = 0xFFFF6600
+reloc_pool_size = 2560
+reloc_base_can_id = 0x6E0
+hdr_reloc = vqbh.VqBuildHeader(
+    code_layout_id="7mfk",
+    checksum_layout_id="sh7058_7mfkavn86",
+    features_mask=vqbh.mask_from_features(["map_switching", "live_tuning", "mspe"]),
+    base_xmlid="JK08A",
+    sections=tuple(
+        vqbh.SectionEntry(sec_id, addr, size) for sec_id, (addr, size) in reloc_secs.items()
+    ),
+    lt_pool_ram_base=reloc_pool_base,
+    lt_pool_size=reloc_pool_size,
+    base_can_id=reloc_base_can_id,
+    flash_windows=(alloc.AddressInterval(0x0E4000, 0x0E8000, "upper_code"),),
+    anchor_addr=default_anchor,
+)
+blob_reloc = vqbh.encode_vqbh(hdr_reloc)
+img_reloc = bytearray(stock_raw)
+img_reloc[default_anchor : default_anchor + len(blob_reloc)] = blob_reloc
+res_reloc = ov_prov.resolve_overlay(bytes(img_reloc), base_def)
+assert res_reloc is not None and res_reloc.overlay is not None
+
+added_addrs = {t.id: t.address for t in res_reloc.overlay.added_tables}
+expected_reloc_ok = True
+for raw_tbl in shard_7mfk["tables"]:
+    if raw_tbl["feature_id"] not in ("map_switching", "live_tuning"):
+        continue
+    tid = str(raw_tbl["id"])
+    sec_id = str(raw_tbl["section_id"])
+    if added_addrs.get(tid) != reloc_secs[sec_id][0] + int(raw_tbl["offset"]):
+        expected_reloc_ok = False
+        break
+
+lt_pm = dict(res_reloc.overlay.live_tuning.protocol_meta) if res_reloc.overlay.live_tuning else {}
+reloc_allowed_windows = (
+    [[int(lo), int(hi)] for lo, hi in res_reloc.overlay.live_tuning.allowed_windows]
+    if res_reloc.overlay.live_tuning is not None
+    else []
+)
+reloc_ms_feat = next(
+    (f for f in res_reloc.overlay.detected_features if f.id == "map_switching"), None
+)
+reloc_ms_details = dict(reloc_ms_feat.details) if reloc_ms_feat is not None else {}
+
+# 2. Custom anchor via resolve_overlay_at_anchor (while default resolve_overlay ignores it).
+custom_anchor = 0x0F4000
+hdr_custom = vqbh.VqBuildHeader(
+    code_layout_id="7mfk",
+    checksum_layout_id="sh7058_7mfkavn86",
+    features_mask=vqbh.mask_from_features(["can_telemetry"]),
+    base_xmlid="JK08A",
+    sections=(vqbh.SectionEntry("CAN_CFG", 0x0F4800, 16),),
+    base_can_id=0x6F0,
+    anchor_addr=custom_anchor,
+)
+blob_can = vqbh.encode_vqbh(hdr_custom)
+img_can = bytearray(stock_raw)
+img_can[custom_anchor : custom_anchor + len(blob_can)] = blob_can
+res_can = ov_prov.resolve_overlay_at_anchor(bytes(img_can), base_def, anchor_addr=custom_anchor)
+assert res_can is not None
+res_can_default = ov_prov.resolve_overlay(bytes(img_can), base_def)
+assert res_can_default is not None
+
+# 3. Corrupt VQBH CRC32 fails closed even when legacy MSCF markers are present.
+img_corrupt = bytearray(img_reloc)
+img_corrupt[0x0CE8DC:0x0CE8E0] = bytes.fromhex("000d2108")
+img_corrupt[0x0D6800:0x0D6805] = b"MSCF\x02"
+img_corrupt[0x0D681C:0x0D6820] = bytes.fromhex("a55a5aa5")
+img_corrupt[default_anchor + len(blob_reloc) - 1] ^= 0xFF
+res_corrupt = ov_prov.resolve_overlay(bytes(img_corrupt), base_def)
+assert res_corrupt is not None
+
+# 4. Valid VQBH claiming wrong layout_id fails closed without legacy fallback.
+hdr_wrong = vqbh.VqBuildHeader(
+    code_layout_id="jk00c",
+    checksum_layout_id="sh7058_jk00c",
+    features_mask=vqbh.mask_from_features(["map_switching"]),
+    anchor_addr=default_anchor,
+)
+blob_wrong = vqbh.encode_vqbh(hdr_wrong)
+img_wrong = bytearray(img_corrupt)
+img_wrong[default_anchor : default_anchor + vqbh.VQBH_SLOT_SIZE] = b"\xff" * vqbh.VQBH_SLOT_SIZE
+img_wrong[default_anchor : default_anchor + len(blob_wrong)] = blob_wrong
+res_wrong = ov_prov.resolve_overlay(bytes(img_wrong), base_def)
+assert res_wrong is not None
+
+print(
+    "__NULZ_VQ_E2E_JSON__:"
+    + json.dumps(
+        {
+            "reloc_match_kind": res_reloc.match_kind,
+            "reloc_patch_format": res_reloc.details.get("patch_format"),
+            "reloc_features": list(res_reloc.details.get("features") or ()),
+            "reloc_addrs_ok": expected_reloc_ok,
+            "reloc_added_count": len(added_addrs),
+            "reloc_lt_pool_base": lt_pm.get("pool_base"),
+            "reloc_lt_pool_size": lt_pm.get("pool_size"),
+            "reloc_lt_config_addr": lt_pm.get("config_addr"),
+            "reloc_lt_base_can_id": lt_pm.get("base_can_id"),
+            "reloc_allowed_windows": reloc_allowed_windows,
+            "reloc_ms_details": reloc_ms_details,
+            "can_match_kind": res_can.match_kind,
+            "can_has_overlay": res_can.overlay is not None,
+            "can_patch_format": res_can.details.get("patch_format"),
+            "can_vqbh_features": list(
+                (res_can.details.get("vq_build_header") or {}).get("features") or ()
+            ),
+            "can_default_match_kind": res_can_default.match_kind,
+            "can_default_has_overlay": res_can_default.overlay is not None,
+            "corrupt_match_kind": res_corrupt.match_kind,
+            "corrupt_has_overlay": res_corrupt.overlay is not None,
+            "corrupt_patch_format": res_corrupt.details.get("patch_format"),
+            "corrupt_warnings": list(res_corrupt.warnings),
+            "wrong_has_overlay": res_wrong.overlay is not None,
+            "wrong_patch_format": res_wrong.details.get("patch_format"),
+            "wrong_warnings": list(res_wrong.warnings),
+        }
+    )
+)
+"""
+
+
+def test_vq_vqbh_v2_relocated_overlay_can_only_and_corrupt_fail_closed(
+    studio_dir: Path,
+    studio_python: Path,
+    studio_bin: Path | None,
+    vq_plugin_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """Verify VQBH v2 relocated overlay sections, CAN-only header, and corrupt fail-closed."""
+    if studio_bin is not None:
+        msg = "Direct VQBH v2 overlay provider probe requires studio_python"
+        pytest.skip(msg)  # ty: ignore[invalid-argument-type, too-many-positional-arguments]
+
+    stock_path = tmp_path / "jk08a_stock_vqbh_v2.bin"
+    stock_path.write_bytes(_build_jk08a_rom())
+
+    probe = _run_studio_python_json(
+        studio_dir,
+        studio_python,
+        _VQBH_V2_OVERLAY_PROBE_SCRIPT,
+        [str(vq_plugin_dir / _VQ_PLUGIN_ID), str(stock_path)],
+        timeout=60.0,
+    )
+    assert probe["reloc_match_kind"] == "patched"
+    assert probe["reloc_patch_format"] == "vq_build_header"
+    assert set(probe["reloc_features"]) == {"map_switching", "live_tuning"}
+    assert probe["reloc_addrs_ok"] is True
+    assert probe["reloc_added_count"] >= 60
+    assert probe["reloc_lt_pool_base"] == 0xFFFF6600
+    assert probe["reloc_lt_pool_size"] == 2560
+    assert probe["reloc_lt_config_addr"] == 0x0E7400
+    assert probe["reloc_lt_base_can_id"] == 0x6E0
+    assert probe["reloc_allowed_windows"] == [
+        [0x8200, 0x20000],
+        [0x0E4000, 0x0E4080],
+        [0x0E4100, 0x0E5100],
+        [0x0E6000, 0x0E6080],
+        [0x0E6100, 0x0E6140],
+    ]
+    assert probe["reloc_ms_details"].get("mspe") is True
+
+    assert probe["can_match_kind"] == "patched"
+    assert probe["can_has_overlay"] is False
+    assert probe["can_patch_format"] == "vq_build_header"
+    assert probe["can_vqbh_features"] == ["can_telemetry"]
+    assert probe["can_default_match_kind"] == "known_stock"
+    assert probe["can_default_has_overlay"] is False
+
+    assert probe["corrupt_match_kind"] == "patched"
+    assert probe["corrupt_has_overlay"] is False
+    assert probe["corrupt_patch_format"] == "corrupt_vq_build_header"
+    assert any("Corrupt or mismatched VQBH" in str(w) for w in probe["corrupt_warnings"])
+
+    assert probe["wrong_has_overlay"] is False
+    assert probe["wrong_patch_format"] == "corrupt_vq_build_header"
+    assert any("jk00c" in str(w) for w in probe["wrong_warnings"])

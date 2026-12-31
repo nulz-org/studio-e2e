@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 RAMTUNE_RESPONSE_OFFSET = 0x0E
@@ -194,9 +194,26 @@ def _extract_ltcf_fingerprint(rom: bytes | bytearray, config_addr: int) -> int |
 class VirtualHitachiRamTune:
     """Stateful ``vq.ramtune_v1`` emulator attached to a ``VirtualHitachiVqCore`` ROM."""
 
-    def __init__(self, cal_id: str, rom: bytearray, *, mscf_present: bool = True) -> None:
+    def __init__(
+        self,
+        cal_id: str,
+        rom: bytearray,
+        *,
+        mscf_present: bool = True,
+        pool_base: int | None = None,
+        pool_size: int | None = None,
+        ltcf_config_addr: int | None = None,
+    ) -> None:
         key = cal_id.strip().upper()
-        self.profile = _ME3B_PROFILE if key == "1ME3B" else _JK08A_PROFILE
+        base_profile = _ME3B_PROFILE if key == "1ME3B" else _JK08A_PROFILE
+        self.profile = replace(
+            base_profile,
+            pool_base=base_profile.pool_base if pool_base is None else int(pool_base),
+            pool_size=base_profile.pool_size if pool_size is None else int(pool_size),
+            ltcf_config_addr=(
+                base_profile.ltcf_config_addr if ltcf_config_addr is None else int(ltcf_config_addr)
+            ),
+        )
         self._rom = rom
         self._direct_by_id = {spec.scalar_id: spec for spec in self.profile.direct_scalars}
         self.mscf_present = bool(mscf_present)

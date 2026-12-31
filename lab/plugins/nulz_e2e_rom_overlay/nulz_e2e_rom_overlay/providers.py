@@ -29,6 +29,7 @@ TAG_CALVAR = b"OVLCALVR"
 TAG_SUPERSEDED = b"OVLSUPER"
 TAG_PATCH_A = b"OVLPAT_A"
 TAG_PATCH_B = b"OVLPAT_B"
+TAG_PATCH_ALIGNED = b"OVLPAT_S"
 
 RESOLVER_ID = "e2e.rom_overlay.resolver"
 OVERLAY_PROVIDER_ID = "e2e.rom_overlay.provider"
@@ -237,6 +238,12 @@ _TAG_RESOLUTIONS: dict[bytes, RomImageResolution] = {
         checksum_layout_id="e2e_cs_std",
         base_xmlid=BASE_XMLID,
     ),
+    TAG_PATCH_ALIGNED: RomImageResolution(
+        match_kind="patched",
+        code_layout_id="e2e_layout_stock",
+        checksum_layout_id="e2e_cs_std",
+        base_xmlid=BASE_XMLID,
+    ),
 }
 
 
@@ -280,7 +287,7 @@ class E2ERomOverlayProvider:
         if str(getattr(rom_id, "xmlid", "") or "").upper() != BASE_XMLID:
             return None
         tag = image[TAG_ADDR : TAG_ADDR + 8]
-        if tag == TAG_PATCH_A:
+        if tag in (TAG_PATCH_A, TAG_PATCH_ALIGNED):
             shift = 0
         elif tag == TAG_PATCH_B:
             shift = _PATCH_B_SHIFT

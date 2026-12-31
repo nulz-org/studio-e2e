@@ -35,10 +35,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz.qt_ui.rom.compare_ui import COMPARE_FALLBACK_SYMBOL
+from nulz.qt_ui.rom.dialogs_diff import DIFF_TAG_ROLE
 from nulz.qt_ui.rom.tree_widgets import CMP_TAG_ROLE
 from nulz_e2e_bridge._actions_items import handle_select_list_item
 from nulz_e2e_bridge._actions_plugins import handle_get_plugin_host_info
-from nulz_e2e_bridge.locators import action_info
+from nulz_e2e_bridge.locators import action_info, widget_info
 from nulz_studio_sdk import PluginHost
 
 
@@ -117,7 +119,7 @@ tree = QTreeWidget(central)
 tree.setProperty("ui_id", "unit.rom_tree")
 item_fb = QTreeWidgetItem(["Map 2 - Main Timing"])
 item_fb.setData(0, Qt.ItemDataRole.UserRole, "slot2_main_timing")
-item_fb.setData(0, CMP_TAG_ROLE, ("\u03942 \u00b7 vs Stock", "fallback"))
+item_fb.setData(0, CMP_TAG_ROLE, (f"\u03942 {COMPARE_FALLBACK_SYMBOL}", "fallback"))
 item_fb.setToolTip(0, "Compare ROM: vs Stock base (Main Timing)")
 tree.addTopLevelItem(item_fb)
 
@@ -126,14 +128,34 @@ item_plain.setData(0, Qt.ItemDataRole.UserRole, "stock_table")
 tree.addTopLevelItem(item_plain)
 layout.addWidget(tree)
 
-table = QTableWidget(1, 2, central)
-table.setProperty("ui_id", "unit.diff_table")
-cell0 = QTableWidgetItem("Map 2 - Main Timing  [vs Stock]")
+table = QTableWidget(2, 2, central)
+table.setProperty("ui_id", "dialog.rom_diff.table")
+table.setWordWrap(False)
+table.setTextElideMode(Qt.TextElideMode.ElideRight)
+table.setSortingEnabled(True)
+table.sortByColumn(1, Qt.SortOrder.DescendingOrder)
+cell0 = QTableWidgetItem("Map 2 - Main Timing")
 cell0.setToolTip("Comparing against Stock base table (Main Timing)")
 cell0.setData(Qt.ItemDataRole.UserRole, "slot2_main_timing")
+cell0.setData(DIFF_TAG_ROLE, COMPARE_FALLBACK_SYMBOL)
 table.setItem(0, 0, cell0)
-table.setItem(0, 1, QTableWidgetItem("N/A"))
+table.setItem(0, 1, QTableWidgetItem("4"))
+cell1 = QTableWidgetItem("Stock Table")
+cell1.setData(Qt.ItemDataRole.UserRole, "stock_table")
+table.setItem(1, 0, cell1)
+table.setItem(1, 1, QTableWidgetItem("1"))
 layout.addWidget(table)
+
+other_table = QTableWidget(1, 2, central)
+other_table.setProperty("ui_id", "unit.other_table")
+other_table.setSortingEnabled(True)
+other_table.sortByColumn(1, Qt.SortOrder.DescendingOrder)
+other_table.setSortingEnabled(False)
+other_cell = QTableWidgetItem("Other Row")
+other_cell.setData(DIFF_TAG_ROLE, "private-user-role-1")
+other_table.setItem(0, 0, other_cell)
+other_table.setItem(0, 1, QTableWidgetItem("9"))
+layout.addWidget(other_table)
 
 win.setCentralWidget(central)
 win.resize(640, 480)
@@ -156,8 +178,17 @@ tree_plain = handle_select_list_item(
     win, {"locator": {"ui_id": "unit.rom_tree"}, "text": "Stock Table"}
 )
 table_row = handle_select_list_item(
-    win, {"locator": {"ui_id": "unit.diff_table"}, "row": 0, "column": 0}
+    win,
+    {"locator": {"ui_id": "dialog.rom_diff.table"}, "text": "Map 2 - Main Timing", "column": 0},
 )
+table_plain = handle_select_list_item(
+    win, {"locator": {"ui_id": "dialog.rom_diff.table"}, "text": "Stock Table", "column": 0}
+)
+other_row = handle_select_list_item(
+    win, {"locator": {"ui_id": "unit.other_table"}, "text": "Other Row", "column": 0}
+)
+table_widget_meta = widget_info(table)
+other_widget_meta = widget_info(other_table)
 
 act = QAction("Copy Table From Compare ROM (N/A)", win)
 act.setEnabled(False)
@@ -174,6 +205,10 @@ print(
             "tree_fb": tree_fb,
             "tree_plain": tree_plain,
             "table_row": table_row,
+            "table_plain": table_plain,
+            "other_row": other_row,
+            "table_widget_meta": table_widget_meta,
+            "other_widget_meta": other_widget_meta,
             "act_meta": act_meta,
         }
     )
@@ -208,11 +243,32 @@ print(
     assert data["real_overlays"] == ["unit.test.overlay"]
     assert data["legacy_resolvers"] == []
     assert data["legacy_overlays"] == []
-    assert data["tree_fb"]["cmp_tag"] == ["\u03942 \u00b7 vs Stock", "fallback"]
+    assert data["tree_fb"]["cmp_tag"] == ["\u03942 \u21b3", "fallback"]
     assert "vs Stock base" in data["tree_fb"]["tooltip"]
     assert data["tree_plain"]["cmp_tag"] is None
     assert data["tree_plain"]["tooltip"] == ""
+    assert data["table_row"]["text"] == "Map 2 - Main Timing"
     assert data["table_row"]["user_data"] == "slot2_main_timing"
+    assert data["table_row"]["diff_tag"] == "\u21b3"
+    assert "word_wrap" not in data["table_row"]
+    assert "sort_indicator_section" not in data["table_row"]
     assert "Stock base table" in data["table_row"]["tooltip"]
+    assert data["table_plain"]["diff_tag"] is None
+    assert data["other_row"]["diff_tag"] is None
+
+    tmeta = data["table_widget_meta"]
+    assert tmeta["word_wrap"] is False
+    assert tmeta["text_elide_mode"] == "elide_right"
+    assert tmeta["sorting_enabled"] is True
+    assert tmeta["sort_indicator_shown"] is True
+    assert tmeta["sort_indicator_section"] == 1
+    assert tmeta["sort_indicator_order"] == "descending"
+
+    ometa = data["other_widget_meta"]
+    assert ometa["sorting_enabled"] is False
+    assert ometa["sort_indicator_shown"] is False
+    assert ometa["sort_indicator_section"] == -1
+    assert ometa["sort_indicator_order"] is None
+
     assert data["act_meta"]["enabled"] is False
     assert "Launch Control" in data["act_meta"]["tooltip"]
