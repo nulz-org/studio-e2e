@@ -10,6 +10,7 @@ from lab.virtual_ecu.client import VirtualEcuControlClient, VirtualEcuKlineLink
 from plugin_suites.vq.virtual_hitachi_ecu import (
     TCM_KLINE_SOURCE_ADDR,
     TCM_KLINE_TARGET_ADDR,
+    VirtualHitachiVqCore,
 )
 from plugin_suites.vq.virtual_hitachi_server import VirtualHitachiServer
 from plugin_suites.vq.virtual_hitachi_tcm import (
@@ -334,3 +335,24 @@ def test_virtual_tcm_kline_bootloader_baud_security_erase_download_and_thermal()
             assert _kline_xchg(kline, b"\x10\x85") == b"\x7f\x10\x22"
     finally:
         server.stop()
+
+
+def test_virtual_tcm_kline_drop_0xac_and_sid3e_toggle() -> None:
+    core = VirtualHitachiVqCore(cal_id="JK08A")
+    req_81 = encode_kwp_frame(b"\x81", target=TCM_KLINE_TARGET_ADDR, source=TCM_KLINE_SOURCE_ADDR)
+    req_ac = encode_kwp_frame(
+        b"\xac\x81\x02\x11\x01", target=TCM_KLINE_TARGET_ADDR, source=TCM_KLINE_SOURCE_ADDR
+    )
+    req_3e = encode_kwp_frame(b"\x3e", target=TCM_KLINE_TARGET_ADDR, source=TCM_KLINE_SOURCE_ADDR)
+
+    assert decode_kwp_frame(core.handle_kline_bytes(req_81)) is not None
+    core.handle_control(
+        "set_tcm_kline_state", {"drop_0xac": True, "allow_0x3e": True, "clear_logs": True}
+    )
+    assert core.handle_kline_bytes(req_ac) == b""
+    parsed_3e = decode_kwp_frame(core.handle_kline_bytes(req_3e))
+    assert parsed_3e is not None and parsed_3e[2] == b"\x7e"
+
+    core.handle_control("set_tcm_kline_state", {"allow_0x3e": False})
+    assert core.handle_kline_bytes(req_3e) == b""
+    assert core.snapshot()["tcm_kline_pdu_log"] == ["AC81021101", "3E", "3E"]

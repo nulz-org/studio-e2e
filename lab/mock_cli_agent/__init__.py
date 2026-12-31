@@ -18,6 +18,12 @@ from ._perf_burst import (
     PERF_BURST_START_MARKER,
     PERF_STREAM_BURST_TRIGGER,
 )
+from ._triggers import (
+    GATE_DIR_ENV,
+    GATE_FILE_TRIGGER,
+    GATE_TIMEOUT_ENV,
+    PARTIAL_TEXT_TRIGGER,
+)
 from ._win32_build import (
     WIN32_LAUNCHER_C,
     ensure_win32_launcher_exe,
@@ -176,8 +182,12 @@ __all__ = [
     "CODEX_PERMISSION_TRIGGER",
     "ECHO_AGREEMENTS_TRIGGER",
     "ERROR_TURN_TRIGGER",
+    "GATE_DIR_ENV",
+    "GATE_FILE_TRIGGER",
+    "GATE_TIMEOUT_ENV",
     "MOCK_CLI_SCRIPT",
     "NEAR_LIMIT_TRIGGER",
+    "PARTIAL_TEXT_TRIGGER",
     "PERF_BURST_END_MARKER",
     "PERF_BURST_START_MARKER",
     "PERF_STREAM_BURST_TRIGGER",

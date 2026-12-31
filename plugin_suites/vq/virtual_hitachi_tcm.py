@@ -260,7 +260,9 @@ def _handle_tcm_sid2c(st: Any, pdu: bytes) -> bytes:
     return b"\x6c\xf0"
 
 
-def _handle_tcm_sidac(st: Any, pdu: bytes) -> bytes:
+def _handle_tcm_sidac(st: Any, pdu: bytes) -> bytes | None:
+    if getattr(st, "tcm_kline_drop_0xac", False):
+        return None
     if not st.tcm_kline_allow_0xac:
         return _kline_nrc(st, 0xAC, 0x11)
     if len(pdu) < 2 or pdu[1] not in (0x81, 0x82, 0x83):
@@ -288,7 +290,9 @@ def _handle_tcm_sidac(st: Any, pdu: bytes) -> bytes:
     return bytes((0xEC, lid))
 
 
-def _handle_tcm_sid21_monitor(st: Any, lid: int) -> bytes:
+def _handle_tcm_sid21_monitor(st: Any, lid: int) -> bytes | None:
+    if getattr(st, "tcm_kline_drop_0xac", False):
+        return None
     if not st.tcm_kline_allow_0xac:
         return _kline_nrc(st, 0x21, 0x11)
     if not st.tcm_kline_monitor_entries:
@@ -324,7 +328,7 @@ def _handle_tcm_sid21_f0(st: Any, pdu: bytes) -> bytes:
     return bytes(buf)
 
 
-def _handle_tcm_sid21(st: Any, pdu: bytes) -> bytes:
+def _handle_tcm_sid21(st: Any, pdu: bytes) -> bytes | None:
     if len(pdu) < 2:
         return _kline_nrc(st, 0x21, 0x13)
     lid = pdu[1]
@@ -426,7 +430,7 @@ def _handle_tcm_session_or_comm(st: Any, pdu: bytes) -> bytes | None:
         st.tcm_kline_dynamic_2c_spans.clear()
         resp = b"\xc2"
     elif sid == 0x3E:
-        resp = b"\x7e"
+        resp = b"\x7e" if getattr(st, "tcm_kline_allow_0x3e", True) else b""
     elif sid == 0x10:
         resp = handle_tcm_sid10(st, pdu)
     elif sid == 0x11:
@@ -461,7 +465,7 @@ def dispatch_tcm_kline_pdu(st: Any, pdu: bytes) -> bytes | None:
     sid = pdu[0]
     comm_resp = _handle_tcm_session_or_comm(st, pdu)
     if comm_resp is not None:
-        return comm_resp
+        return None if comm_resp == b"" else comm_resp
     if st.tcm_bl.in_bootloader:
         if sid == 0x1A:
             return handle_tcm_bl_sid1a(st, pdu)
@@ -525,7 +529,7 @@ def _apply_tcm_bl_patch(st: Any, msg: dict[str, Any]) -> None:
 
 def apply_tcm_kline_state_patch(st: Any, msg: dict[str, Any]) -> dict[str, Any]:
     """Apply control-channel updates to TCM K-Line SRAM DIDs, IDs, freeze-frame, and flags."""
-    for flag in ("allow_0xa2", "allow_0xac", "allow_0x2c", "allow_0x12"):
+    for flag in ("allow_0xa2", "allow_0xac", "allow_0x2c", "allow_0x12", "drop_0xac", "allow_0x3e"):
         if msg.get(flag) is not None:
             setattr(st, f"tcm_kline_{flag}", bool(msg[flag]))
     if msg.get("hw_id") is not None:
@@ -594,6 +598,8 @@ def apply_tcm_kline_state_patch(st: Any, msg: dict[str, Any]) -> dict[str, Any]:
         "allow_0xac": st.tcm_kline_allow_0xac,
         "allow_0x2c": st.tcm_kline_allow_0x2c,
         "allow_0x12": st.tcm_kline_allow_0x12,
+        "drop_0xac": st.tcm_kline_drop_0xac,
+        "allow_0x3e": st.tcm_kline_allow_0x3e,
         "in_bootloader": st.tcm_bl.in_bootloader,
     }
 

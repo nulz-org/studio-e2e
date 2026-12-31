@@ -50,6 +50,7 @@ _EXPECTED_ROM_BUILDER_FILES: frozenset[str] = frozenset(
         "vq_rom_builder/feature_graph.py",
         "vq_rom_builder/identify.py",
         "vq_rom_builder/mailbox.py",
+        "vq_rom_builder/patch_pack.py",
         "vq_rom_builder/relocator.py",
         "vq_rom_builder/vqbh.py",
     }
@@ -518,6 +519,7 @@ mod_rel = importlib.import_module("vq_rom_builder.relocator")
 mod_id = importlib.import_module("vq_rom_builder.identify")
 mod_parse = importlib.import_module("vq_rom_builder._identify_parse")
 mod_mb = importlib.import_module("vq_rom_builder.mailbox")
+mod_pp = importlib.import_module("vq_rom_builder.patch_pack")
 mod_vqbh = importlib.import_module("vq_rom_builder.vqbh")
 mod_hf_probe = importlib.import_module("hitachi_flasher.vqbh_probe")
 
@@ -556,6 +558,10 @@ print(
                 "catalog_from_dicts": callable(getattr(mod_parse, "catalog_from_dicts", None)),
                 "allocate_mailboxes": callable(getattr(mod_mb, "allocate_mailboxes", None)),
                 "scan_mailbox_table": callable(getattr(mod_mb, "scan_mailbox_table", None)),
+                "loads_patch_pack": callable(getattr(mod_pp, "loads_patch_pack", None)),
+                "extract_overlay_index_for_identify": callable(
+                    getattr(mod_pp, "extract_overlay_index_for_identify", None)
+                ),
                 "encode_vqbh": callable(getattr(mod_vqbh, "encode_vqbh", None)),
                 "parse_vqbh": callable(getattr(mod_vqbh, "parse_vqbh", None)),
                 "rollback_vqbh_image": callable(getattr(mod_vqbh, "rollback_vqbh_image", None)),
@@ -829,6 +835,9 @@ def test_vq_plugin_zip_packaging_rom_builder_and_sdk_contract(
         assert not missing_hf, (
             f"Missing bundled hitachi_flasher modules in {zip_path}: {missing_hf}"
         )
+        assert "data_pack_patch.py" in names
+        assert "data/patch-pack.json" in names
+        assert not any(name.startswith("data/patch-overlays/") for name in names)
 
         forbidden_hits = sorted(
             name for name in names if Path(name).name in _FORBIDDEN_BUILD_TIME_FILES
@@ -839,8 +848,13 @@ def test_vq_plugin_zip_packaging_rom_builder_and_sdk_contract(
         assert plugin_meta["id"] == _VQ_PLUGIN_ID
         assert plugin_meta["api_version"] == "1.5"
         ver = tuple(int(part) for part in str(plugin_meta["version"]).split(".")[:3])
-        assert ver >= (1, 17, 0), f"Expected nulz.vq >= 1.17.0, got {plugin_meta['version']!r}"
+        assert ver >= (1, 19, 0), f"Expected nulz.vq >= 1.19.0, got {plugin_meta['version']!r}"
         assert "rom_image_resolver" in set(plugin_meta["capabilities"])
+
+        pack_meta = tomllib.loads(zf.read("data/pack.toml").decode("utf-8"))["pack"]
+        assert pack_meta["patch_pack"] == "patch-pack.json"
+        assert pack_meta["assets"]["patch_pack"] == "patch-pack.json"
+        assert "patch_overlays" not in pack_meta
 
         rom_index = json.loads(zf.read("data/rom-defs/index.json").decode("utf-8"))
         assert rom_index["pack_format"] == "sharded-v1"
@@ -872,26 +886,33 @@ def test_vq_plugin_zip_packaging_rom_builder_and_sdk_contract(
         assert gg0c["qualified"] is False
         assert gg0c["excluded_reason"] == "unqualified_1ux0e_image"
 
-        ov_index = json.loads(zf.read("data/patch-overlays/index.json").decode("utf-8"))
-        assert ov_index["layouts"]
-        for lay in ov_index["layouts"]:
+        patch_pack = json.loads(zf.read("data/patch-pack.json").decode("utf-8"))
+        assert patch_pack["pack_format"] == "patch-pack-v1"
+        pp_layouts = patch_pack["layouts"]
+        assert len(pp_layouts) == 33
+        for lid, lay in pp_layouts.items():
             cs_map = lay.get("checksum_layout_by_rom")
             assert isinstance(cs_map, dict) and cs_map, (
-                f"Missing checksum_layout_by_rom on overlay layout {lay.get('layout_id')!r}"
+                f"Missing checksum_layout_by_rom on patch-pack layout {lid!r}"
             )
             assert set(cs_map) == set(lay["roms"])
             assert all(isinstance(v, str) and bool(v) for v in cs_map.values())
-            ov_anchor = lay.get("header_anchor_addr")
+            pp_anchor = lay.get("header_anchor_addr")
             assert (
-                isinstance(ov_anchor, int)
-                and not isinstance(ov_anchor, bool)
-                and ov_anchor >= _CODE_REGION_START
-                and ov_anchor + _VQBH_SLOT_SIZE <= int(lay["flash_size"])
-            ), (
-                f"Invalid header_anchor_addr on overlay layout "
-                f"{lay.get('layout_id')!r}: {ov_anchor!r}"
-            )
-            assert ov_anchor == anchor_by_layout[str(lay["layout_id"])]
+                isinstance(pp_anchor, int)
+                and not isinstance(pp_anchor, bool)
+                and pp_anchor >= _CODE_REGION_START
+                and pp_anchor + _VQBH_SLOT_SIZE <= int(lay["flash_size"])
+            ), f"Invalid header_anchor_addr on patch-pack layout {lid!r}: {pp_anchor!r}"
+            assert pp_anchor == anchor_by_layout[str(lid)]
+        can_shared = [
+            t["id"]
+            for t in patch_pack["overlay_descriptors"]["shared_tables"]
+            if t.get("section_id") == "CAN_CFG"
+        ]
+        assert {"patch:can_telemetry:enabled", "patch:can_telemetry:tick_divisor"} <= set(
+            can_shared
+        )
 
     if studio_bin is None:
         contract_probe = _run_studio_python_json(
@@ -937,6 +958,8 @@ def test_vq_plugin_zip_packaging_rom_builder_and_sdk_contract(
         "catalog_from_dicts",
         "allocate_mailboxes",
         "scan_mailbox_table",
+        "loads_patch_pack",
+        "extract_overlay_index_for_identify",
         "encode_vqbh",
         "parse_vqbh",
         "rollback_vqbh_image",

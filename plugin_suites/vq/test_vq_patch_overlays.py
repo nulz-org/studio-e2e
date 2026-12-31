@@ -749,24 +749,22 @@ def test_vq_patch_overlays_stock_vs_patched_mcp_compare_and_ui(
 
 
 def test_vq_patch_overlays_bundled_pack_invariants(vq_plugin_dir: Path) -> None:
-    """Verify bundled stock-only rom-defs shards and patch-overlays index parity."""
+    """Verify bundled stock-only rom-defs shards and committed patch-pack.json invariants."""
     vq_root = vq_plugin_dir / _VQ_PLUGIN_ID
 
     pack_toml = tomllib.loads((vq_root / "data" / "pack.toml").read_text(encoding="utf-8"))
-    assert pack_toml["pack"]["patch_overlays"] == "patch-overlays"
-    assert pack_toml["pack"]["assets"]["patch_overlays"] == "patch-overlays"
+    assert pack_toml["pack"]["patch_pack"] == "patch-pack.json"
+    assert pack_toml["pack"]["assets"]["patch_pack"] == "patch-pack.json"
+    assert "patch_overlays" not in pack_toml["pack"]
+    assert not (vq_root / "data" / "patch-overlays").exists()
 
-    ov_index = json.loads(
-        (vq_root / "data" / "patch-overlays" / "index.json").read_text(encoding="utf-8")
-    )
-    assert ov_index["schema_version"] == 1
-    assert ov_index["pack_format"] == "patch-overlays-v1"
-    ov_shards = sorted((vq_root / "data" / "patch-overlays").glob("*.overlay.json"))
-    assert len(ov_shards) >= len(_BASELINE_OVERLAY_LAYOUTS)
-    indexed_layouts = {str(lay["layout_id"]) for lay in ov_index["layouts"]}
-    assert indexed_layouts >= _BASELINE_OVERLAY_LAYOUTS
-    assert {p.name for p in ov_shards} == {str(lay["file"]) for lay in ov_index["layouts"]}
-    for lay in ov_index["layouts"]:
+    patch_pack = json.loads((vq_root / "data" / "patch-pack.json").read_text(encoding="utf-8"))
+    assert patch_pack["schema_version"] == 1
+    assert patch_pack["pack_format"] == "patch-pack-v1"
+    layouts = patch_pack["layouts"]
+    assert isinstance(layouts, dict) and len(layouts) == 33
+    assert set(layouts) >= _BASELINE_OVERLAY_LAYOUTS
+    for lid, lay in layouts.items():
         anchor = lay.get("header_anchor_addr")
         flash_size = int(lay["flash_size"])
         assert (
@@ -774,16 +772,47 @@ def test_vq_patch_overlays_bundled_pack_invariants(vq_plugin_dir: Path) -> None:
             and not isinstance(anchor, bool)
             and anchor >= 0x020000
             and anchor + 0x180 <= flash_size
-        ), f"Invalid header_anchor_addr in patch-overlays/index.json: {lay!r}"
-        shard_doc: dict[str, Any] = json.loads(
-            (vq_root / "data" / "patch-overlays" / str(lay["file"])).read_text(encoding="utf-8")
-        )
-        sections = shard_doc.get("sections")
+        ), f"Invalid header_anchor_addr in patch-pack.json for {lid!r}: {lay!r}"
+        cs_map = lay.get("checksum_layout_by_rom")
+        assert isinstance(cs_map, dict) and set(cs_map) == set(lay["roms"])
+
+    ov_doc = patch_pack["overlay_descriptors"]
+    ov_features = set(ov_doc["features"])
+    assert {
+        "map_switching",
+        "launch_control",
+        "can_telemetry",
+        "rotational_idle",
+        "live_tuning",
+    } <= ov_features
+    shared_tables = ov_doc["shared_tables"]
+    assert isinstance(shared_tables, list) and len(shared_tables) >= 2
+    shared_by_id: dict[str, dict[str, Any]] = {}
+    for tbl in shared_tables:
+        tid = str(tbl["id"])
+        sec_id = tbl.get("section_id")
+        off = tbl.get("offset")
+        assert tbl.get("feature_id") in ov_features, tbl
+        assert isinstance(sec_id, str) and bool(sec_id), tbl
+        assert isinstance(off, int) and not isinstance(off, bool) and off >= 0, tbl
+        shared_by_id[tid] = tbl
+    assert shared_by_id["patch:can_telemetry:enabled"]["section_id"] == "CAN_CFG"
+    assert shared_by_id["patch:can_telemetry:enabled"]["offset"] == 3
+    assert shared_by_id["patch:can_telemetry:tick_divisor"]["section_id"] == "CAN_CFG"
+    assert shared_by_id["patch:can_telemetry:tick_divisor"]["offset"] == 6
+
+    ov_layouts = ov_doc["layouts"]
+    assert set(ov_layouts) <= set(layouts)
+    assert set(ov_layouts) >= _BASELINE_OVERLAY_LAYOUTS
+    checked_shared_pairs = 0
+    for lid, ov_lay in ov_layouts.items():
+        flash_size = int(layouts[lid]["flash_size"])
+        sections = ov_lay.get("sections")
         assert isinstance(sections, dict)
         assert {"MS_SLOTS", "MS_SLOTS_ALT", "MS_CFG"} <= set(sections)
-        if lay["layout_id"] == "1me3b":
+        if lid == "1me3b":
             assert "MS_SLOTS_IGN_STATE" in sections
-        if lay["layout_id"] == "7mfk":
+        if lid == "7mfk":
             assert "CAN_CFG" in sections
         for sec_id, sec_meta in sections.items():
             base = sec_meta.get("base")
@@ -796,16 +825,29 @@ def test_vq_patch_overlays_bundled_pack_invariants(vq_plugin_dir: Path) -> None:
                 and base >= 0x8200
                 and size > 0
                 and base + size <= flash_size
-            ), (lay["layout_id"], sec_id, sec_meta)
-        for raw_tbl in shard_doc.get("tables") or ():
-            sec_id = str(raw_tbl["section_id"])
-            assert sec_id in sections, (lay["layout_id"], raw_tbl.get("id"))
-            tbl_off = raw_tbl.get("offset")
+            ), (lid, sec_id, sec_meta)
+        for slot in ov_lay.get("map_slots") or ():
+            sec_id = str(slot[3])
+            tbl_off = slot[4]
+            assert sec_id in sections, (lid, slot[0])
             assert (
                 isinstance(tbl_off, int)
                 and not isinstance(tbl_off, bool)
                 and 0 <= tbl_off < int(sections[sec_id]["size"])
-            ), (lay["layout_id"], raw_tbl.get("id"), tbl_off, sections[sec_id])
+            ), (lid, slot[0], tbl_off, sections[sec_id])
+        for tbl in shared_tables:
+            sec_id = str(tbl["section_id"])
+            if sec_id in sections:
+                tbl_off = int(tbl["offset"])
+                assert 0 <= tbl_off < int(sections[sec_id]["size"]), (
+                    lid,
+                    tbl["id"],
+                    sec_id,
+                    tbl_off,
+                    sections[sec_id],
+                )
+                checked_shared_pairs += 1
+    assert checked_shared_pairs >= len(ov_layouts)
 
     rom_defs_dir = vq_root / "data" / "rom-defs"
     rom_index = json.loads((rom_defs_dir / "index.json").read_text(encoding="utf-8"))
@@ -925,18 +967,18 @@ assert base_def is not None and base_def.rom_id.xmlid == "JK08A"
 ov_mod = importlib.import_module(type(ov_prov).__module__)
 vqbh = importlib.import_module(f"{ov_mod.__package__}.vq_rom_builder.vqbh")
 alloc = importlib.import_module(f"{ov_mod.__package__}.vq_rom_builder.allocator")
-shard_7mfk = json.loads(
-    (vq_dir / "data" / "patch-overlays" / "7mfk.overlay.json").read_text(encoding="utf-8")
-)
+patch_pack_doc = json.loads((vq_dir / "data" / "patch-pack.json").read_text(encoding="utf-8"))
+ov_7mfk = patch_pack_doc["overlay_descriptors"]["layouts"]["7mfk"]
+shared_tables = patch_pack_doc["overlay_descriptors"]["shared_tables"]
 default_anchor = 0x0E1A00
 
 # 1. Relocated VQBH v2 (MS + MSPE + LT, NO legacy MSCF/LTCF markers at canonical addresses).
 reloc_secs = {
-    "MS_SLOTS": (0x0E4000, int(shard_7mfk["sections"]["MS_SLOTS"]["size"])),
-    "MS_SLOTS_ALT": (0x0E6000, int(shard_7mfk["sections"]["MS_SLOTS_ALT"]["size"])),
-    "MS_CFG": (0x0E7000, int(shard_7mfk["sections"]["MS_CFG"]["size"])),
-    "MS_PE": (0x0E7200, int(shard_7mfk["sections"]["MS_PE"]["size"])),
-    "LT_CFG": (0x0E7400, int(shard_7mfk["sections"]["LT_CFG"]["size"])),
+    "MS_SLOTS": (0x0E4000, int(ov_7mfk["sections"]["MS_SLOTS"]["size"])),
+    "MS_SLOTS_ALT": (0x0E6000, int(ov_7mfk["sections"]["MS_SLOTS_ALT"]["size"])),
+    "MS_CFG": (0x0E7000, int(ov_7mfk["sections"]["MS_CFG"]["size"])),
+    "MS_PE": (0x0E7200, int(ov_7mfk["sections"]["MS_PE"]["size"])),
+    "LT_CFG": (0x0E7400, int(ov_7mfk["sections"]["LT_CFG"]["size"])),
 }
 reloc_pool_base = 0xFFFF6600
 reloc_pool_size = 2560
@@ -963,7 +1005,7 @@ assert res_reloc is not None and res_reloc.overlay is not None
 
 added_addrs = {t.id: t.address for t in res_reloc.overlay.added_tables}
 expected_reloc_ok = True
-for raw_tbl in shard_7mfk["tables"]:
+for raw_tbl in shared_tables:
     if raw_tbl["feature_id"] not in ("map_switching", "live_tuning"):
         continue
     tid = str(raw_tbl["id"])
@@ -971,6 +1013,12 @@ for raw_tbl in shard_7mfk["tables"]:
     if added_addrs.get(tid) != reloc_secs[sec_id][0] + int(raw_tbl["offset"]):
         expected_reloc_ok = False
         break
+if expected_reloc_ok:
+    for slot in ov_7mfk["map_slots"]:
+        tid, sec_id, off = str(slot[0]), str(slot[3]), int(slot[4])
+        if added_addrs.get(tid) != reloc_secs[sec_id][0] + off:
+            expected_reloc_ok = False
+            break
 
 lt_pm = dict(res_reloc.overlay.live_tuning.protocol_meta) if res_reloc.overlay.live_tuning else {}
 reloc_allowed_windows = (
@@ -1042,6 +1090,11 @@ print(
             "reloc_ms_details": reloc_ms_details,
             "can_match_kind": res_can.match_kind,
             "can_has_overlay": res_can.overlay is not None,
+            "can_table_addrs": (
+                {t.id: int(t.address) for t in res_can.overlay.added_tables}
+                if res_can.overlay is not None
+                else {}
+            ),
             "can_patch_format": res_can.details.get("patch_format"),
             "can_vqbh_features": list(
                 (res_can.details.get("vq_build_header") or {}).get("features") or ()
@@ -1102,7 +1155,11 @@ def test_vq_vqbh_v2_relocated_overlay_can_only_and_corrupt_fail_closed(
     assert probe["reloc_ms_details"].get("mspe") is True
 
     assert probe["can_match_kind"] == "patched"
-    assert probe["can_has_overlay"] is False
+    assert probe["can_has_overlay"] is True
+    assert probe["can_table_addrs"] == {
+        "patch:can_telemetry:enabled": 0x0F4803,
+        "patch:can_telemetry:tick_divisor": 0x0F4806,
+    }
     assert probe["can_patch_format"] == "vq_build_header"
     assert probe["can_vqbh_features"] == ["can_telemetry"]
     assert probe["can_default_match_kind"] == "known_stock"

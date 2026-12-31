@@ -13,14 +13,14 @@
       "dpr": 1.0,
       "file": "channels_dock_open.png",
       "height": 900,
-      "sha256": "9189ebf0341619600492bb05d75607c5ed7c806b62b6651dea8f1f783dcf8da8",
+      "sha256": "8cbd3a677b15f3763a0c86bcce0a2fd826962eec297324cfeaad0a37b048676c",
       "width": 1440
     },
     "docks_pinned_both": {
       "dpr": 1.0,
       "file": "docks_pinned_both.png",
       "height": 900,
-      "sha256": "fcab6d16804f712af144a4a36f5742fe6c9ef7acfca45338e70a72d5ebadf574",
+      "sha256": "470c57b359ab8d063624c60fd7adf3a1c0eecc9fd27a3230bb69a321b5be7388",
       "width": 1440
     },
     "empty_tab_state": {
@@ -34,21 +34,21 @@
       "dpr": 1.0,
       "file": "footer_health_expanded.png",
       "height": 900,
-      "sha256": "c3c26851b3684332031b89af868c3be912a8a09f539b9d7b42cc0f2b84000484",
+      "sha256": "ce7240db756107016082d64b9e9c235964cdb8960a51ca3ee2ca2f2381645cde",
       "width": 1440
     },
     "main_replay_stopped": {
       "dpr": 1.0,
       "file": "main_replay_stopped.png",
       "height": 900,
-      "sha256": "e6b322692c651bd989f14da2545d1e0b294264c03b5a77f304cd11d3eb936e63",
+      "sha256": "37e01923b7a9c5782aa5cd271a2cd8b5ac8382653854c3ab2db590504fc46f13",
       "width": 1440
     },
     "narrow_viewport_icon_only": {
       "dpr": 1.0,
       "file": "narrow_viewport_icon_only.png",
       "height": 720,
-      "sha256": "8215775acb62e4549d909e4254974dd0d6053bf76af408400598eff8ad317986",
+      "sha256": "b62b13ceafff9ca8addaaf2d941b3988b2f9535ecbb941bde7e1933534e25a20",
       "width": 1024
     },
     "settings_dialog_appearance": {
@@ -69,14 +69,14 @@
       "dpr": 1.0,
       "file": "widgets_rich_showcase.png",
       "height": 898,
-      "sha256": "e43eddef6fd7fcf8e1f15ef880269772394d4b8a704d55bb400ea8bd3edccaab",
+      "sha256": "31cdca4d24c28ee8698de9a067eb6eb6fe84d5a778474064debb9649a0d541d4",
       "width": 1393
     },
     "workspace_canvas": {
       "dpr": 1.0,
       "file": "workspace_canvas.png",
       "height": 1039,
-      "sha256": "2f65b10326ada76a15eea06157649dff5272e08b9a588845d563b68aa63a988f",
+      "sha256": "d966739fed6d816eac2e27e59f7401943294d9d618fd97c6a297f2d5b1eec43a",
       "width": 1393
     }
   }

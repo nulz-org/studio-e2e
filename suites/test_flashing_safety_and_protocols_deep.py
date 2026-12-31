@@ -1044,7 +1044,7 @@ print(json.dumps({{
 
         sc = data["scan_states"]
         assert sc["is_scan_all"] is True
-        assert sc["read"] is True and sc["freeze"] is False and sc["clear"] is False
+        assert sc["read"] is True and sc["freeze"] is False and sc["clear"] is True
 
         assert data["sub16_bad_valid"] is False
         assert data["sub16_fixed_valid"] is True

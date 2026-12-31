@@ -1257,3 +1257,235 @@ def test_vq_tcm_mpc555_flash_state_machine_write_recovery_and_reboot(
     assert probe["reboot"]["ecu_modified"] is False
     assert probe["reboot"]["in_bootloader"] is False
     assert "SID 0x11 0x01" in probe["reboot"]["detail"]
+
+
+_TCM_KLINE_TIMEOUT_FLOOR_AND_3E_PROBE_SCRIPT = r"""
+import importlib, json, sys, time
+from pathlib import Path
+
+from nulz.plugins.builtins import create_plugin_host
+from nulz.plugins.host_discovery import load_dir_plugin
+from nulz_studio_sdk import TransportConfig
+from lab.virtual_ecu.client import VirtualEcuControlClient
+
+vq_dir = Path(sys.argv[1])
+ecu_pack_dir = Path(sys.argv[2])
+addr = sys.argv[3]
+
+host = create_plugin_host(
+    include_dbc=False,
+    include_flashers=False,
+    include_subaru=False,
+    include_entry_points=False,
+)
+assert load_dir_plugin(host, vq_dir, disabled=frozenset()).state == "loaded"
+assert (
+    load_dir_plugin(
+        host,
+        ecu_pack_dir,
+        disabled=frozenset(),
+        enabled=frozenset({"nulz.e2e.ecu_pack"}),
+    ).state
+    == "loaded"
+)
+
+kline_prov = host.transports.get("e2e-virtual-kline")
+tcm_proto = host.protocols.get("nissan-tcm-kline")
+assert kline_prov is not None and tcm_proto is not None
+
+tcm_mod = importlib.import_module(type(tcm_proto).__module__)
+kwp_mod = importlib.import_module(f"{tcm_mod.__package__}.kwp2000_kline")
+KwpKlineTimeoutError = kwp_mod.KwpKlineTimeoutError
+kline_wire_timeout_floor = kwp_mod.kline_wire_timeout_floor
+
+
+class _DelayedKlineConn:
+    def __init__(self, inner):
+        self._inner = inner
+        self.delay_s = 0.0
+        self._ready_at = 0.0
+        self.delayed_slices = 0
+        self.config = inner.config
+
+    @property
+    def is_open(self):
+        return self._inner.is_open
+
+    def open(self):
+        return self._inner.open()
+
+    def close(self):
+        return self._inner.close()
+
+    def write_bytes(self, data, *, strip_echo=True):
+        self._ready_at = (time.monotonic() + self.delay_s) if self.delay_s > 0.0 else 0.0
+        return self._inner.write_bytes(data, strip_echo=strip_echo)
+
+    def read_bytes(self, size, timeout_s=0.2):
+        now = time.monotonic()
+        if self._ready_at > now:
+            req_t = max(0.0, float(timeout_s))
+            wait_s = min(req_t, self._ready_at - now)
+            time.sleep(wait_s)
+            self.delayed_slices += 1
+            if time.monotonic() < self._ready_at:
+                return b""
+            rem = max(0.05, req_t - wait_s)
+            return self._inner.read_bytes(size, timeout_s=rem)
+        return self._inner.read_bytes(size, timeout_s=timeout_s)
+
+    def flush(self):
+        return self._inner.flush()
+
+    def fast_init(self, request=None):
+        return self._inner.fast_init(request=request)
+
+    def set_baudrate(self, baudrate):
+        return self._inner.set_baudrate(baudrate)
+
+
+kline_cfg = TransportConfig(
+    provider_id="e2e-virtual-kline",
+    interface="kline",
+    channel=addr,
+    bitrate=10400,
+    listen_only=False,
+)
+
+with VirtualEcuControlClient.from_addr(addr) as ctrl, kline_prov.open(kline_cfg) as raw_conn:
+    spy = _DelayedKlineConn(raw_conn)
+
+    # 1. Cold poll_once(timeout_s=0.35) with 0.45s wire delay: fails if floor < 0.45s.
+    ctrl.command(
+        "set_tcm_kline_state",
+        clear_logs=True,
+        hw_id="JK04C",
+        cal_id="RX2339",
+        allow_0xac=True,
+        allow_0x2c=True,
+        drop_0xac=False,
+        allow_0x3e=True,
+        dids={"0x1101": "4B", "0x1107": "28"},
+    )
+    sess = tcm_proto.create_session(spy, fast_poll_mode="auto", timeout_s=1.2)
+    sess.open()
+    try:
+        sess.select_parameters(("tcm:vss_at", "tcm:engine_speed"))
+        spy.delay_s = 0.45
+        t_cold = time.monotonic()
+        sample_cold = sess.poll_once(timeout_s=0.35)
+        cold_elapsed_s = time.monotonic() - t_cold
+        spy.delay_s = 0.0
+        cold_pdus = list(ctrl.get_stats()["tcm_kline_pdu_log"])
+        cold_delayed_slices = spy.delayed_slices
+        wire_floor_2b = kline_wire_timeout_floor(2, baudrate=10400)
+
+        # 2. Drop 0xAC/0x21 monitor while SID 0x3E stays live -> probes 3E, skips 0x81, falls back.
+        ctrl.command(
+            "set_tcm_kline_state",
+            clear_logs=True,
+            drop_0xac=True,
+            allow_0x3e=True,
+        )
+        sample_fb = sess.poll_once(timeout_s=0.35)
+        fb_pdus = list(ctrl.get_stats()["tcm_kline_pdu_log"])
+    finally:
+        sess.close()
+
+    # 3. Drop both 0xAC and SID 0x3E (dead link) -> raises KwpKlineTimeoutError & invalidates,
+    #    then recovers cleanly with fresh 0x81 once link returns.
+    ctrl.command(
+        "set_tcm_kline_state",
+        clear_logs=True,
+        drop_0xac=True,
+        allow_0x3e=False,
+    )
+    sess_dead = tcm_proto.create_session(spy, fast_poll_mode="auto", timeout_s=0.8)
+    sess_dead.open()
+    dead_timed_out = False
+    try:
+        sess_dead.select_parameters(("tcm:vss_at", "tcm:engine_speed"))
+        try:
+            sess_dead.poll_once(timeout_s=0.35)
+        except KwpKlineTimeoutError:
+            dead_timed_out = True
+        dead_pdus = list(ctrl.get_stats()["tcm_kline_pdu_log"])
+
+        ctrl.command(
+            "set_tcm_kline_state",
+            clear_logs=True,
+            drop_0xac=False,
+            allow_0x3e=True,
+        )
+        sample_rec = sess_dead.poll_once(timeout_s=0.35)
+        rec_pdus = list(ctrl.get_stats()["tcm_kline_pdu_log"])
+    finally:
+        sess_dead.close()
+
+print(
+    "__NULZ_VQ_E2E_JSON__:"
+    + json.dumps(
+        {
+            "cold_values": dict(sample_cold.values),
+            "cold_pdus": cold_pdus,
+            "cold_elapsed_s": cold_elapsed_s,
+            "cold_delayed_slices": cold_delayed_slices,
+            "wire_floor_2b": wire_floor_2b,
+            "fb_values": dict(sample_fb.values),
+            "fb_pdus": fb_pdus,
+            "dead_timed_out": dead_timed_out,
+            "dead_pdus": dead_pdus,
+            "rec_values": dict(sample_rec.values),
+            "rec_pdus": rec_pdus,
+        }
+    )
+)
+"""
+
+
+def test_vq_tcm_kline_poll_timeout_floor_and_sid3e_liveness_probe(
+    studio_dir: Path,
+    studio_python: Path,
+    studio_bin: Path | None,
+    vq_plugin_dir: Path,
+) -> None:
+    """Verify nissan-tcm-kline KWP2000 timeout floor and SID 0x3E liveness fallback/invalidation."""
+    if studio_bin is not None:
+        reason = "Direct nissan-tcm-kline KWP2000 timeout-floor probe requires studio_python"
+        pytest.skip(reason)  # ty: ignore[invalid-argument-type, too-many-positional-arguments]
+
+    server = VirtualHitachiServer(host="127.0.0.1", port=0, broadcast_hz=0.0, cal_id="JK08A")
+    server.start()
+    try:
+        probe = _run_studio_python_json(
+            studio_dir,
+            studio_python,
+            _TCM_KLINE_TIMEOUT_FLOOR_AND_3E_PROBE_SCRIPT,
+            [
+                str(vq_plugin_dir / _VQ_PLUGIN_ID),
+                str(_ECU_PACK_PLUGIN_DIR),
+                f"{server.host}:{server.port}",
+            ],
+            timeout=90.0,
+        )
+    finally:
+        server.stop()
+
+    assert probe["cold_values"]["tcm:vss_at"] == pytest.approx(75.0, abs=0.5)
+    assert probe["cold_values"]["tcm:engine_speed"] == pytest.approx(1280.0, abs=1.0)
+    assert probe["cold_pdus"][0] == "81"
+    assert probe["wire_floor_2b"] >= 0.70
+    assert probe["cold_delayed_slices"] >= 2 and probe["cold_elapsed_s"] >= 0.45
+
+    # Responsive link on 0xAC/0x21 timeout: probes SID 0x3E, skips 0x81, falls back to 2C/22.
+    assert "3E" in probe["fb_pdus"], probe["fb_pdus"]
+    assert "81" not in probe["fb_pdus"], probe["fb_pdus"]
+    assert any(pdu.startswith(("2C", "22")) for pdu in probe["fb_pdus"]), probe["fb_pdus"]
+    assert probe["fb_values"]["tcm:vss_at"] == pytest.approx(75.0, abs=0.5)
+    assert probe["fb_values"]["tcm:engine_speed"] == pytest.approx(1280.0, abs=1.0)
+
+    # Dead link (both 0xAC and 0x3E silent): raises KwpKlineTimeoutError and re-inits on recovery.
+    assert probe["dead_timed_out"] is True
+    assert "3E" in probe["dead_pdus"], probe["dead_pdus"]
+    assert probe["rec_pdus"][0] == "81", probe["rec_pdus"]
+    assert probe["rec_values"]["tcm:vss_at"] == pytest.approx(75.0, abs=0.5)

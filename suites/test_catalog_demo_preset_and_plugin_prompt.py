@@ -841,3 +841,330 @@ def test_plugin_activation_one_shot_preset_prompt_decline_no_reprompt_and_accept
     finally:
         if session2.process.poll() is None:
             _dismiss_active_modal_if_any(session2)
+
+
+def test_auto_demo_source_clean_boot_persistence_and_table_bars_polish(
+    studio_launcher: Callable[..., StudioSession],
+    studio_dir: Path,
+    studio_python: Path,
+    studio_bin: Path | None,
+    tmp_path: Path,
+) -> None:
+    """Verify auto demo_source resolution, clean-boot Demo Preset persistence, and table/bars UI."""
+    plugin_root = _write_catalog_pack_plugin(tmp_path / "auto_demo_plugins")
+    case_dir = tmp_path / "case_clean_boot_auto"
+    session1 = studio_launcher(
+        case_dir=case_dir,
+        demo=True,
+        extra_plugin_dirs=(plugin_root,),
+        extra_enabled_plugins=(_PACK_PLUGIN_ID,),
+    )
+    client1 = session1.client
+    mcp1 = session1.mcp_http()
+    mcp1.initialize()
+
+    try:
+        # 1. With plugin demo source installed, clean-boot demo_source="auto" picks "universal".
+        _wait_for_section(
+            mcp1,
+            "connection",
+            lambda c: c.get("mode") == "demo" and c.get("demo_source_id") == "universal",
+            "auto demo_source resolved to universal on clean-boot Demo Preset",
+        )
+        ws = _parse_mcp_json(mcp1.call_tool("get_workspace", {})).get("workspace", {})
+        tabs = ws.get("tabs", ())
+        assert tuple(str(t["name"]) for t in tabs) == _DEMO_TAB_NAMES
+        dynamics_tab = next(t for t in tabs if t["name"] == "Dynamics")
+        dyn_g_bars = next(w for w in dynamics_tab["widgets"] if w["id"] == "dyn-g-bars")
+        assert dyn_g_bars["options"].get("scaleMode") == "per-channel"
+        assert dyn_g_bars["options"].get("orientation") == "horizontal"
+
+        # All 8 fx:* virtuals produce finite numeric values with zero unknown channels.
+        def _virtuals_populated() -> bool:
+            snap = _parse_mcp_json(
+                mcp1.call_tool(
+                    "get_live_snapshot", {"channels": sorted(_DEMO_EXPECTED_VIRTUAL_KEYS)}
+                )
+            )
+            vals = snap.get("values") or {}
+            return all(
+                isinstance(vals.get(k), (int, float)) and not isinstance(vals.get(k), bool)
+                for k in _DEMO_EXPECTED_VIRTUAL_KEYS
+            )
+
+        _wait_until(_virtuals_populated, timeout=10.0, description="all 8 Demo Preset fx:* finite")
+
+        # 2. Clean-boot preserves active_preset_id="demo-preset" across tab switches and Sessions.
+        title_initial = str(client1.get_state().get("window_title") or "")
+        assert title_initial.startswith("Demo Preset")
+        assert "Demo Preset*" not in title_initial
+
+        client1.click_tab({"ui_id": "tabs.qtabbar"}, index=_DEMO_TAB_NAMES.index("Boost & VVT"))
+        client1.wait_for_state(
+            lambda s: s.get("active_tab_id") == "tab-boost-vvt",
+            description="switched to Boost & VVT tab",
+        )
+        boost_tables = client1.query({"class_name": "QTableWidget", "visible_only": True})[
+            "matches"
+        ]
+        assert boost_tables, "Expected visible ChannelTableWidgetCard QTableWidget on Boost & VVT"
+        for tbl in boost_tables:
+            assert int(tbl.get("column_count", 0)) >= 2
+            assert int(tbl.get("viewport_width", 0)) > 0
+            assert sum(int(w) for w in tbl.get("column_widths", ())) <= (
+                int(tbl["viewport_width"]) + 6
+            )
+
+        client1.click_tab({"ui_id": "tabs.qtabbar"}, index=_DEMO_TAB_NAMES.index("Dynamics"))
+        client1.wait_for_state(
+            lambda s: s.get("active_tab_id") == "tab-dynamics",
+            description="switched to Dynamics tab",
+        )
+        title_after_tab = str(client1.get_state().get("window_title") or "")
+        assert title_after_tab.startswith("Demo Preset")
+
+        client1.trigger_action(ui_id="menu.file.presets", async_dispatch=True)
+        client1.wait_for_modal(ui_id="dialog.presets")
+        preset_rows = [
+            client1.select_list_item({"ui_id": "dialog.presets.list"}, row=i, click=False)["text"]
+            for i in range(int(client1.get_widget_info({"ui_id": "dialog.presets.list"})["count"]))
+        ]
+        assert any("\u25cf Demo Preset" in row for row in preset_rows), (
+            f"Expected Demo Preset marked active in Sessions dialog, got {preset_rows!r}"
+        )
+        assert not any("\u25cf Pack Layout" in row for row in preset_rows), (
+            f"Unexpected active marker on Pack Layout: {preset_rows!r}"
+        )
+        client1.dialog_action("reject")
+        client1.wait_for_no_modal()
+
+        assert session1.stop(graceful=True, force=True) == 0
+    finally:
+        if session1.process.poll() is None:
+            _dismiss_active_modal_if_any(session1)
+
+    persisted = json.loads(session1.settings_path.read_text(encoding="utf-8"))
+    assert persisted.get("active_preset_id") == _DEMO_PRESET_ID
+    assert persisted.get("active_preset_name") == "Demo Preset"
+
+    # 3. Cold restart preserves Demo Preset identity and auto->universal resolution,
+    #    while applying plugin preset switches auto to plugin demo source and back cleanly.
+    restart_dir = tmp_path / "case_clean_boot_restart"
+    restart_overrides = json.loads(json.dumps(persisted))
+    restart_overrides["logs_dir"] = str(restart_dir / "logs")
+    if isinstance(restart_overrides.get("agent"), dict):
+        restart_overrides["agent"]["mcp_port"] = 0
+
+    session2 = studio_launcher(
+        case_dir=restart_dir,
+        demo=True,
+        settings_overrides=restart_overrides,
+        extra_plugin_dirs=(plugin_root,),
+        extra_enabled_plugins=(_PACK_PLUGIN_ID,),
+    )
+    client2 = session2.client
+    mcp2 = session2.mcp_http()
+    mcp2.initialize()
+    try:
+        assert str(client2.get_state().get("window_title") or "").startswith("Demo Preset")
+        _wait_for_section(
+            mcp2,
+            "connection",
+            lambda c: c.get("mode") == "demo" and c.get("demo_source_id") == "universal",
+            "auto demo_source stays universal after cold restart on Demo Preset",
+        )
+
+        # Switching to plugin preset resolves auto demo_source to plugin's demo source.
+        _parse_mcp_json(
+            mcp2.call_tool("manage_presets", {"action": "apply", "preset_id": _PACK_PRESET_ID})
+        )
+        _wait_for_section(
+            mcp2,
+            "connection",
+            lambda c: c.get("mode") == "demo" and c.get("demo_source_id") == _PACK_DEMO_SOURCE_ID,
+            "auto demo_source resolves to plugin demo source on plugin preset",
+        )
+
+        # Switching back to demo-preset restores universal demo source.
+        _parse_mcp_json(
+            mcp2.call_tool("manage_presets", {"action": "apply", "preset_id": _DEMO_PRESET_ID})
+        )
+        _wait_for_section(
+            mcp2,
+            "connection",
+            lambda c: c.get("mode") == "demo" and c.get("demo_source_id") == "universal",
+            "auto demo_source returns to universal on Demo Preset",
+        )
+    finally:
+        if session2.process.poll() is None:
+            _dismiss_active_modal_if_any(session2)
+
+    # 4. Direct widget layout invariants for ChannelTableWidgetCard & CombinedBarsWidgetCard.
+    if studio_bin is None:
+        import os
+        import subprocess
+
+        probe_script = r"""
+import json, os
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+from PySide6.QtWidgets import QApplication
+from nulz.channels import ChannelCatalog, ChannelSpec
+from nulz.controller import DashboardController
+from nulz.plugins.builtins import create_plugin_host
+from nulz.qt_ui.grid import WidgetRenderContext
+from nulz.qt_ui.theme import DARK_THEME
+from nulz.qt_ui.widgets.bars import CombinedBarsWidgetCard
+from nulz.qt_ui.widgets.channel_table import ChannelTableWidgetCard
+from nulz.qt_ui.widgets.channel_table_delegate import _clean_paired_label
+from nulz.workspace import WidgetSpec
+
+app = QApplication.instance() or QApplication([])
+ctrl = DashboardController(plugin_host=create_plugin_host(include_entry_points=False))
+
+# Paired label stripping of trailing " 0" / " 1" and "(Bank 1)" / "B1".
+cleaned = {
+    "zero": _clean_paired_label("O2 Sensor 0", "o2"),
+    "one": _clean_paired_label("Knock Sensor 1", "knock"),
+    "bank1": _clean_paired_label("AFR (Bank 1)", "afr"),
+}
+
+cat = ChannelCatalog(
+    (
+        ChannelSpec(
+            key="mode_str", label="Status", unit="", group="Engine", digits=0, numeric=False
+        ),
+        ChannelSpec(key="lat_g", label="Lat G", unit="g", group="Dynamics", digits=2),
+        ChannelSpec(key="slip_pct", label="Slip", unit="%", group="Dynamics", digits=1),
+        ChannelSpec(key="vac_kpa", label="Vacuum", unit="kPa", group="Engine", digits=1),
+    )
+)
+ctx = WidgetRenderContext(
+    controller=ctrl,
+    catalog=cat,
+    theme=DARK_THEME,
+    colors={},
+    replay_active=False,
+)
+
+# ChannelTableWidgetCard expands Value column dynamically for long status strings
+# and recovers cleanly when resized from narrow to wide.
+tbl_spec = WidgetSpec(
+    id="e2e-tbl",
+    type="table",
+    title="Status Table",
+    ids=("mode_str",),
+    x=0,
+    y=0,
+    w=8,
+    h=6,
+    options={"showHeader": True},
+)
+ctrl.model.set_value("mode_str", "OK")
+short_card = ChannelTableWidgetCard(tbl_spec)
+short_card.resize(460, 180)
+short_card.show()
+app.processEvents()
+short_card.refresh(ctx)
+app.processEvents()
+short_val_w = short_card.table.columnWidth(1)
+short_card.close()
+
+ctrl.model.set_value("mode_str", "CLOSED_LOOP_ACTIVE_READY")
+tbl_card = ChannelTableWidgetCard(tbl_spec)
+tbl_card.resize(130, 180)
+tbl_card.show()
+app.processEvents()
+tbl_card.refresh(ctx)
+tbl_card.resize(460, 180)
+app.processEvents()
+long_val_w = tbl_card.table.columnWidth(1)
+tbl_vp_w = tbl_card.table.viewport().width()
+tbl_sum_w = sum(tbl_card.table.columnWidth(c) for c in range(tbl_card.table.columnCount()))
+tbl_card.close()
+
+# CombinedBarsWidgetCard: mixed-unit Per-ch omits misleading unit suffix, uniform preserves it,
+# and small negative vacuum / G delta respects unit-aware min spans.
+ctrl.model.set_value("lat_g", -0.15)
+ctrl.model.set_value("slip_pct", -1.2)
+ctrl.model.set_value("vac_kpa", -12.0)
+
+mixed_spec = WidgetSpec(
+    id="e2e-bars-mix",
+    type="bars",
+    title="Mixed",
+    ids=("lat_g", "slip_pct"),
+    x=0,
+    y=0,
+    w=10,
+    h=5,
+    options={"orientation": "horizontal", "scaleMode": "per-channel"},
+)
+mixed_card = CombinedBarsWidgetCard(mixed_spec)
+mixed_card.resize(460, 180)
+mixed_card.refresh(ctx)
+mixed_label = mixed_card._canvas._format_scale_label((-1.2, 0.0))
+g_bounds = mixed_card._canvas._per_channel_bounds(mixed_card._canvas._items[0])
+slip_bounds = mixed_card._canvas._per_channel_bounds(mixed_card._canvas._items[1])
+mixed_card.close()
+
+uni_spec = WidgetSpec(
+    id="e2e-bars-uni",
+    type="bars",
+    title="Uniform",
+    ids=("vac_kpa",),
+    x=0,
+    y=0,
+    w=10,
+    h=5,
+    options={"orientation": "horizontal", "scaleMode": "per-channel"},
+)
+uni_card = CombinedBarsWidgetCard(uni_spec)
+uni_card.resize(460, 180)
+uni_card.refresh(ctx)
+uni_label = uni_card._canvas._format_scale_label((-12.0, 0.0))
+vac_bounds = uni_card._canvas._per_channel_bounds(uni_card._canvas._items[0])
+uni_card.close()
+
+print(
+    json.dumps(
+        {
+            "cleaned": cleaned,
+            "short_val_w": short_val_w,
+            "long_val_w": long_val_w,
+            "tbl_vp_w": tbl_vp_w,
+            "tbl_sum_w": tbl_sum_w,
+            "mixed_label": mixed_label,
+            "uni_label": uni_label,
+            "g_bounds": list(g_bounds),
+            "slip_bounds": list(slip_bounds),
+            "vac_bounds": list(vac_bounds),
+        }
+    )
+)
+"""
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("NULZ_")}
+        existing_py = env.get("PYTHONPATH", "")
+        py_parts = [p for p in existing_py.split(os.pathsep) if p] if existing_py else []
+        env["PYTHONPATH"] = os.pathsep.join([str(studio_dir), str(REPO_ROOT), *py_parts])
+        env["QT_QPA_PLATFORM"] = "offscreen"
+        env["PYTHONUTF8"] = "1"
+        proc = subprocess.run(
+            [str(studio_python), "-c", probe_script],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+        data = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert data["cleaned"] == {"zero": "O2 Sensor", "one": "Knock Sensor", "bank1": "AFR"}
+        assert data["long_val_w"] > data["short_val_w"] + 40
+        assert data["tbl_sum_w"] <= data["tbl_vp_w"] + 4
+        assert data["mixed_label"] == "Per-ch"
+        assert data["uni_label"] == "Per-ch kPa"
+        assert data["g_bounds"] == [-1.0, 1.0]
+        assert data["slip_bounds"] == [-10.0, 10.0]
+        assert data["vac_bounds"] == [-100.0, 100.0]

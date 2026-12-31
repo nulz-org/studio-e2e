@@ -22,12 +22,13 @@ def test_bridge_qt_identity_survives_temporary_shiboken_wrapper_gc(
 import gc
 import json
 import os
+from typing import Any
 from unittest.mock import patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import shiboken6
-from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -219,6 +220,87 @@ def _verify_popup_chain_close(app: QApplication) -> dict[str, bool]:
     return {"popup_chain_closed": True}
 
 
+def _verify_combo_and_table_metadata(app: QApplication) -> dict[str, Any]:
+    from PySide6.QtGui import QColor, QIcon, QPixmap
+    from PySide6.QtWidgets import QComboBox, QTableWidget, QTableWidgetItem
+    from nulz_e2e_bridge._actions_items import handle_select_list_item
+    from nulz_e2e_bridge.locators import widget_info
+
+    win = QMainWindow()
+    combo = QComboBox(win)
+    combo.setProperty("ui_id", "test.combo")
+    pm = QPixmap(10, 10)
+    pm.fill(QColor("#00aaff"))
+    combo.addItem("Session A", "sess-a")
+    combo.addItem(QIcon(pm), "Session B · Running", "sess-b")
+    combo.setItemData(1, "Session B - Running in background", Qt.ItemDataRole.ToolTipRole)
+    combo.setCurrentIndex(0)
+
+    table = QTableWidget(2, 2, win)
+    table.setProperty("ui_id", "test.table")
+    table.setHorizontalHeaderLabels(["Module", "Status"])
+    item0 = QTableWidgetItem("ECM")
+    item0.setFlags(
+        Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable
+    )
+    item0.setCheckState(Qt.CheckState.Checked)
+    item1 = QTableWidgetItem("BCM")
+    item1.setFlags(
+        Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable
+    )
+    item1.setCheckState(Qt.CheckState.Unchecked)
+    table.setItem(0, 0, item0)
+    table.setItem(0, 1, QTableWidgetItem("2 DTC(s)"))
+    table.setItem(1, 0, item1)
+    table.setItem(1, 1, QTableWidgetItem("No DTCs"))
+    table.resize(320, 140)
+    win.show()
+    app.processEvents()
+
+    def _toggle_row_check(row_idx: int, _col_idx: int) -> None:
+        cell = table.item(row_idx, 0)
+        if cell is not None:
+            next_cs = (
+                Qt.CheckState.Unchecked
+                if cell.checkState() == Qt.CheckState.Checked
+                else Qt.CheckState.Checked
+            )
+            cell.setCheckState(next_cs)
+
+    table.cellDoubleClicked.connect(_toggle_row_check)
+
+    cinfo = widget_info(combo)
+    tinfo = widget_info(table)
+    r0 = handle_select_list_item(
+        win, {"locator": {"ui_id": "test.table"}, "row": 0, "column": 0, "click": False}
+    )
+    r1 = handle_select_list_item(
+        win, {"locator": {"ui_id": "test.table"}, "row": 1, "column": 0, "click": False}
+    )
+    r0_c1 = handle_select_list_item(
+        win, {"locator": {"ui_id": "test.table"}, "row": 0, "column": 1, "click": False}
+    )
+    r1_toggled = handle_select_list_item(
+        win,
+        {"locator": {"ui_id": "test.table"}, "row": 1, "column": 0, "double_click": True},
+    )
+    win.close()
+    assert not isinstance(r0, dict) or r0["check_state"] == "checked"
+    return {
+        "combo_items": cinfo["items"],
+        "table_col_count": tinfo["column_count"],
+        "table_col_headers": tinfo["column_headers"],
+        "table_col_widths_len": len(tinfo["column_widths"]),
+        "table_vp_w_positive": tinfo["viewport_width"] > 0,
+        "row0_check": r0["check_state"] if isinstance(r0, dict) else None,
+        "row1_check": r1["check_state"] if isinstance(r1, dict) else None,
+        "row0_col1_check": r0_c1["check_state"] if isinstance(r0_c1, dict) else None,
+        "row1_after_dblclick_check": (
+            r1_toggled["check_state"] if isinstance(r1_toggled, dict) else None
+        ),
+    }
+
+
 def main() -> None:
     app = QApplication.instance() or QApplication([])
     res = {
@@ -227,6 +309,7 @@ def main() -> None:
         **_verify_destroyed_qt_objects(app),
         **_verify_tree_item_visibility(),
         **_verify_popup_chain_close(app),
+        **_verify_combo_and_table_metadata(app),
     }
     print(json.dumps(res))
 
@@ -260,4 +343,22 @@ if __name__ == "__main__":
         "destroyed_qt_objects_safe": True,
         "hidden_ancestor_detected": True,
         "popup_chain_closed": True,
+        "combo_items": [
+            {"index": 0, "text": "Session A", "tooltip": "", "has_icon": False, "data": "sess-a"},
+            {
+                "index": 1,
+                "text": "Session B · Running",
+                "tooltip": "Session B - Running in background",
+                "has_icon": True,
+                "data": "sess-b",
+            },
+        ],
+        "table_col_count": 2,
+        "table_col_headers": ["Module", "Status"],
+        "table_col_widths_len": 2,
+        "table_vp_w_positive": True,
+        "row0_check": "checked",
+        "row1_check": "unchecked",
+        "row0_col1_check": None,
+        "row1_after_dblclick_check": "checked",
     }

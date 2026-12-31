@@ -41,8 +41,8 @@ _ECU_PACK_ID = "nulz.e2e.ecu_pack"
 _VQ_PLUGIN_ID = "nulz.vq"
 _VQ_PRESET_ID = "vq-default-preset"
 
-# VirtualHitachiVqCore emits 31 CAN frames per tick (9 VQ v3 + 22 stock Nissan IDs).
-# 75 Hz * 31 frames/tick = 2,325 CAN frames/s.
+# VirtualHitachiVqCore emits 32 CAN frames per tick (9 VQ v3 + 23 stock Nissan IDs).
+# 75 Hz * 32 frames/tick = 2,400 CAN frames/s.
 _VQ_BROADCAST_HZ = 75.0
 _MIN_VQ_FRAME_HZ = 1200.0
 _WARMUP_STABILIZE_S = 1.5
@@ -347,7 +347,7 @@ def test_perf_vq_high_rate_can_and_mlg_schema(
             perf_recorder.record(
                 scenario_id="vq.can_v3_stream_mlg",
                 suite="vq",
-                title="VQ CAN v3 high-rate stream (2,325 fps) and MLG field/rate bounds",
+                title="VQ CAN v3 high-rate stream (2,400 fps) and MLG field/rate bounds",
                 duration_s=duration_s,
                 metrics={
                     "telemetry_frame_hz": round(frame_hz, 2),

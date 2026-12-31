@@ -26,12 +26,12 @@ def test_virtual_hitachi_stream_control_6ff_and_6f8_status_bits() -> None:
     assert VQ_TELEMETRY_BASE_CAN_ID + 8 in frames0
     assert frames0[VQ_TELEMETRY_BASE_CAN_ID + 8][3] == 0x00
 
-    # Stop stream via 0x6FF -> 0x6F0..0x6F8 suppressed while 22 stock CAN frames remain.
+    # Stop stream via 0x6FF -> 0x6F0..0x6F8 suppressed while 23 stock CAN frames remain.
     core.handle_can_frame(VQ_CTRL_TX_CAN_ID, _STREAM_STOP)
     frames_off = dict(core.broadcast_frames())
     assert VQ_TELEMETRY_BASE_CAN_ID not in frames_off
     assert VQ_TELEMETRY_BASE_CAN_ID + 8 not in frames_off
-    assert 0x180 in frames_off and 0x551 in frames_off
+    assert 0x180 in frames_off and 0x551 in frames_off and 0x5C5 in frames_off
 
     # Bad CRC increments cmd_status error counter and does not re-enable stream.
     core.handle_can_frame(VQ_CTRL_TX_CAN_ID, bytes.fromhex("0100000000000000"))
@@ -139,3 +139,51 @@ def test_virtual_hitachi_6f5_encodes_exhaust_cvtc_state() -> None:
     )
     patched_frames = dict(core.broadcast_frames())
     assert patched_frames[VQ_TELEMETRY_BASE_CAN_ID + 5][5:8] == bytes((153, 152, 147))
+
+
+def test_virtual_hitachi_0x5c5_0x1a5_wheel_polarity_and_module_clear_policy() -> None:
+    import struct
+
+    from plugin_suites.vq.virtual_hitachi_ecu import VQ_STOCK_CAN_IDS
+
+    core = VirtualHitachiVqCore(cal_id="JK08A")
+    core.handle_control(
+        "set_vq_state",
+        {
+            "awd_clutch_cmd_raw": 0x1C,
+            "parking_brake": True,
+            "odometer_km": 135790,
+            "wheel_speed_fl_kmh": 82.0,
+            "wheel_speed_fr_kmh": 80.0,
+            "wheel_speed_rl_kmh": 83.0,
+            "wheel_speed_rr_kmh": 81.0,
+        },
+    )
+    frames = dict(core.emit_stock_can_frames())
+    assert set(frames) == set(VQ_STOCK_CAN_IDS) and len(frames) == 23
+    assert frames[0x1A5][2] == 0x1C
+    assert frames[0x5C5][0] == 0x44
+    assert int.from_bytes(frames[0x5C5][1:4], "big") == 135790
+
+    # Right-before-left ordering at 0.00512 km/h/LSB.
+    fr_raw, fl_raw = struct.unpack_from(">HH", frames[0x284], 0)
+    rr_raw, rl_raw = struct.unpack_from(">HH", frames[0x285], 0)
+    assert fr_raw == round(80.0 / 0.00512) and fl_raw == round(82.0 / 0.00512)
+    assert rr_raw == round(81.0 / 0.00512) and rl_raw == round(83.0 / 0.00512)
+
+    # Module clear rejection policy + PDU log for BCM/IPDM fallback verification.
+    core.handle_control(
+        "set_module_dtcs",
+        {
+            "module": "bcm",
+            "dtcs": [(0xB260, 0x60)],
+            "clear_reject_pdus": {"14FF00": 0x12},
+            "clear_logs": True,
+        },
+    )
+    bcm = core.modules["bcm"]
+    assert bcm.handle_pdu(b"\x14\xff\x00", lambda: None) == b"\x7f\x14\x12"
+    assert len(bcm.dtcs) == 1
+    assert bcm.handle_pdu(b"\x14\xff\xff", lambda: None) == b"\x54\xff\xff"
+    assert bcm.dtcs == []
+    assert core.snapshot()["module_clear_pdu_logs"]["bcm"] == ["14FF00", "14FFFF"]

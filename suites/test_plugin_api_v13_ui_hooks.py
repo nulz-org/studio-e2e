@@ -705,6 +705,7 @@ def test_ui_plugin_context_can_rx_live_only_audio_cue_and_lifecycle(
         session = studio_launcher(
             case_dir=case_dir,
             demo=True,
+            extra_args=("--demo-source", "e2e.ui_hooks_demo"),
             extra_plugin_dirs=(_LAB_PLUGINS_DIR,),
             extra_enabled_plugins=(_ECU_PACK_ID,),
             extra_env={
