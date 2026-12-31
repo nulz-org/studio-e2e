@@ -46,6 +46,8 @@ _TAG_CALVAR = b"OVLCALVR"
 _TAG_SUPERSEDED = b"OVLSUPER"
 _TAG_PATCH_A = b"OVLPAT_A"
 _TAG_PATCH_B = b"OVLPAT_B"
+_TAG_PATCH_ALIGNED = b"OVLPAT_S"
+_COMPARE_FALLBACK_SYMBOL = "\u21b3"
 
 _FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
 _ZIP_PLUGIN_ID = "e2e.zip.v15.sharded"
@@ -277,8 +279,8 @@ def _build_overlay_fixture_images(tmp_path: Path) -> dict[str, Path]:
     _write_overlay_region(
         patched_a,
         shift=0x00,
-        # Differs from stock_timing at cell (0,0) -> 26 vs 20 (+3.0 deg).
-        slot2_timing=(26, 24, 28, 32, 36, 40, 44, 48),
+        # Differs from stock_timing at (0,0), (0,2), (0,3) -> 3 changed cells (> main_timing 1).
+        slot2_timing=(26, 24, 30, 34, 36, 40, 44, 48),
         # Differs from stock_curve at index 1 -> 250 vs 200 (+5.0%).
         slot2_curve=(100, 250, 300, 400),
         slot2_rev=7200,
@@ -300,13 +302,16 @@ def _build_overlay_fixture_images(tmp_path: Path) -> dict[str, Path]:
         patched_b,
         shift=0x80,
         # Relocated +0x80; differs from patched_a at cell (0,1) and launch_rpm.
-        slot2_timing=(26, 30, 28, 32, 36, 40, 44, 48),
+        slot2_timing=(26, 30, 30, 34, 36, 40, 44, 48),
         slot2_curve=(100, 250, 300, 400),
         slot2_rev=7200,
         launch_rpm=4500,
         launch_curve=(150, 250, 350, 450),
         launch_switch=0x00,
     )
+
+    patched_aligned = bytearray(patched_a)
+    patched_aligned[_TAG_ADDR : _TAG_ADDR + len(_TAG_PATCH_ALIGNED)] = _TAG_PATCH_ALIGNED
 
     paths: dict[str, Path] = {}
     for name, payload in (
@@ -316,6 +321,7 @@ def _build_overlay_fixture_images(tmp_path: Path) -> dict[str, Path]:
         ("superseded", superseded),
         ("patched_a", patched_a),
         ("patched_b", patched_b),
+        ("patched_aligned", patched_aligned),
     ):
         p = tmp_path / f"{name}.bin"
         p.write_bytes(bytes(payload))
@@ -859,6 +865,64 @@ def test_rom_overlay_resolution_live_gating_and_mcp_compare_matrix(
         assert "main_timing" in s_vs_p_ids
         assert s_vs_p_ids["main_timing"]["compare_table_name"] == "Map 1 - Main Timing"
 
+        # Same base_xmlid but distinct code_layout_id (e2e_layout_stock vs e2e_layout_patch_a):
+        # cross_rom stays False while address_space_aligned is False, so compare overlay tables
+        # are excluded from coverage attribution (0x0A0..0x0CC stay unmapped).
+        s_vs_p_diff_bytes = _parse_mcp_payload(
+            mcp.call_tool("diff_rom_bytes", {"against": "compare", "unmapped_only": True})
+        )
+        assert s_vs_p_diff_bytes["cross_rom"] is False
+        assert s_vs_p_diff_bytes["address_space_aligned"] is False
+        s_vs_p_unmapped_ranges = [
+            (int(str(r["start"]), 16), int(str(r["end"]), 16)) for r in s_vs_p_diff_bytes["runs"]
+        ]
+        assert any(s <= 0x0A0 and e >= 0x0BA for s, e in s_vs_p_unmapped_ranges), (
+            s_vs_p_unmapped_ranges
+        )
+        assert any(s <= 0x0C0 and e >= 0x0C2 for s, e in s_vs_p_unmapped_ranges), (
+            s_vs_p_unmapped_ranges
+        )
+        assert any(s <= 0x0C4 and e >= 0x0CD for s, e in s_vs_p_unmapped_ranges), (
+            s_vs_p_unmapped_ranges
+        )
+        s_vs_p_all_bytes = _parse_mcp_payload(
+            mcp.call_tool("diff_rom_bytes", {"against": "compare", "unmapped_only": False})
+        )
+        assert s_vs_p_all_bytes["address_space_aligned"] is False
+        s_vs_p_table_ids = {
+            tid for run in s_vs_p_all_bytes["runs"] for tid in (run.get("table_ids") or ())
+        }
+        assert "slot2_main_timing" not in s_vs_p_table_ids
+        assert "launch_rpm" not in s_vs_p_table_ids
+
+        # Aligned reverse compare (Stock A vs Patched Aligned, both e2e_layout_stock):
+        # address_space_aligned is True and compare overlay tables (0x0A0..0x0CC) are mapped
+        # instead of inflating unmapped_changed_bytes.
+        _parse_mcp_payload(
+            mcp.call_tool(
+                "open_rom_session", {"action": "load_compare", "path": str(imgs["patched_aligned"])}
+            )
+        )
+        rev_aligned_unmapped = _parse_mcp_payload(
+            mcp.call_tool("diff_rom_bytes", {"against": "compare", "unmapped_only": True})
+        )
+        assert rev_aligned_unmapped["cross_rom"] is False
+        assert rev_aligned_unmapped["address_space_aligned"] is True
+        rev_unmapped_ranges = [
+            (int(str(r["start"]), 16), int(str(r["end"]), 16)) for r in rev_aligned_unmapped["runs"]
+        ]
+        assert any(s <= 0x1F0 < e for s, e in rev_unmapped_ranges), rev_unmapped_ranges
+        assert not any(s < 0x0D0 and e > 0x0A0 for s, e in rev_unmapped_ranges), rev_unmapped_ranges
+        rev_aligned_all = _parse_mcp_payload(
+            mcp.call_tool("diff_rom_bytes", {"against": "compare", "unmapped_only": False})
+        )
+        assert rev_aligned_all["address_space_aligned"] is True
+        rev_table_ids = {
+            tid for run in rev_aligned_all["runs"] for tid in (run.get("table_ids") or ())
+        }
+        assert "slot2_main_timing" in rev_table_ids
+        assert "launch_rpm" in rev_table_ids
+
         # 5D. Stock A vs Stock B: fast path, no feature differences, no unavailable tables.
         _parse_mcp_payload(
             mcp.call_tool(
@@ -935,7 +999,7 @@ def test_rom_overlay_qt_ui_dialogs_tree_pills_cards_and_copy_workflows(
             expand=True,
         )
         assert fb_tree["text"] == "Map 2 - Main Timing"
-        assert fb_tree["cmp_tag"] == ["\u03941 \u00b7 vs Stock", "fallback"]
+        assert fb_tree["cmp_tag"] == [f"\u03943 {_COMPARE_FALLBACK_SYMBOL}", "fallback"]
         assert "vs Stock base" in str(fb_tree.get("tooltip", ""))
 
         na_tree = client.select_list_item(
@@ -1052,7 +1116,7 @@ def test_rom_overlay_qt_ui_dialogs_tree_pills_cards_and_copy_workflows(
         card_2d_na_id = _find_card_id(client, "Launch Control Ramp")
         params_card_id = _find_card_id(client, "ROM Parameters")
 
-        # Params card immediately renders ParamCmpBadge N/A and vs Stock in Current mode.
+        # Params card immediately renders compact fallback symbol and N/A in Current mode.
         param_badges = client.query(
             {
                 "within": {"ui_id": f"card.{params_card_id}"},
@@ -1063,7 +1127,10 @@ def test_rom_overlay_qt_ui_dialogs_tree_pills_cards_and_copy_workflows(
         ).get("matches", [])
         badge_texts = [str(m.get("text", "")) for m in param_badges]
         assert any(t == "N/A" for t in badge_texts), badge_texts
-        assert any("vs Stock" in t for t in badge_texts), badge_texts
+        fb_cur_badges = [m for m in param_badges if _COMPARE_FALLBACK_SYMBOL in str(m.get("text"))]
+        assert fb_cur_badges, badge_texts
+        assert all("vs Stock" not in str(m.get("text", "")) for m in fb_cur_badges), badge_texts
+        assert any("Stock base" in str(m.get("tooltip", "")) for m in fb_cur_badges), fb_cur_badges
 
         # Switch to Delta view mode via 3D card -> all cards sync to Delta compare badges.
         _select_view_mode_via_btn(client, "rom3d.view_mode_btn", "View: Delta")
@@ -1078,9 +1145,15 @@ def test_rom_overlay_qt_ui_dialogs_tree_pills_cards_and_copy_workflows(
         ).get("matches", [])
         delta_badge_texts = [str(m.get("text", "")) for m in delta_param_badges]
         assert any(t == "N/A" for t in delta_badge_texts), delta_badge_texts
-        assert any(t.startswith("Cur ") and "vs Stock" in t for t in delta_badge_texts), (
-            delta_badge_texts
-        )
+        fb_delta_badges = [
+            m
+            for m in delta_param_badges
+            if str(m.get("text", "")).startswith("Cur ")
+            and str(m.get("text", "")).endswith(f" {_COMPARE_FALLBACK_SYMBOL}")
+        ]
+        assert fb_delta_badges, delta_badge_texts
+        assert all("vs Stock" not in str(m.get("text", "")) for m in fb_delta_badges)
+        assert any("Stock base" in str(m.get("tooltip", "")) for m in fb_delta_badges)
 
         fb_3d_pills = client.query(
             {"within": {"ui_id": f"card.{card_3d_id}"}, "class_name": "QLabel", "text": "DELTA"},
@@ -1096,11 +1169,12 @@ def test_rom_overlay_qt_ui_dialogs_tree_pills_cards_and_copy_workflows(
                     "object_name": "RomCaptionWrap",
                 },
                 "class_name": "QLabel",
-                "text_contains": "vs Stock",
+                "text_contains": _COMPARE_FALLBACK_SYMBOL,
             },
             limit=5,
         ).get("matches", [])
-        assert cap_3d, "Expected 'vs Stock' in 3D RomCaptionWrap caption"
+        assert cap_3d, "Expected compact fallback symbol in 3D RomCaptionWrap caption"
+        assert "vs Stock" not in str(cap_3d[0].get("text", ""))
         assert "Stock base" in str(cap_3d[0].get("tooltip", ""))
 
         fb_2d_pills = client.query(
@@ -1134,6 +1208,54 @@ def test_rom_overlay_qt_ui_dialogs_tree_pills_cards_and_copy_workflows(
             client.get_widget_info({"ui_id": "dialog.rom_diff.summary"}).get("text", "")
         )
 
+        # Default sort orders changed tables by Changed col 3 descending above N/A rows,
+        # with elided single-line Table cells and DIFF_TAG_ROLE fallback pill.
+        diff_tbl_info = client.get_widget_info({"ui_id": "dialog.rom_diff.table"})
+        assert diff_tbl_info["sorting_enabled"] is True
+        assert diff_tbl_info["sort_indicator_shown"] is True
+        assert diff_tbl_info["sort_indicator_section"] == 3
+        assert diff_tbl_info["sort_indicator_order"] == "descending"
+        assert diff_tbl_info["word_wrap"] is False
+        assert diff_tbl_info["text_elide_mode"] == "elide_right"
+
+        diff_row_count = int(diff_tbl_info["count"])
+        assert diff_row_count >= 5
+        row_tids: dict[str, int] = {}
+        row_changed_counts: dict[str, int] = {}
+        ordered_numeric_counts: list[int] = []
+        for r_idx in range(diff_row_count):
+            meta = client.select_list_item(
+                {"ui_id": "dialog.rom_diff.table"}, row=r_idx, column=0, click=False
+            )
+            tid = str(meta["user_data"])
+            row_tids[tid] = r_idx
+            col3_head = (
+                str(
+                    client.select_list_item(
+                        {"ui_id": "dialog.rom_diff.table"}, row=r_idx, column=3, click=False
+                    )["text"]
+                )
+                .split("/", 1)[0]
+                .strip()
+            )
+            if col3_head.isdigit():
+                cnt = int(col3_head)
+                row_changed_counts[tid] = cnt
+                ordered_numeric_counts.append(cnt)
+        assert ordered_numeric_counts == sorted(ordered_numeric_counts, reverse=True)
+        assert row_changed_counts["slot2_main_timing"] == 3
+        assert row_changed_counts["main_timing"] == 1
+        assert row_tids["slot2_main_timing"] < row_tids["main_timing"]
+        assert max(
+            row_tids["main_timing"],
+            row_tids["slot2_main_timing"],
+            row_tids["slot2_rev_limit"],
+        ) < min(row_tids["launch_rpm"], row_tids["launch_curve"], row_tids["launch_switch"])
+        main_row = client.select_list_item(
+            {"ui_id": "dialog.rom_diff.table"}, row=row_tids["main_timing"], column=0, click=False
+        )
+        assert main_row["diff_tag"] is None
+
         # Search "n/a": Launch Control row disables Copy From Compare with reason tooltip.
         client.set_text({"ui_id": "dialog.rom_diff.search"}, "n/a")
         client.process_events(rounds=3)
@@ -1150,8 +1272,8 @@ def test_rom_overlay_qt_ui_dialogs_tree_pills_cards_and_copy_workflows(
         assert copy_btn_na["enabled"] is False
         assert "Launch Control" in str(copy_btn_na.get("tooltip", ""))
 
-        # Search "vs stock" -> fallback rows present with [vs Stock], copy resets slot2_main_timing.
-        client.set_text({"ui_id": "dialog.rom_diff.search"}, "vs stock")
+        # Search "[vs stock]" -> fallback rows keep clean text + DIFF_TAG_ROLE pill; copy works.
+        client.set_text({"ui_id": "dialog.rom_diff.search"}, "[vs stock]")
         client.process_events(rounds=3)
         fb_row = client.select_list_item(
             {"ui_id": "dialog.rom_diff.table"},
@@ -1159,7 +1281,8 @@ def test_rom_overlay_qt_ui_dialogs_tree_pills_cards_and_copy_workflows(
             column=0,
             click=True,
         )
-        assert fb_row["text"] == "Map 2 - Main Timing  [vs Stock]"
+        assert fb_row["text"] == "Map 2 - Main Timing"
+        assert fb_row["diff_tag"] == _COMPARE_FALLBACK_SYMBOL
         assert "Stock base" in str(fb_row.get("tooltip", ""))
         assert (
             client.get_widget_info({"ui_id": "dialog.rom_diff.copy_from_compare_btn"})["enabled"]

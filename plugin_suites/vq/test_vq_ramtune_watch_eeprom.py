@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import shutil
 import struct
 from typing import TYPE_CHECKING, Any
 
@@ -12,6 +14,8 @@ from plugin_suites.vq.test_vq_rom_diagnostics_flash_mcp import (
     _parse_mcp_json,
     _run_studio_python_json,
 )
+from plugin_suites.vq.virtual_hitachi_ecu import VirtualHitachiVqCore
+from plugin_suites.vq.virtual_hitachi_ramtune import VirtualHitachiRamTune
 from plugin_suites.vq.virtual_hitachi_server import VirtualHitachiServer
 from plugin_suites.vq.vq_rom_fixture import (
     SH7059_ROM_SIZE,
@@ -1012,3 +1016,333 @@ def test_vq_1me3b_sh7059_edit_recalc_export_live(
     me3b_cs = verify_vq_rom_checksums(exported, "1ME3B")
     assert me3b_cs.valid is True, f"Exported 1ME3B checksums invalid: {me3b_cs.mismatches!r}"
     assert {d.key for d in me3b_cs.domains} == _ME3B_EXPECTED_CHECKSUM_KEYS
+
+
+_VQBH_LIVE_TUNING_PROBE_SCRIPT = r"""
+import importlib
+import json
+import os
+import struct
+import sys
+import threading
+from pathlib import Path
+
+from nulz.plugins.builtins import create_plugin_host
+from nulz.plugins.host_discovery import load_dir_plugin
+from nulz.rom.engine import RomSession
+from nulz.rom.models import RomDefinition, RomIdDef
+from nulz_studio_sdk import (
+    LiveTuningError,
+    LiveTuningRomMeta,
+    TransportConfig,
+    TransportError,
+)
+
+vq_dir = Path(sys.argv[1])
+ecu_pack_dir = Path(sys.argv[2])
+custom_pack_dir = Path(sys.argv[3])
+addr = sys.argv[4]
+base_rom_path = Path(sys.argv[5])
+
+os.environ["NULZ_VQ_DATA_PACK"] = str(custom_pack_dir)
+
+host = create_plugin_host(
+    include_dbc=False,
+    include_flashers=False,
+    include_subaru=False,
+    include_entry_points=False,
+)
+vq_rec = load_dir_plugin(host, vq_dir, disabled=frozenset())
+ecu_rec = load_dir_plugin(
+    host,
+    ecu_pack_dir,
+    disabled=frozenset(),
+    enabled=frozenset({"nulz.e2e.ecu_pack"}),
+)
+assert vq_rec.state == "loaded", f"nulz.vq failed: {vq_rec.state} {vq_rec.error}"
+assert ecu_rec.state == "loaded", f"ecu pack failed: {ecu_rec.state} {ecu_rec.error}"
+
+lt_prov = host.live_tuning_providers.get("vq.ramtune_v1")
+assert lt_prov is not None, "vq.ramtune_v1 not registered"
+lt_mod = importlib.import_module(type(lt_prov).__module__)
+vqbh = importlib.import_module(f"{lt_mod.__package__}.vq_rom_builder.vqbh")
+
+custom_anchor = 0x0F0000
+reloc_pool_base = 0xFFFF6200
+reloc_pool_size = 2048
+reloc_cfg_addr = 0x0D5400
+expected_fp = 0x4C545632
+
+img = bytearray(base_rom_path.read_bytes())
+img[reloc_cfg_addr : reloc_cfg_addr + 0x80] = b"\x00" * 0x80
+img[reloc_cfg_addr : reloc_cfg_addr + 4] = b"LTCF"
+struct.pack_into(">I", img, reloc_cfg_addr + 0x0C, expected_fp)
+img[reloc_cfg_addr + 0x14 : reloc_cfg_addr + 0x18] = b"LT01"
+
+blob = vqbh.encode_vqbh(
+    vqbh.VqBuildHeader(
+        code_layout_id="7mfk",
+        checksum_layout_id="sh7058_7mfkavn86",
+        features_mask=vqbh.mask_from_features(["live_tuning"]),
+        sections=(vqbh.SectionEntry("LT_CFG", reloc_cfg_addr, 0x80),),
+        lt_pool_ram_base=reloc_pool_base,
+        lt_pool_size=reloc_pool_size,
+        anchor_addr=custom_anchor,
+    )
+)
+img[custom_anchor : custom_anchor + len(blob)] = blob
+
+
+def _make_session(live_tuning_meta: LiveTuningRomMeta, stock_bytes: bytearray) -> RomSession:
+    rom_def = RomDefinition(
+        rom_id=RomIdDef(
+            xmlid="JK08A",
+            internal_id_address=0x8204,
+            internal_id_string="1JK08A00000",
+            file_size=len(stock_bytes),
+        ),
+        checksum_layout=None,
+        tables=(),
+        live_tuning=live_tuning_meta,
+    )
+    return RomSession(rom_def, bytes(stock_bytes))
+
+
+empty_lt_meta = LiveTuningRomMeta(
+    protocol="vq_ramtune_v1",
+    allowed_windows=((0x8200, 0x20000),),
+    protocol_meta={},
+)
+sess_vqbh = _make_session(empty_lt_meta, img)
+
+can_prov = host.transports.get("e2e-virtual-can")
+can_cfg = TransportConfig(
+    provider_id="e2e-virtual-can",
+    interface="virtual-can",
+    channel=addr,
+    bitrate=500000,
+    listen_only=False,
+)
+
+
+def _capture_lt_error(fn):
+    try:
+        fn()
+    except LiveTuningError as exc:
+        return str(exc)
+    return ""
+
+
+class _CanController:
+    def __init__(self, conn) -> None:
+        self._conn = conn
+        self._lock = threading.Lock()
+        self._rx = {}
+        self._lc = []
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._loop, daemon=True)
+        self._t.start()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                frame = self._conn.recv_frame(timeout_s=0.05)
+            except TransportError:
+                break
+            if frame is None:
+                continue
+            with self._lock:
+                cbs = list(self._rx.get(frame.arbitration_id, ()))
+            for cb in cbs:
+                cb(frame.arbitration_id, frame.data)
+
+    def send_can_frame(self, arb_id: int, data: bytes, *, command: str = "") -> bool:
+        del command
+        self._conn.send_frame(arb_id, data)
+        return True
+
+    def add_can_rx_listener(self, arb_id: int, cb) -> None:
+        with self._lock:
+            self._rx.setdefault(int(arb_id), []).append(cb)
+
+    def remove_can_rx_listener(self, cb) -> None:
+        with self._lock:
+            for k in list(self._rx):
+                self._rx[k] = [x for x in self._rx[k] if x != cb]
+
+    def add_bus_lifecycle_listener(self, cb) -> None:
+        with self._lock:
+            if cb not in self._lc:
+                self._lc.append(cb)
+
+    def remove_bus_lifecycle_listener(self, cb) -> None:
+        with self._lock:
+            self._lc = [x for x in self._lc if x != cb]
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._t.join(timeout=2.0)
+
+
+with can_prov.open(can_cfg) as conn:
+    ctrl = _CanController(conn)
+    try:
+        mgr = lt_prov.create_manager(sess_vqbh, ctrl)
+        try:
+            status = mgr.arm()
+            armed_ok = bool(status.armed)
+            armed_fp = str(status.fingerprint_hex)
+            armed_pool_size = int(mgr.pool_size)
+            recovered_allocs = [
+                {
+                    "rom_addr": int(a.rom_addr),
+                    "length": int(a.length),
+                    "pool_off": a.protocol_meta.get("pool_off"),
+                }
+                for a in status.allocations
+            ]
+        finally:
+            mgr.close()
+
+        # Corrupt VQBH CRC fails closed on create_manager.
+        bad_img = bytearray(img)
+        bad_img[custom_anchor + len(blob) - 1] ^= 0xFF
+        corrupt_err = _capture_lt_error(
+            lambda: lt_prov.create_manager(_make_session(empty_lt_meta, bad_img), ctrl)
+        )
+
+        # Missing both protocol_meta and VQBH fails closed on arm() for pool_base/size/config.
+        no_vqbh_img = bytearray(img)
+        no_vqbh_img[custom_anchor : custom_anchor + vqbh.VQBH_SLOT_SIZE] = (
+            b"\xff" * vqbh.VQBH_SLOT_SIZE
+        )
+        mgr_no_base = lt_prov.create_manager(_make_session(empty_lt_meta, no_vqbh_img), ctrl)
+        try:
+            no_base_err = _capture_lt_error(mgr_no_base.arm)
+        finally:
+            mgr_no_base.close()
+
+        mgr_no_size = lt_prov.create_manager(
+            _make_session(empty_lt_meta, no_vqbh_img), ctrl, pool_base=reloc_pool_base
+        )
+        try:
+            no_size_err = _capture_lt_error(mgr_no_size.arm)
+        finally:
+            mgr_no_size.close()
+
+        no_cfg_meta = LiveTuningRomMeta(
+            protocol="vq_ramtune_v1",
+            allowed_windows=((0x8200, 0x20000),),
+            protocol_meta={"pool_base": reloc_pool_base, "pool_size": reloc_pool_size},
+        )
+        mgr_no_cfg = lt_prov.create_manager(_make_session(no_cfg_meta, no_vqbh_img), ctrl)
+        try:
+            no_cfg_err = _capture_lt_error(mgr_no_cfg.arm)
+        finally:
+            mgr_no_cfg.close()
+    finally:
+        ctrl.stop()
+
+print(
+    "__NULZ_VQ_E2E_JSON__:"
+    + json.dumps(
+        {
+            "armed_ok": armed_ok,
+            "armed_fp": armed_fp,
+            "armed_pool_size": armed_pool_size,
+            "recovered_allocs": recovered_allocs,
+            "corrupt_err": corrupt_err,
+            "no_base_err": no_base_err,
+            "no_size_err": no_size_err,
+            "no_cfg_err": no_cfg_err,
+        }
+    )
+)
+"""
+
+
+def test_vq_live_tuning_provider_vqbh_pool_config_and_fail_closed(
+    studio_dir: Path,
+    studio_python: Path,
+    studio_bin: Path | None,
+    vq_plugin_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """Verify VqLiveTuningProvider resolves pool/config from VQBH + data_pack and fails closed."""
+    if studio_bin is not None:
+        msg = "VQ LiveTuning VQBH contract test requires source checkout"
+        pytest.skip(msg)  # ty: ignore[invalid-argument-type, too-many-positional-arguments]
+
+    custom_pack = tmp_path / "vq_lt_vqbh_pack"
+    shutil.copytree(vq_plugin_dir / _VQ_PLUGIN_ID / "data", custom_pack)
+    rd_index_path = custom_pack / "rom-defs" / "index.json"
+    rd_index = json.loads(rd_index_path.read_text(encoding="utf-8"))
+    for entry in rd_index["code_layouts"]:
+        if entry["code_layout_id"] == "7mfk":
+            entry["header_anchor_addr"] = 0x0F0000
+    rd_index_path.write_text(json.dumps(rd_index, indent=2), encoding="utf-8")
+
+    reloc_pool_base = 0xFFFF6200
+    reloc_pool_off = 0x40
+    seeded_rom_addr = 0x8200
+    seeded_len = 4
+    base_rom = bytearray(build_vq_synthetic_rom("JK08A"))
+    base_rom[0x0D5400 : 0x0D5400 + 0x80] = b"\x00" * 0x80
+    base_rom[0x0D5400 : 0x0D5400 + 4] = b"LTCF"
+    struct.pack_into(">I", base_rom, 0x0D5400 + 0x0C, 0x4C545632)
+    base_rom[0x0D5400 + 0x14 : 0x0D5400 + 0x18] = b"LT01"
+    base_rom_path = tmp_path / "jk08a_vqbh_lt.bin"
+    base_rom_path.write_bytes(bytes(base_rom))
+
+    core = VirtualHitachiVqCore(cal_id="JK08A")
+    core.state.rom = bytearray(base_rom)
+    core.ramtune = VirtualHitachiRamTune(
+        "JK08A",
+        core.state.rom,
+        pool_base=reloc_pool_base,
+        pool_size=2048,
+        ltcf_config_addr=0x0D5400,
+    )
+    # Seed one active slot at relocated pool_base + 0x40 so arm() proves relocated pool_base
+    # on the wire via public status.allocations (instead of inspecting private manager attrs).
+    struct.pack_into(
+        ">II",
+        core.ramtune.redirect_table,
+        0,
+        seeded_rom_addr,
+        reloc_pool_base + reloc_pool_off,
+    )
+    struct.pack_into(">HBB", core.ramtune.redirect_meta, 0, seeded_len, 0, 1)
+    core.ramtune.active_count = 1
+    core.ramtune.pool[reloc_pool_off : reloc_pool_off + seeded_len] = bytes(
+        core.state.rom[seeded_rom_addr : seeded_rom_addr + seeded_len]
+    )
+    server = VirtualHitachiServer(host="127.0.0.1", port=0, broadcast_hz=0.0, core=core)
+    server.start()
+    try:
+        probe = _run_studio_python_json(
+            studio_dir,
+            studio_python,
+            _VQBH_LIVE_TUNING_PROBE_SCRIPT,
+            [
+                str(vq_plugin_dir / _VQ_PLUGIN_ID),
+                str(_ECU_PACK_PLUGIN_DIR),
+                str(custom_pack),
+                f"{server.host}:{server.port}",
+                str(base_rom_path),
+            ],
+            timeout=90.0,
+        )
+    finally:
+        server.stop()
+
+    assert probe["armed_ok"] is True
+    assert probe["armed_fp"] == "0x4C545632"
+    assert probe["armed_pool_size"] == 2048
+    assert probe["recovered_allocs"] == [
+        {"rom_addr": seeded_rom_addr, "length": seeded_len, "pool_off": reloc_pool_off}
+    ]
+    assert "Corrupt VQBH" in probe["corrupt_err"]
+    assert "pool_base unavailable" in probe["no_base_err"]
+    assert "pool_size unavailable" in probe["no_size_err"]
+    assert "config_addr unavailable" in probe["no_cfg_err"]

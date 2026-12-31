@@ -599,3 +599,471 @@ def test_ltv_diagnostics_replay_gui_and_virtual_ecu_protocols(
     assert data["dlg_ok"] is True and data["dlg_trims_rows"] >= 6
     assert data["dlg_grid_dims"] == [2, 3] and data["bad_errs"] == 3
     assert "SSM2 ECU Reset" in data["ssm_reset_msg"]
+
+
+def test_checksum_core_prefix_free_vector_retention_and_flash_audit_fallback(
+    studio_dir: Path,
+    studio_python: Path,
+    studio_bin: Path | None,
+) -> None:
+    """Verify prefix-free checksum_core, low-ROM vector_sum16 retention, and flash fallbacks."""
+    if studio_bin is not None:
+        pytest.skip("checksum_core and _flash_dialog_audit contract probe requires studio_python")  # ty: ignore[invalid-argument-type, too-many-positional-arguments]
+
+    script = textwrap.dedent(
+        r"""
+        import hashlib
+        import json
+        import os
+        import struct
+        from types import SimpleNamespace
+
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
+        from PySide6.QtWidgets import QApplication
+        from nulz.flashing.helpers import _verify_writable_image_checksums
+        from nulz.qt_ui.dialogs._flash_dialog_audit import (
+            recalculate_target_checksums,
+            run_local_image_audit,
+        )
+        from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
+        from nulz.rom.checksum_core import (
+            DEFAULT_LOW_ROM_PROTECTED_END,
+            _is_unrewritable_vector_sum16,
+            recalculate_checksums,
+            verify_checksums,
+        )
+        from nulz.rom.models import (
+            ChecksumLayoutDef,
+            RomDefinition,
+            RomIdDef,
+            StockPrefixDef,
+            Sum16DomainDef,
+        )
+        from nulz_studio_sdk import (
+            ChecksumError,
+            ChecksumRegistry,
+            FlashCapabilities,
+            FlashRegistry,
+        )
+
+        rom_size = 0x10000
+        prot_end = DEFAULT_LOW_ROM_PROTECTED_END  # 0x8200
+
+        def _sum16(buf: bytearray, start: int, end: int, excl: frozenset[int]) -> int:
+            total = 0
+            for off in range(start, end, 2):
+                if off in excl:
+                    continue
+                total = (total + struct.unpack_from(">H", buf, off)[0]) & 0xFFFF
+            return total
+
+        # Build a synthetic low-ROM image matching SH7059 layout geometry:
+        # boot_sum16: [0x0000..0x6000) field 0x5FFE
+        # vector_sum16: [0x6000..0x7800) field 0x6FFE (field < 0x7000, end > 0x7000)
+        # cal_sum16: [0x8200..0x10000) field 0x8200
+        base = bytearray((i * 29 + 7) & 0xFF for i in range(rom_size))
+        struct.pack_into(">H", base, 0x5FFE, _sum16(base, 0x0000, 0x6000, frozenset({0x5FFE})))
+        struct.pack_into(">H", base, 0x6FFE, _sum16(base, 0x6000, 0x7800, frozenset({0x6FFE})))
+        struct.pack_into(">H", base, 0x8200, _sum16(base, 0x8200, rom_size, frozenset({0x8200})))
+        stock_prefix_sha = hashlib.sha256(base[:prot_end]).hexdigest()
+
+        boot_dom = Sum16DomainDef(
+            key="boot_sum16", field=0x5FFE, start=0x0000, end=0x6000,
+            exclusions=frozenset({0x5FFE}),
+        )
+        vec_dom = Sum16DomainDef(
+            key="vector_sum16", field=0x6FFE, start=0x6000, end=0x7800,
+            exclusions=frozenset({0x6FFE}),
+        )
+        cal_dom = Sum16DomainDef(
+            key="cal_sum16", field=0x8200, start=0x8200, end=rom_size,
+            exclusions=frozenset({0x8200}),
+        )
+        layout_pinned = ChecksumLayoutDef(
+            key="e2e_low_rom_pinned",
+            rom_size=rom_size,
+            recalculation_order=("boot_sum16", "vector_sum16", "cal_sum16"),
+            sum16_domains=(boot_dom, vec_dom, cal_dom),
+            runtime32_domains=(),
+            build_stock_prefix=StockPrefixDef(
+                end=prot_end, sha256=stock_prefix_sha, retained_sum16="vector_sum16"
+            ),
+        )
+        layout_no_prefix = ChecksumLayoutDef(
+            key="e2e_low_rom_noprefix",
+            rom_size=rom_size,
+            recalculation_order=("boot_sum16", "vector_sum16", "cal_sum16"),
+            sum16_domains=(boot_dom, vec_dom, cal_dom),
+            runtime32_domains=(),
+            build_stock_prefix=None,
+        )
+
+        # 1. _is_unrewritable_vector_sum16 classification across pinned & fallback layouts.
+        vec_flags = {
+            "vec_pinned": _is_unrewritable_vector_sum16(vec_dom, layout_pinned),
+            "vec_noprefix": _is_unrewritable_vector_sum16(vec_dom, layout_no_prefix),
+            "boot": _is_unrewritable_vector_sum16(boot_dom, layout_pinned),
+            "cal": _is_unrewritable_vector_sum16(cal_dom, layout_pinned),
+        }
+
+        # 2. Mutate [0x7100] (inside prefix & vector_sum16, outside boot_sum16) + [0x9000] (cal).
+        mut = bytearray(base)
+        mut[0x7100] ^= 0x55
+        mut[0x9000] ^= 0x33
+
+        # Default recalc: prefix-free, preserves [:0x8200], retains vector_sum16, fixes cal_sum16.
+        recalced = recalculate_checksums(bytes(mut), layout_pinned)
+        rep_default = verify_checksums(recalced, layout_pinned)
+        rep_default_by_key = {d.key: d for d in rep_default.domains}
+        prefix_preserved = recalced[:prot_end] == bytes(mut[:prot_end])
+
+        # Opt-in strict_stock_prefix=True rejects mismatched prefix on verify and recalculate.
+        def _raises_cs(fn):
+            try:
+                fn()
+            except ChecksumError as exc:
+                return str(exc)
+            return ""
+
+        strict_verify_err = _raises_cs(
+            lambda: verify_checksums(recalced, layout_pinned, strict_stock_prefix=True)
+        )
+        strict_recalc_err = _raises_cs(
+            lambda: recalculate_checksums(bytes(mut), layout_pinned, strict_stock_prefix=True)
+        )
+
+        # Corrupt boot_sum16 is ALWAYS rejected even in prefix-free default mode.
+        bad_boot = bytearray(recalced)
+        bad_boot[0x1200] ^= 0xFF
+        rep_bad_boot = verify_checksums(bytes(bad_boot), layout_pinned)
+        bad_boot_mismatches = [d.key for d in rep_bad_boot.mismatches]
+
+        # Opt-in retain_unrewritable_vector=False flags vector_sum16; rewrite_low_rom=True fixes it.
+        rep_no_retain = verify_checksums(
+            recalced, layout_pinned, retain_unrewritable_vector=False
+        )
+        no_retain_mismatches = [d.key for d in rep_no_retain.mismatches]
+        full_recalced = recalculate_checksums(bytes(mut), layout_pinned, rewrite_low_rom=True)
+        rep_full = verify_checksums(
+            full_recalced, layout_pinned, retain_unrewritable_vector=False
+        )
+        full_rewrote_vec_field = full_recalced[0x6FFE:0x7000] != bytes(mut[0x6FFE:0x7000])
+
+        # 3. Non-boot build_stock_prefix.retained_sum16 preservation + fallback wiring in
+        #    flashing/helpers.py and _flash_dialog_audit.py vs external ChecksumProvider stripping.
+        custom_dom = Sum16DomainDef(
+            key="custom_prefix_sum16", field=0x6FFC, start=0x6000, end=0x7800,
+            exclusions=frozenset({0x6FFC}),
+        )
+        nb_base = bytearray((i * 19 + 3) & 0xFF for i in range(rom_size))
+        struct.pack_into(">H", nb_base, 0x6FFC, 0xDEAD)  # intentionally mismatched stock retained
+        nb_cal_cs = _sum16(nb_base, 0x8200, rom_size, frozenset({0x8200}))
+        struct.pack_into(">H", nb_base, 0x8200, nb_cal_cs)
+        nb_prefix_sha = hashlib.sha256(nb_base[:prot_end]).hexdigest()
+        nb_layout = ChecksumLayoutDef(
+            key="e2e_nonboot_retained",
+            rom_size=rom_size,
+            recalculation_order=("custom_prefix_sum16", "cal_sum16"),
+            sum16_domains=(custom_dom, cal_dom),
+            runtime32_domains=(),
+            build_stock_prefix=StockPrefixDef(
+                end=prot_end, sha256=nb_prefix_sha, retained_sum16="custom_prefix_sum16"
+            ),
+        )
+        nb_def = RomDefinition(
+            rom_id=RomIdDef(
+                xmlid="E2E_CS_PF",
+                internal_id_address=0x8204,
+                internal_id_string="E2E_CS_PF",
+                file_size=rom_size,
+            ),
+            tables=(),
+            checksum_layout=nb_layout,
+        )
+        nb_base[0x8204 : 0x8204 + 9] = b"E2E_CS_PF"
+        nb_cal_cs2 = _sum16(nb_base, 0x8200, rom_size, frozenset({0x8200}))
+        struct.pack_into(">H", nb_base, 0x8200, nb_cal_cs2)
+        nb_img_valid = bytes(nb_base)
+        nb_bad_cal = bytearray(nb_img_valid)
+        nb_bad_cal[0x9100] ^= 0x77
+        nb_img_bad_cal = bytes(nb_bad_cal)
+
+        # 3A. flashing/helpers._verify_writable_image_checksums with empty registry (checksum_core
+        #     fallback receives unstripped nb_def.checksum_layout -> custom_prefix_sum16 retained).
+        empty_cs_reg = ChecksumRegistry()
+        h_ok, h_rep, h_msg = _verify_writable_image_checksums(
+            nb_img_valid,
+            rom_definition=nb_def,
+            checksum_registry=empty_cs_reg,
+            checksum_verifier=None,
+            provider=SimpleNamespace(),
+            prot_end=prot_end,
+        )
+        h_retained = {d.key: d.retained for d in h_rep.domains} if h_rep is not None else {}
+
+        # 3B. External ChecksumProvider still receives stripped build_stock_prefix=None.
+        seen_prefix_calls: list[tuple[str, bool]] = []
+
+        class _SpyChecksumProvider:
+            provider_id = "e2e.spy.checksum"
+            display_name = "Spy Checksum"
+            priority = 100
+
+            def can_handle(self, rom_def, /):
+                return getattr(rom_def.rom_id, "xmlid", "") == "E2E_CS_PF"
+
+            def verify(self, image, rom_def, /):
+                seen_prefix_calls.append(
+                    ("verify", rom_def.checksum_layout.build_stock_prefix is None)
+                )
+                return verify_checksums(image, nb_layout)
+
+            def recalculate(self, image, rom_def, /):
+                seen_prefix_calls.append(
+                    ("recalculate", rom_def.checksum_layout.build_stock_prefix is None)
+                )
+                return recalculate_checksums(image, nb_layout)
+
+        spy_cs_reg = ChecksumRegistry()
+        spy_cs_reg.register(_SpyChecksumProvider())
+        h_spy_ok, _, _ = _verify_writable_image_checksums(
+            nb_img_valid,
+            rom_definition=nb_def,
+            checksum_registry=spy_cs_reg,
+            checksum_verifier=None,
+            provider=SimpleNamespace(),
+            prot_end=prot_end,
+        )
+
+        # 3C. FlashDialog _flash_dialog_audit: run_local_image_audit + recalculate_target_checksums
+        #     using checksum_core fallback (empty checksum_registry) and spy external provider.
+        class _DummyFlashProvider:
+            provider_id = "e2e.dummy.flash"
+            display_name = "Dummy Protected Prefix Flasher"
+            ecu_family = "Synthetic"
+            supported_transports = ("virtual-can",)
+
+            def __init__(self, protected_bytes: int) -> None:
+                self._protected_bytes = protected_bytes
+
+            def capabilities(self):
+                return FlashCapabilities(
+                    supports_read=True,
+                    supports_write=True,
+                    protected_prefix_bytes=self._protected_bytes,
+                )
+
+            def identify_ecu(self, conn):
+                del conn
+                raise NotImplementedError
+
+            def read_rom(self, conn, *, on_progress=None, cancel_check=None):
+                del conn, on_progress, cancel_check
+                raise NotImplementedError
+
+        _app = QApplication.instance() or QApplication([])
+        flash_reg = FlashRegistry()
+        flash_reg.register(_DummyFlashProvider(prot_end))
+
+        dlg_fb = FlashDialog(
+            flash_reg,
+            checksum_registry=empty_cs_reg,
+            active_rom_bytes=nb_img_bad_cal,
+            active_rom_definition=nb_def,
+            active_rom_label="nb_bad_cal.bin",
+        )
+        try:
+            run_local_image_audit(dlg_fb)
+            fb_valid_before = bool(dlg_fb._last_checksum_valid)
+            recalc_ok, recalc_msg, _ = recalculate_target_checksums(dlg_fb)
+            run_local_image_audit(dlg_fb)
+            fb_valid_after = bool(dlg_fb._last_checksum_valid)
+            fb_badge_tooltip = str(dlg_fb.check_checksum_badge.toolTip())
+            fb_prefix_untouched = (
+                dlg_fb._target_image is not None
+                and bytes(dlg_fb._target_image[:prot_end]) == nb_img_bad_cal[:prot_end]
+            )
+            fb_custom_field_kept = (
+                dlg_fb._target_image is not None
+                and bytes(dlg_fb._target_image[0x6FFC:0x6FFE]) == b"\xde\xad"
+            )
+        finally:
+            dlg_fb.close()
+
+        dlg_spy = FlashDialog(
+            flash_reg,
+            checksum_registry=spy_cs_reg,
+            active_rom_bytes=nb_img_bad_cal,
+            active_rom_definition=nb_def,
+            active_rom_label="nb_bad_cal.bin",
+        )
+        try:
+            run_local_image_audit(dlg_spy)
+            spy_recalc_ok, _, _ = recalculate_target_checksums(dlg_spy)
+        finally:
+            dlg_spy.close()
+
+        # 3D. Fail-open guard: build_stock_prefix.end=0x1000 (< 0x8200) with boot_sum16 @ 0x0FFE
+        #     and broken writable vector_sum16 @ 0x2000. Preserving unstripped build_stock_prefix
+        #     in fallback audit/recalc ensures vector_sum16 is NOT falsely retained as < 0x8200.
+        small_prot_end = 0x1000
+        sm_boot_dom = Sum16DomainDef(
+            key="boot_sum16", field=0x0FFE, start=0x0000, end=small_prot_end,
+            exclusions=frozenset({0x0FFE}),
+        )
+        sm_vec_dom = Sum16DomainDef(
+            key="vector_sum16", field=0x2000, start=0x1000, end=0x4000,
+            exclusions=frozenset({0x2000}),
+        )
+        sm_base = bytearray((i * 23 + 11) & 0xFF for i in range(rom_size))
+        sm_base[0x8204 : 0x8204 + 9] = b"E2E_CS_SM"
+        sm_boot_cs = _sum16(sm_base, 0x0000, small_prot_end, frozenset({0x0FFE}))
+        struct.pack_into(">H", sm_base, 0x0FFE, sm_boot_cs)
+        sm_expected_vec_cs = _sum16(sm_base, 0x1000, 0x4000, frozenset({0x2000}))
+        struct.pack_into(">H", sm_base, 0x2000, sm_expected_vec_cs ^ 0xFFFF)
+        sm_cal_cs = _sum16(sm_base, 0x8200, rom_size, frozenset({0x8200}))
+        struct.pack_into(">H", sm_base, 0x8200, sm_cal_cs)
+        sm_prefix_sha = hashlib.sha256(sm_base[:small_prot_end]).hexdigest()
+        sm_layout = ChecksumLayoutDef(
+            key="e2e_small_prefix_writable_vec",
+            rom_size=rom_size,
+            recalculation_order=("boot_sum16", "vector_sum16", "cal_sum16"),
+            sum16_domains=(sm_boot_dom, sm_vec_dom, cal_dom),
+            runtime32_domains=(),
+            build_stock_prefix=StockPrefixDef(
+                end=small_prot_end, sha256=sm_prefix_sha, retained_sum16=""
+            ),
+        )
+        sm_def = RomDefinition(
+            rom_id=RomIdDef(
+                xmlid="E2E_CS_SM",
+                internal_id_address=0x8204,
+                internal_id_string="E2E_CS_SM",
+                file_size=rom_size,
+            ),
+            tables=(),
+            checksum_layout=sm_layout,
+        )
+        sm_img = bytes(sm_base)
+        sm_h_ok, sm_h_rep, _ = _verify_writable_image_checksums(
+            sm_img,
+            rom_definition=sm_def,
+            checksum_registry=empty_cs_reg,
+            checksum_verifier=None,
+            provider=SimpleNamespace(),
+            prot_end=small_prot_end,
+        )
+        sm_h_mismatches = [d.key for d in sm_h_rep.mismatches] if sm_h_rep is not None else []
+
+        flash_reg_sm = FlashRegistry()
+        flash_reg_sm.register(_DummyFlashProvider(small_prot_end))
+        dlg_sm = FlashDialog(
+            flash_reg_sm,
+            checksum_registry=empty_cs_reg,
+            active_rom_bytes=sm_img,
+            active_rom_definition=sm_def,
+            active_rom_label="sm_bad_vec.bin",
+        )
+        try:
+            run_local_image_audit(dlg_sm)
+            sm_audit_before = bool(dlg_sm._last_checksum_valid)
+            sm_text_before = str(dlg_sm._last_checksum_text)
+            sm_recalc_ok, sm_recalc_msg, _ = recalculate_target_checksums(dlg_sm)
+            sm_audit_after = bool(dlg_sm._last_checksum_valid)
+            sm_vec_recalced = (
+                dlg_sm._target_image is not None
+                and struct.unpack_from(">H", dlg_sm._target_image, 0x2000)[0] == sm_expected_vec_cs
+            )
+            sm_prefix_untouched = (
+                dlg_sm._target_image is not None
+                and bytes(dlg_sm._target_image[:small_prot_end]) == sm_img[:small_prot_end]
+            )
+        finally:
+            dlg_sm.close()
+
+        print(json.dumps({
+            "default_prot_end": prot_end,
+            "vec_flags": vec_flags,
+            "rep_default_valid": bool(rep_default.valid),
+            "rep_default_vec_retained": bool(rep_default_by_key["vector_sum16"].retained),
+            "rep_default_boot_retained": bool(rep_default_by_key["boot_sum16"].retained),
+            "prefix_preserved": prefix_preserved,
+            "strict_verify_err": strict_verify_err,
+            "strict_recalc_err": strict_recalc_err,
+            "bad_boot_valid": bool(rep_bad_boot.valid),
+            "bad_boot_mismatches": bad_boot_mismatches,
+            "no_retain_valid": bool(rep_no_retain.valid),
+            "no_retain_mismatches": no_retain_mismatches,
+            "rep_full_valid": bool(rep_full.valid),
+            "full_rewrote_vec_field": full_rewrote_vec_field,
+            "h_ok": h_ok,
+            "h_msg": h_msg,
+            "h_retained": h_retained,
+            "h_spy_ok": h_spy_ok,
+            "seen_prefix_calls": [list(c) for c in seen_prefix_calls],
+            "fb_valid_before": fb_valid_before,
+            "recalc_ok": recalc_ok,
+            "recalc_msg": recalc_msg,
+            "fb_valid_after": fb_valid_after,
+            "fb_badge_tooltip": fb_badge_tooltip,
+            "fb_prefix_untouched": fb_prefix_untouched,
+            "fb_custom_field_kept": fb_custom_field_kept,
+            "spy_recalc_ok": spy_recalc_ok,
+            "sm_h_ok": sm_h_ok,
+            "sm_h_mismatches": sm_h_mismatches,
+            "sm_audit_before": sm_audit_before,
+            "sm_text_before": sm_text_before,
+            "sm_recalc_ok": sm_recalc_ok,
+            "sm_recalc_msg": sm_recalc_msg,
+            "sm_audit_after": sm_audit_after,
+            "sm_vec_recalced": sm_vec_recalced,
+            "sm_prefix_untouched": sm_prefix_untouched,
+        }))
+        """
+    )
+    data = _run_studio_python_json(studio_dir, studio_python, script)
+
+    assert data["default_prot_end"] == 0x8200
+    assert data["vec_flags"] == {
+        "vec_pinned": True,
+        "vec_noprefix": True,
+        "boot": False,
+        "cal": False,
+    }
+    assert data["rep_default_valid"] is True
+    assert data["rep_default_vec_retained"] is True
+    assert data["rep_default_boot_retained"] is False
+    assert data["prefix_preserved"] is True
+    assert data["strict_verify_err"]
+    assert data["strict_recalc_err"]
+    assert data["bad_boot_valid"] is False
+    assert data["bad_boot_mismatches"] == ["boot_sum16"]
+    assert data["no_retain_valid"] is False
+    assert data["no_retain_mismatches"] == ["vector_sum16"]
+    assert data["rep_full_valid"] is True
+    assert data["full_rewrote_vec_field"] is True
+
+    assert data["h_ok"] is True, data["h_msg"]
+    assert data["h_retained"].get("custom_prefix_sum16") is True
+    assert data["h_spy_ok"] is True
+    seen_calls = [tuple(c) for c in data["seen_prefix_calls"]]
+    assert ("verify", True) in seen_calls, seen_calls
+    assert ("recalculate", True) in seen_calls, seen_calls
+    assert all(stripped for _, stripped in seen_calls), seen_calls
+    assert data["fb_valid_before"] is False
+    assert data["recalc_ok"] is True, data["recalc_msg"]
+    assert data["fb_valid_after"] is True
+    assert "ignored immutable low-ROM" not in str(data["fb_badge_tooltip"])
+    assert data["fb_prefix_untouched"] is True
+    assert data["fb_custom_field_kept"] is True
+    assert data["spy_recalc_ok"] is True
+
+    assert data["sm_h_ok"] is False
+    assert data["sm_h_mismatches"] == ["vector_sum16"]
+    assert data["sm_audit_before"] is False
+    assert "vector_sum16" in str(data["sm_text_before"])
+    assert data["sm_recalc_ok"] is True, data["sm_recalc_msg"]
+    assert data["sm_audit_after"] is True
+    assert data["sm_vec_recalced"] is True
+    assert data["sm_prefix_untouched"] is True

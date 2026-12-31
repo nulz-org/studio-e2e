@@ -6,16 +6,20 @@ import json
 import math
 import struct
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from harness.bridge_client import BridgeError
 from suites._search_helpers import commit_dock_search
+from suites.test_rom_overlays_and_sdk_v15 import _BASE_XMLID as _OVL_BASE_XMLID
+from suites.test_rom_overlays_and_sdk_v15 import _LAB_PLUGINS_DIR as _OVL_LAB_PLUGINS_DIR
+from suites.test_rom_overlays_and_sdk_v15 import _OVERLAY_PLUGIN_ID as _OVL_PLUGIN_ID
+from suites.test_rom_overlays_and_sdk_v15 import _build_overlay_fixture_images
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
 
     from harness.app_launcher import StudioSession
     from harness.bridge_client import BridgeClient
@@ -1065,5 +1069,234 @@ def test_same_rom_compare_axis_only_bitwise_and_tree_copy_from_compare(
             tol=1.0,
             description="Rev Limit copied from file-based compare ROM",
         )
+    finally:
+        _dismiss_active_modal_if_any(session)
+
+
+def test_rom_session_switching_compare_reset_titles_and_params_placeholder(
+    studio_launcher: Callable[..., StudioSession],
+    tmp_path: Path,
+) -> None:
+    """Verify active ROM session switches reset compare view, titles, and patch-only params."""
+    imgs = _build_overlay_fixture_images(tmp_path)
+    session = studio_launcher(
+        demo=False,
+        no_auto_connect=True,
+        extra_plugin_dirs=(_OVL_LAB_PLUGINS_DIR,),
+        extra_enabled_plugins=(_OVL_PLUGIN_ID,),
+    )
+    client = session.client
+    mcp = session.mcp_http()
+    mcp.initialize()
+
+    def _card_title(card_id: str) -> str:
+        return str(client.get_widget_info({"ui_id": f"card.{card_id}.title"}).get("text", ""))
+
+    def _card_view_btn_text(card_id: str, btn_ui_id: str) -> str:
+        matches = client.query(
+            {"within": {"ui_id": f"card.{card_id}"}, "ui_id": btn_ui_id},
+            limit=4,
+        ).get("matches", [])
+        assert matches, f"Missing {btn_ui_id!r} inside card.{card_id}"
+        return str(matches[0].get("text", ""))
+
+    def _card_labels(card_id: str) -> list[str]:
+        matches = client.query(
+            {"within": {"ui_id": f"card.{card_id}"}, "visible_only": False},
+            limit=200,
+        ).get("matches", [])
+        return [str(m.get("text", "")) for m in matches if str(m.get("text", "")).strip()]
+
+    try:
+        # 1. Open Patched A + Compare Stock A, then open 3D (auto + custom title), 2D, and
+        #    two RomParamsWidgetCards (all parameters + patch-only Launch Control category).
+        _open_file_via_menu(
+            session,
+            "menu.rom.open",
+            imgs["patched_a"],
+            toast_substring=f"Loaded ROM {_OVL_BASE_XMLID}",
+        )
+        _open_file_via_menu(
+            session,
+            "menu.rom.compare",
+            imgs["stock_a"],
+            toast_substring=f"Comparing {_OVL_BASE_XMLID} against",
+        )
+
+        _ensure_rom_tree_visible(client)
+        for title_needle in ("Map 1 - Main Timing", "Map 1 - Target Curve"):
+            client.select_list_item(
+                {"ui_id": "dock.rom_tree.tree"},
+                text_contains=title_needle,
+                double_click=True,
+                expand=True,
+            )
+            _wait_until(
+                lambda needle=title_needle: any(
+                    str(m.get("ui_id", "")).endswith(".title") and needle in str(m.get("text", ""))
+                    for m in client.query({"ui_id_prefix": "card."}, limit=200).get("matches", [])
+                ),
+                description=f"card opened for {title_needle!r}",
+            )
+        client.trigger_action(ui_id="menu.rom.params")
+        client.wait_for({"ui_id": "romparams.view_mode_btn"})
+
+        card3d_auto = _find_card_id(client, "Map 1 - Main Timing")
+        card2d_auto = _find_card_id(client, "Map 1 - Target Curve")
+        params_all = _find_card_id(client, "ROM Parameters")
+
+        # Add a second 3D card with custom title and a patch-only RomParamsWidgetCard via MCP.
+        ws = _parse_tool_payload(mcp.call_tool("get_workspace", {"active_only": True}))
+        tab_id = str(ws["tab_id"])
+        add_custom = _parse_tool_payload(
+            mcp.call_tool(
+                "manage_widgets",
+                {
+                    "action": "add",
+                    "tab_id": tab_id,
+                    "type": "rom3d",
+                    "title": "Custom Ignition Title",
+                    "options": {"table_id": "main_timing"},
+                },
+            )
+        )
+        card3d_custom = str(add_custom["widget_id"])
+        add_patch_params = _parse_tool_payload(
+            mcp.call_tool(
+                "manage_widgets",
+                {
+                    "action": "add",
+                    "tab_id": tab_id,
+                    "type": "romparams",
+                    "title": "Launch Control Params",
+                    "options": {"category": "Launch Control"},
+                },
+            )
+        )
+        params_patch = str(add_patch_params["widget_id"])
+
+        _wait_until(
+            lambda: (
+                _card_title(card3d_custom) == "Custom Ignition Title"
+                and any("Launch Control RPM" in lbl for lbl in _card_labels(params_patch))
+            ),
+            description="custom 3D card and patch-only Launch Control params card rendered",
+        )
+
+        # Enter View: Delta on Patched + Compare and verify synced compare state.
+        _select_view_mode_via_btn(client, "rom3d.view_mode_btn", "View: Delta")
+        _wait_until(
+            lambda: (
+                "Delta" in _card_view_btn_text(card3d_auto, "rom3d.view_mode_btn")
+                and "Delta" in _card_view_btn_text(card2d_auto, "rom2d.view_mode_btn")
+                and "Delta" in _card_view_btn_text(params_all, "romparams.view_mode_btn")
+                and "Delta" in _card_view_btn_text(params_patch, "romparams.view_mode_btn")
+            ),
+            description="all ROM cards entered Delta compare view",
+        )
+
+        # 2. Open Stock A as a second session while Patched is in Delta view:
+        #    active session switches cleanly to Stock A, view_mode resets to Current,
+        #    auto "Map 1 - " titles revert to stock names while custom title is preserved,
+        #    and patch-only RomParamsWidgetCard displays "Table not in loaded ROM".
+        _open_file_via_menu(
+            session,
+            "menu.rom.open",
+            imgs["stock_a"],
+            toast_substring=f"Loaded ROM {_OVL_BASE_XMLID}",
+        )
+        _wait_until(
+            lambda: (
+                Path(
+                    str(_parse_tool_payload(mcp.call_tool("get_rom_info", {}))["source_path"])
+                ).resolve()
+                == imgs["stock_a"].resolve()
+                and "Table not in loaded ROM" in _card_labels(params_patch)
+            ),
+            description="Stock A active and patch-only params card shows missing placeholder",
+        )
+        assert _card_title(card3d_auto) == "Main Timing"
+        assert _card_title(card2d_auto) == "Target Curve"
+        assert _card_title(card3d_custom) == "Custom Ignition Title"
+        assert _card_view_btn_text(card3d_auto, "rom3d.view_mode_btn") == "Cur"
+        assert _card_view_btn_text(card2d_auto, "rom2d.view_mode_btn") == "Cur"
+        assert _card_view_btn_text(params_all, "romparams.view_mode_btn") == "Cur"
+        assert _card_view_btn_text(params_patch, "romparams.view_mode_btn") == "Cur"
+        assert not any("Launch Control RPM" in lbl for lbl in _card_labels(params_all))
+
+        # 3. Switch back to Patched A via rom_selector -> Map 1 auto titles and patch params return.
+        _ensure_rom_tree_visible(client)
+        assert client.get_widget_info({"ui_id": "dock.rom_tree.rom_selector"})["count"] == 2
+        client.select_combo({"ui_id": "dock.rom_tree.rom_selector"}, index=0)
+        _wait_until(
+            lambda: (
+                Path(
+                    str(_parse_tool_payload(mcp.call_tool("get_rom_info", {}))["source_path"])
+                ).resolve()
+                == imgs["patched_a"].resolve()
+                and _card_title(card3d_auto) == "Map 1 - Main Timing"
+                and any("Launch Control RPM" in lbl for lbl in _card_labels(params_patch))
+            ),
+            description="switched back to Patched A with restored Map 1 titles and Launch Control",
+        )
+        assert _card_title(card2d_auto) == "Map 1 - Target Curve"
+        assert _card_title(card3d_custom) == "Custom Ignition Title"
+        assert "Table not in loaded ROM" not in _card_labels(params_patch)
+
+        # 4. Switch Patched A (Compare ROM view) -> Stock A via rom_selector resets view cleanly.
+        _select_view_mode_via_btn(client, "rom3d.view_mode_btn", "View: Compare ROM")
+        _wait_until(
+            lambda: _card_view_btn_text(params_all, "romparams.view_mode_btn") == "Cmp",
+            description="cards switched to Compare ROM view",
+        )
+        _ensure_rom_tree_visible(client)
+        client.select_combo({"ui_id": "dock.rom_tree.rom_selector"}, index=1)
+        _wait_until(
+            lambda: (
+                Path(
+                    str(_parse_tool_payload(mcp.call_tool("get_rom_info", {}))["source_path"])
+                ).resolve()
+                == imgs["stock_a"].resolve()
+                and _card_view_btn_text(params_all, "romparams.view_mode_btn") == "Cur"
+                and "Table not in loaded ROM" in _card_labels(params_patch)
+            ),
+            description="switched Patched(Compare) -> Stock A cleanly in Current mode",
+        )
+        assert _card_title(card3d_auto) == "Main Timing"
+        assert _card_title(card3d_custom) == "Custom Ignition Title"
+
+        # 5. Switch back to Patched A, enter Delta view, and close active Patched ROM via button:
+        #    falls back to Stock A cleanly without stale cards or view_mode drift.
+        _ensure_rom_tree_visible(client)
+        client.select_combo({"ui_id": "dock.rom_tree.rom_selector"}, index=0)
+        _wait_until(
+            lambda: _card_title(card3d_auto) == "Map 1 - Main Timing",
+            description="returned to Patched A before closing it",
+        )
+        _select_view_mode_via_btn(client, "rom3d.view_mode_btn", "View: Delta")
+        _wait_until(
+            lambda: "Delta" in _card_view_btn_text(card3d_auto, "rom3d.view_mode_btn"),
+            description="Patched A re-entered Delta view before close",
+        )
+        _ensure_rom_tree_visible(client)
+        client.click({"ui_id": "dock.rom_tree.close_rom_btn"})
+        _wait_until(
+            lambda: (
+                client.get_widget_info({"ui_id": "dock.rom_tree.rom_selector"})["count"] == 1
+                and Path(
+                    str(_parse_tool_payload(mcp.call_tool("get_rom_info", {}))["source_path"])
+                ).resolve()
+                == imgs["stock_a"].resolve()
+                and "Table not in loaded ROM" in _card_labels(params_patch)
+            ),
+            description="closing active Patched ROM fell back cleanly to Stock A",
+        )
+        assert _card_title(card3d_auto) == "Main Timing"
+        assert _card_title(card2d_auto) == "Target Curve"
+        assert _card_title(card3d_custom) == "Custom Ignition Title"
+        assert _card_view_btn_text(card3d_auto, "rom3d.view_mode_btn") == "Cur"
+        assert _card_view_btn_text(card2d_auto, "rom2d.view_mode_btn") == "Cur"
+        assert _card_view_btn_text(params_all, "romparams.view_mode_btn") == "Cur"
+        assert _card_view_btn_text(params_patch, "romparams.view_mode_btn") == "Cur"
     finally:
         _dismiss_active_modal_if_any(session)

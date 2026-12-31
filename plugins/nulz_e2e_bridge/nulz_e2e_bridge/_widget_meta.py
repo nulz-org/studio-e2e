@@ -1,0 +1,100 @@
+"""Widget-type metadata extraction helpers for ``locators.widget_info``."""
+
+from __future__ import annotations
+
+from typing import Any, TypeVar
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QAbstractScrollArea,
+    QAbstractSlider,
+    QAbstractSpinBox,
+    QComboBox,
+    QListWidget,
+    QProgressBar,
+    QTabBar,
+    QTableWidget,
+    QTabWidget,
+    QTreeWidget,
+    QWidget,
+)
+
+_T = TypeVar("_T")
+
+_ELIDE_MODE_NAMES: dict[Qt.TextElideMode, str] = {
+    Qt.TextElideMode.ElideLeft: "elide_left",
+    Qt.TextElideMode.ElideRight: "elide_right",
+    Qt.TextElideMode.ElideMiddle: "elide_middle",
+    Qt.TextElideMode.ElideNone: "elide_none",
+}
+
+
+def optional_qt(value: _T | None) -> _T | None:
+    """Widen PySide6 stubs that declare nullable Qt C++ pointers as non-optional."""
+    return value
+
+
+def widget_selection_info(widget: QWidget) -> tuple[str | None, int | None, int | None]:
+    if isinstance(widget, QComboBox):
+        return widget.currentText(), int(widget.currentIndex()), int(widget.count())
+    if isinstance(widget, (QTabBar, QTabWidget)):
+        idx = int(widget.currentIndex())
+        return (widget.tabText(idx) if idx >= 0 else ""), idx, int(widget.count())
+    if isinstance(widget, QTableWidget):
+        return None, int(widget.currentRow()), int(widget.rowCount())
+    if isinstance(widget, QListWidget):
+        return None, int(widget.currentRow()), int(widget.count())
+    if isinstance(widget, QTreeWidget):
+        return None, None, int(widget.topLevelItemCount())
+    return None, None, None
+
+
+def widget_value(widget: QWidget) -> int | float | None:
+    if not isinstance(widget, (QAbstractSpinBox, QAbstractSlider, QProgressBar)):
+        return None
+    val_fn = getattr(widget, "value", None)
+    if not callable(val_fn):
+        return None
+    raw_val = val_fn()
+    return raw_val if isinstance(raw_val, (int, float)) else None
+
+
+def widget_scroll_info(widget: QWidget) -> dict[str, int]:
+    if not isinstance(widget, QAbstractScrollArea):
+        return {}
+    vbar = optional_qt(widget.verticalScrollBar())
+    hbar = optional_qt(widget.horizontalScrollBar())
+    return {
+        "vertical_scroll": int(vbar.value()) if vbar is not None else 0,
+        "vertical_scroll_max": int(vbar.maximum()) if vbar is not None else 0,
+        "horizontal_scroll": int(hbar.value()) if hbar is not None else 0,
+        "horizontal_scroll_max": int(hbar.maximum()) if hbar is not None else 0,
+    }
+
+
+def widget_table_info(widget: QWidget) -> dict[str, Any]:
+    if not isinstance(widget, QTableWidget):
+        return {}
+    sorting_enabled = bool(widget.isSortingEnabled())
+    hdr = optional_qt(widget.horizontalHeader())
+    indicator_shown = bool(hdr.isSortIndicatorShown()) if hdr is not None else False
+    if hdr is not None and (sorting_enabled or indicator_shown):
+        sort_section = int(hdr.sortIndicatorSection())
+        sort_order: str | None = (
+            "descending"
+            if hdr.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+            else "ascending"
+        )
+    else:
+        sort_section = -1
+        sort_order = None
+    return {
+        "word_wrap": bool(widget.wordWrap()),
+        "text_elide_mode": _ELIDE_MODE_NAMES.get(
+            widget.textElideMode(), str(widget.textElideMode())
+        ),
+        "sorting_enabled": sorting_enabled,
+        "sort_indicator_shown": indicator_shown,
+        "sort_indicator_section": sort_section,
+        "sort_indicator_order": sort_order,
+    }

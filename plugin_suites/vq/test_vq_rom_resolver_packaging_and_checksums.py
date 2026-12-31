@@ -1,4 +1,4 @@
-"""E2E tests for nulz.vq 1.16.0 ZIP packaging, VqRomImageResolver, and prefix-free checksums."""
+"""E2E tests for nulz.vq 1.17.0+ ZIP packaging, VqRomImageResolver, and prefix-free checksums."""
 
 from __future__ import annotations
 
@@ -42,13 +42,19 @@ _PROBE_MARKER = "__NULZ_VQ_RESOLVER_JSON__:"
 _EXPECTED_ROM_BUILDER_FILES: frozenset[str] = frozenset(
     {
         "vq_rom_builder/__init__.py",
-        "vq_rom_builder/errors.py",
-        "vq_rom_builder/relocator.py",
-        "vq_rom_builder/identify.py",
+        "vq_rom_builder/_builder_types.py",
         "vq_rom_builder/_identify_parse.py",
+        "vq_rom_builder/allocator.py",
+        "vq_rom_builder/builder.py",
+        "vq_rom_builder/errors.py",
+        "vq_rom_builder/feature_graph.py",
+        "vq_rom_builder/identify.py",
         "vq_rom_builder/mailbox.py",
+        "vq_rom_builder/relocator.py",
+        "vq_rom_builder/vqbh.py",
     }
 )
+_EXPECTED_FLASHER_EXTRA_FILES: frozenset[str] = frozenset({"hitachi_flasher/vqbh_probe.py"})
 _FORBIDDEN_BUILD_TIME_FILES: frozenset[str] = frozenset({"elf_parser.py", "asm_prep.py"})
 
 _LOW_ROM_IMMUTABLE_END = 0x007000
@@ -57,8 +63,27 @@ _CODE_FP_DOMAIN = b"vq-code-fp-v1\x00"
 _LOW_ROM_FP_DOMAIN = b"vq-low-fp-v1\x00"
 _VQBH_MAGIC = b"VQBH"
 _VQBH_VERSION = 1
+_VQBH_VERSION_V2 = 2
 _VQBH_PREFIX_SIZE = 12
+_VQBH_SLOT_SIZE = 0x180
 _VQBH_TEST_ANCHOR = 0x0FE000
+_VQBH_V2_SECTION_CODES: dict[str, int] = {
+    "MS_SLOTS": 1,
+    "MS_CFG": 2,
+    "MS_PE": 3,
+    "CAN_CFG": 4,
+    "LT_CFG": 5,
+    "LC_CFG": 6,
+    "RI_CFG": 7,
+    "MS_SLOTS_CVTC": 8,
+    "MS_SLOTS_IGN_STATE": 9,
+    "LT_SCALARS": 10,
+    "LC_EFF": 11,
+    "MS_SLOTS_ALT": 12,
+}
+_JK08A_RELOC_MS_SLOTS_BASE = 0x0E4000
+_JK08A_SLOT2_FUEL_COMP_OFFSET = 3328
+_JK08A_RELOC_SLOT2_FUEL_COMP_ADDR = _JK08A_RELOC_MS_SLOTS_BASE + _JK08A_SLOT2_FUEL_COMP_OFFSET
 
 _JK08A_FUEL_COMP_ADDR = 0x0A29A
 _JK08A_SLOT2_FUEL_COMP_ID = "patch:map_switching:slot2:0x0A29A:Fuel Compensation - Main"
@@ -129,8 +154,13 @@ def _run_studio_python_json(
     )
 
 
-def _safe_extract_rom_builder(zip_path: Path, dest_dir: Path) -> None:
-    """Safely extract only ``vq_rom_builder/*`` entries from a plugin ZIP archive."""
+def _safe_extract_zip_packages(
+    zip_path: Path,
+    dest_dir: Path,
+    *,
+    prefixes: tuple[str, ...] = ("vq_rom_builder/", "hitachi_flasher/"),
+) -> None:
+    """Safely extract selected stdlib package subtrees from a plugin ZIP archive."""
     dest_root = dest_dir.resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path, "r") as zf:
@@ -141,7 +171,7 @@ def _safe_extract_rom_builder(zip_path: Path, dest_dir: Path) -> None:
             raw_name = info.filename
             if "\x00" in raw_name or "\\" in raw_name or raw_name.startswith("/"):
                 raise ValueError(f"Refusing to extract unsafe entry: {info.filename!r}")
-            if not raw_name.startswith("vq_rom_builder/"):
+            if not any(raw_name.startswith(prefix) for prefix in prefixes):
                 continue
             parts = [part for part in raw_name.split("/") if part and part != "."]
             if not parts:
@@ -187,20 +217,70 @@ def _encode_vqbh(
     checksum_layout_id: str,
     *,
     base_xmlid: str = "",
+    features_mask: int = 0,
+    features: tuple[str, ...] = (),
 ) -> bytes:
     body: dict[str, Any] = {
         "code_layout_id": code_layout_id,
         "checksum_layout_id": checksum_layout_id,
-        "features_mask": 0,
+        "features_mask": int(features_mask),
         "patch_pack_version": "e2e-test",
     }
     if base_xmlid:
         body["base_xmlid"] = base_xmlid
+    if features:
+        body["features"] = list(features)
     payload = json.dumps(body, separators=(",", ":"), sort_keys=True, ensure_ascii=True).encode()
     total_size = _VQBH_PREFIX_SIZE + len(payload)
     zero_hdr = struct.pack(">4sHHI", _VQBH_MAGIC, _VQBH_VERSION, total_size, 0)
     crc = zlib.crc32(zero_hdr + payload) & 0xFFFFFFFF
     return struct.pack(">4sHHI", _VQBH_MAGIC, _VQBH_VERSION, total_size, crc) + payload
+
+
+def _encode_vqbh_v2(
+    code_layout_id: str,
+    checksum_layout_id: str,
+    *,
+    base_xmlid: str = "",
+    features_mask: int = 0,
+    sections: tuple[tuple[str, int, int], ...] = (),
+    lt_pool_ram_base: int = 0,
+    lt_pool_size: int = 0,
+    base_can_id: int = 0,
+    flash_windows: tuple[tuple[int, int], ...] = (),
+) -> bytes:
+    def _pack_ascii(text: str) -> bytes:
+        raw = text.encode("ascii")
+        return bytes((len(raw),)) + raw
+
+    chunks: list[bytes] = [
+        struct.pack(
+            ">IIIBBHBBBB",
+            int(features_mask),
+            int(lt_pool_ram_base),
+            int(lt_pool_size),
+            0xFF,
+            0xFF,
+            int(base_can_id),
+            len(sections),
+            len(flash_windows),
+            0,
+            0,
+        ),
+        _pack_ascii(code_layout_id),
+        _pack_ascii(checksum_layout_id),
+        _pack_ascii("e2e-test-v2"),
+        _pack_ascii(base_xmlid),
+    ]
+    for sec_id, addr, size in sections:
+        chunks.append(struct.pack(">BII", _VQBH_V2_SECTION_CODES[sec_id], addr, size))
+    for start, end in flash_windows:
+        chunks.append(struct.pack(">II", start, end))
+    body = b"".join(chunks)
+    total_size = _VQBH_PREFIX_SIZE + len(body)
+    zero_hdr = struct.pack(">4sHHI", _VQBH_MAGIC, _VQBH_VERSION_V2, total_size, 0)
+    crc = zlib.crc32(zero_hdr + body) & 0xFFFFFFFF
+    return struct.pack(">4sHHI", _VQBH_MAGIC, _VQBH_VERSION_V2, total_size, crc) + body
 
 
 def _embed_jk08a_ms_lt_markers(buf: bytearray) -> None:
@@ -268,9 +348,46 @@ def _build_resolver_images_and_custom_pack(
     vqbh_buf = bytearray(jk_patched_legacy)
     _stamp_repeated_rom_id(vqbh_buf, "9ZZ9Z")
     vqbh_buf[0x7500] ^= 0x5A
-    vqbh_hdr = _encode_vqbh("7mfk", "sh7058_7mfkavn86", base_xmlid="JK08A")
+    # map_switching (0x01) | live_tuning (0x10) | mspe (0x20) = 0x31
+    vqbh_hdr = _encode_vqbh(
+        "7mfk",
+        "sh7058_7mfkavn86",
+        base_xmlid="JK08A",
+        features_mask=0x31,
+        features=("map_switching", "live_tuning"),
+    )
     vqbh_buf[_VQBH_TEST_ANCHOR : _VQBH_TEST_ANCHOR + len(vqbh_hdr)] = vqbh_hdr
     jk_patched_vqbh = recalculate_vq_rom_checksums(vqbh_buf, "JK08A")
+
+    # 4B. patched (VQBH v2 with relocated sections, NO legacy MSCF/MSPE/LTCF at canonical addrs):
+    #     proves VqRomImageResolver + VqRomDefinitionOverlayProvider materialize relocated tables
+    #     end-to-end inside live Studio + MCP (including --studio-bin).
+    reloc_buf = bytearray(jk_stock)
+    _stamp_repeated_rom_id(reloc_buf, "9ZZ9Z")
+    reloc_buf[0x7500] ^= 0x3C
+    reloc_buf[_JK08A_SLOT2_FUEL_COMP_ADDR : _JK08A_SLOT2_FUEL_COMP_ADDR + 256] = bytes([0xAA]) * 256
+    reloc_buf[_JK08A_RELOC_SLOT2_FUEL_COMP_ADDR : _JK08A_RELOC_SLOT2_FUEL_COMP_ADDR + 256] = (
+        bytes([132]) * 256
+    )
+    vqbh_v2_hdr = _encode_vqbh_v2(
+        "7mfk",
+        "sh7058_7mfkavn86",
+        base_xmlid="JK08A",
+        features_mask=0x31,
+        sections=(
+            ("MS_SLOTS", _JK08A_RELOC_MS_SLOTS_BASE, 4392),
+            ("MS_SLOTS_ALT", 0x0E6000, 320),
+            ("MS_CFG", 0x0E7000, 32),
+            ("MS_PE", 0x0E7200, 16),
+            ("LT_CFG", 0x0E7400, 128),
+        ),
+        lt_pool_ram_base=0xFFFF6600,
+        lt_pool_size=2560,
+        base_can_id=0x6E0,
+        flash_windows=((0x0E4000, 0x0E8000),),
+    )
+    reloc_buf[_VQBH_TEST_ANCHOR : _VQBH_TEST_ANCHOR + len(vqbh_v2_hdr)] = vqbh_v2_hdr
+    jk_patched_vqbh_v2_reloc = recalculate_vq_rom_checksums(reloc_buf, "JK08A")
 
     # 5. superseded: 1A35C -> 1A45B (SH7059 1.5 MiB) with real bootloader + key32 + boot_sum16.
     sup_buf = bytearray(build_vq_synthetic_rom("1ME3B", key32=_SUPERSEDED_1A35C_KEY32))
@@ -333,6 +450,7 @@ def _build_resolver_images_and_custom_pack(
         "calibration_variant": jk_variant,
         "patched_legacy": jk_patched_legacy,
         "patched_vqbh": jk_patched_vqbh,
+        "patched_vqbh_v2_reloc": jk_patched_vqbh_v2_reloc,
         "superseded": superseded_1a35c,
         "dat_no_bootloader": dat_1a35c,
         "unqualified_6gg0c_1ux0a": gg_1ux0a,
@@ -391,14 +509,21 @@ extract_dir = sys.argv[1]
 sys.path.insert(0, extract_dir)
 
 mod_pkg = importlib.import_module("vq_rom_builder")
+mod_types = importlib.import_module("vq_rom_builder._builder_types")
+mod_alloc = importlib.import_module("vq_rom_builder.allocator")
+mod_builder = importlib.import_module("vq_rom_builder.builder")
 mod_err = importlib.import_module("vq_rom_builder.errors")
+mod_fg = importlib.import_module("vq_rom_builder.feature_graph")
 mod_rel = importlib.import_module("vq_rom_builder.relocator")
 mod_id = importlib.import_module("vq_rom_builder.identify")
 mod_parse = importlib.import_module("vq_rom_builder._identify_parse")
 mod_mb = importlib.import_module("vq_rom_builder.mailbox")
+mod_vqbh = importlib.import_module("vq_rom_builder.vqbh")
+mod_hf_probe = importlib.import_module("hitachi_flasher.vqbh_probe")
 
 allowed_roots = sys.stdlib_module_names | set(sys.builtin_module_names) | {
     "vq_rom_builder",
+    "hitachi_flasher",
     "__main__",
 }
 non_stdlib_roots = sorted(
@@ -412,6 +537,16 @@ print(
             "non_stdlib_roots": non_stdlib_roots,
             "imported_symbols": {
                 "pkg_all_count": len(getattr(mod_pkg, "__all__", ())),
+                "build_plan_type": isinstance(getattr(mod_types, "BuildPlan", None), type),
+                "address_interval_type": isinstance(
+                    getattr(mod_alloc, "AddressInterval", None), type
+                ),
+                "min_patch_flash_addr": getattr(mod_alloc, "MIN_PATCH_FLASH_ADDR", None) == 0x8200,
+                "plan_build": callable(getattr(mod_builder, "plan_build", None)),
+                "build_rom": callable(getattr(mod_builder, "build_rom", None)),
+                "resolve_feature_subset": callable(
+                    getattr(mod_fg, "resolve_feature_subset", None)
+                ),
                 "identify_error": isinstance(getattr(mod_err, "IdentifyError", None), type),
                 "relocate_template": callable(getattr(mod_rel, "relocate_template", None)),
                 "classify_rom_image": callable(getattr(mod_id, "classify_rom_image", None)),
@@ -421,6 +556,13 @@ print(
                 "catalog_from_dicts": callable(getattr(mod_parse, "catalog_from_dicts", None)),
                 "allocate_mailboxes": callable(getattr(mod_mb, "allocate_mailboxes", None)),
                 "scan_mailbox_table": callable(getattr(mod_mb, "scan_mailbox_table", None)),
+                "encode_vqbh": callable(getattr(mod_vqbh, "encode_vqbh", None)),
+                "parse_vqbh": callable(getattr(mod_vqbh, "parse_vqbh", None)),
+                "rollback_vqbh_image": callable(getattr(mod_vqbh, "rollback_vqbh_image", None)),
+                "cal_region_patch_windows": callable(
+                    getattr(mod_hf_probe, "cal_region_patch_windows", None)
+                ),
+                "find_vqbh_in_image": callable(getattr(mod_hf_probe, "find_vqbh_in_image", None)),
             },
         }
     )
@@ -677,12 +819,16 @@ def test_vq_plugin_zip_packaging_rom_builder_and_sdk_contract(
     studio_bin: Path | None,
     tmp_path: Path,
 ) -> None:
-    """Verify nulz-plugin-vq v1.16.0+ ZIP contents, vq_rom_builder imports, and SDK 1.5 contract."""
+    """Verify nulz-plugin-vq v1.17.0+ ZIP contents, vq_rom_builder/vqbh_probe imports, and SDK."""
     zip_path = vq_plugin_package.zip_path
     with zipfile.ZipFile(zip_path, "r") as zf:
         names = set(zf.namelist())
         missing_rb = sorted(_EXPECTED_ROM_BUILDER_FILES - names)
         assert not missing_rb, f"Missing bundled vq_rom_builder modules in {zip_path}: {missing_rb}"
+        missing_hf = sorted(_EXPECTED_FLASHER_EXTRA_FILES - names)
+        assert not missing_hf, (
+            f"Missing bundled hitachi_flasher modules in {zip_path}: {missing_hf}"
+        )
 
         forbidden_hits = sorted(
             name for name in names if Path(name).name in _FORBIDDEN_BUILD_TIME_FILES
@@ -693,7 +839,7 @@ def test_vq_plugin_zip_packaging_rom_builder_and_sdk_contract(
         assert plugin_meta["id"] == _VQ_PLUGIN_ID
         assert plugin_meta["api_version"] == "1.5"
         ver = tuple(int(part) for part in str(plugin_meta["version"]).split(".")[:3])
-        assert ver >= (1, 16, 0), f"Expected nulz.vq >= 1.16.0, got {plugin_meta['version']!r}"
+        assert ver >= (1, 17, 0), f"Expected nulz.vq >= 1.17.0, got {plugin_meta['version']!r}"
         assert "rom_image_resolver" in set(plugin_meta["capabilities"])
 
         rom_index = json.loads(zf.read("data/rom-defs/index.json").decode("utf-8"))
@@ -702,6 +848,24 @@ def test_vq_plugin_zip_packaging_rom_builder_and_sdk_contract(
         code_layouts = rom_index["code_layouts"]
         assert len(code_layouts) >= 34
         assert len({e["code_fingerprint_sha256"] for e in code_layouts}) == len(code_layouts)
+        for entry in code_layouts:
+            anchor = entry.get("header_anchor_addr")
+            flash_size = int(entry["flash_size"])
+            assert (
+                isinstance(anchor, int)
+                and not isinstance(anchor, bool)
+                and anchor >= _CODE_REGION_START
+                and anchor + _VQBH_SLOT_SIZE <= flash_size
+            ), (
+                f"Invalid header_anchor_addr on code_layout "
+                f"{entry.get('code_layout_id')!r}: {anchor!r}"
+            )
+        anchor_by_layout = {
+            str(e["code_layout_id"]): int(e["header_anchor_addr"]) for e in code_layouts
+        }
+        assert anchor_by_layout["7mfk"] == 0x0E1A00
+        assert anchor_by_layout["jk78c"] == 0x0FF400
+        assert anchor_by_layout["1me3b"] == 0x17FE00
         qualified_count = sum(1 for e in code_layouts if e.get("qualified") is True)
         assert qualified_count >= 33
         gg0c = next(e for e in code_layouts if e["code_layout_id"] == "6gg0c")
@@ -717,6 +881,17 @@ def test_vq_plugin_zip_packaging_rom_builder_and_sdk_contract(
             )
             assert set(cs_map) == set(lay["roms"])
             assert all(isinstance(v, str) and bool(v) for v in cs_map.values())
+            ov_anchor = lay.get("header_anchor_addr")
+            assert (
+                isinstance(ov_anchor, int)
+                and not isinstance(ov_anchor, bool)
+                and ov_anchor >= _CODE_REGION_START
+                and ov_anchor + _VQBH_SLOT_SIZE <= int(lay["flash_size"])
+            ), (
+                f"Invalid header_anchor_addr on overlay layout "
+                f"{lay.get('layout_id')!r}: {ov_anchor!r}"
+            )
+            assert ov_anchor == anchor_by_layout[str(lay["layout_id"])]
 
     if studio_bin is None:
         contract_probe = _run_studio_python_json(
@@ -738,16 +913,23 @@ def test_vq_plugin_zip_packaging_rom_builder_and_sdk_contract(
         assert "api_incompatible" in contract_probe["v14_error_codes"]
         assert contract_probe["pyside_after_contract"] is False
 
-    # Always verify stdlib-only isolated import of vq_rom_builder (works under --studio-bin too).
+    # Always verify stdlib-only isolated import of vq_rom_builder + hitachi_flasher.vqbh_probe.
     extract_dir = tmp_path / "isolated_rom_builder"
-    _safe_extract_rom_builder(zip_path, extract_dir)
+    _safe_extract_zip_packages(zip_path, extract_dir)
     import_probe = _run_isolated_stdlib_import_probe(extract_dir)
     assert import_probe["non_stdlib_roots"] == [], (
-        f"Non-stdlib dependencies imported by vq_rom_builder: {import_probe['non_stdlib_roots']!r}"
+        f"Non-stdlib dependencies imported by vq_rom_builder/vqbh_probe: "
+        f"{import_probe['non_stdlib_roots']!r}"
     )
     symbols = import_probe["imported_symbols"]
     assert symbols["pkg_all_count"] > 0
     for key in (
+        "build_plan_type",
+        "address_interval_type",
+        "min_patch_flash_addr",
+        "plan_build",
+        "build_rom",
+        "resolve_feature_subset",
         "identify_error",
         "relocate_template",
         "classify_rom_image",
@@ -755,8 +937,13 @@ def test_vq_plugin_zip_packaging_rom_builder_and_sdk_contract(
         "catalog_from_dicts",
         "allocate_mailboxes",
         "scan_mailbox_table",
+        "encode_vqbh",
+        "parse_vqbh",
+        "rollback_vqbh_image",
+        "cal_region_patch_windows",
+        "find_vqbh_in_image",
     ):
-        assert symbols[key] is True, f"Missing expected vq_rom_builder symbol {key}: {symbols!r}"
+        assert symbols[key] is True, f"Missing expected bundled symbol {key}: {symbols!r}"
 
 
 def _assert_rom_info_dialog(
@@ -1043,6 +1230,65 @@ def test_vq_rom_image_resolver_match_kinds_and_fail_closed_e2e(
     exported_cs_rep = verify_vq_rom_checksums(exported_bytes, "JK08A")
     assert exported_cs_rep.valid is True
     assert {d.key: d.stored for d in exported_cs_rep.domains} != orig_patched_cs
+
+    # patched VQBH v2 with relocated sections (no legacy MSCF/LTCF at canonical addresses;
+    # runs under --studio-bin too): read + edit + export modifies relocated address only.
+    open_reloc = _parse_mcp_json(
+        mcp.call_tool(
+            "open_rom_session",
+            {"action": "open", "path": str(image_paths["patched_vqbh_v2_reloc"])},
+        )
+    )
+    assert open_reloc["rom_id"] == "JK08A"
+    assert open_reloc["match_kind"] == "patched"
+    assert open_reloc["code_layout_id"] == "7mfk"
+    reloc_feats = {str(f["id"]): f for f in open_reloc["detected_features"]}
+    assert {"map_switching", "live_tuning"} <= set(reloc_feats)
+    assert reloc_feats["map_switching"]["details"].get("mspe") is True
+    reloc_info = _parse_mcp_json(mcp.call_tool("get_rom_info", {}))
+    reloc_lt = reloc_info["live_tuning"]
+    assert reloc_lt["supported"] is True
+    assert int(reloc_lt["protocol_meta"]["pool_base"]) == 0xFFFF6600
+    assert int(reloc_lt["protocol_meta"]["pool_size"]) == 2560
+    assert int(reloc_lt["protocol_meta"]["config_addr"]) == 0x0E7400
+    reloc_tbl = _parse_mcp_json(
+        mcp.call_tool("read_rom_table", {"table_id": _JK08A_SLOT2_FUEL_COMP_ID})
+    )
+    assert abs(float(reloc_tbl["values"][0][0]) - 103.125) < 0.05
+    reloc_edit = _parse_mcp_json(
+        mcp.call_tool(
+            "edit_rom_cells",
+            {
+                "table_id": _JK08A_SLOT2_FUEL_COMP_ID,
+                "op": "set_cells",
+                "expected_revision": int(reloc_info["revision"]),
+                "rationale": "E2E VQBH v2 relocated table edit",
+                "updates": [{"row": 0, "col": 1, "value": 109.375}],
+            },
+        )
+    )
+    assert int(reloc_edit["revision"]) > int(reloc_info["revision"])
+    orig_reloc_bytes = image_paths["patched_vqbh_v2_reloc"].read_bytes()
+    reloc_exp_path = tmp_path / "patched_vqbh_v2_reloc_exported.bin"
+    reloc_exp_res = _parse_mcp_json(
+        mcp.call_tool(
+            "export_rom_bin",
+            {
+                "output_path": str(reloc_exp_path),
+                "recalculate_checksums": True,
+                "overwrite": True,
+                "rationale": "E2E VQBH v2 relocated export verification",
+            },
+        )
+    )
+    assert reloc_exp_res.get("exported") is True
+    assert reloc_exp_res["checksums"]["valid"] is True
+    reloc_exp_bytes = reloc_exp_path.read_bytes()
+    assert len(reloc_exp_bytes) == SH7058_ROM_SIZE
+    assert reloc_exp_bytes[:0x8200] == orig_reloc_bytes[:0x8200]
+    assert reloc_exp_bytes[_JK08A_RELOC_SLOT2_FUEL_COMP_ADDR + 1] == 140
+    assert reloc_exp_bytes[_JK08A_SLOT2_FUEL_COMP_ADDR + 1] == 0xAA
+    assert verify_vq_rom_checksums(reloc_exp_bytes, "JK08A").valid is True
 
     # SH7059 1ME3B live prefix-free check (retained vector_sum16 even under --studio-bin).
     orig_me3b_bytes = image_paths["me3b_prefix_free"].read_bytes()

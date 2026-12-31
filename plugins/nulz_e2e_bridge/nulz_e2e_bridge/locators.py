@@ -4,37 +4,34 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import Any
 
 from PySide6.QtCore import QObject, QPoint, Qt
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QAbstractButton,
-    QAbstractScrollArea,
-    QAbstractSlider,
-    QAbstractSpinBox,
     QApplication,
     QCheckBox,
-    QComboBox,
     QGroupBox,
     QLabel,
     QLineEdit,
-    QListWidget,
     QMenu,
     QMessageBox,
     QPlainTextEdit,
-    QProgressBar,
-    QTabBar,
-    QTableWidget,
-    QTabWidget,
     QTextEdit,
-    QTreeWidget,
     QWidget,
+)
+
+from ._widget_meta import (
+    optional_qt,  # noqa: F401
+    widget_scroll_info,
+    widget_selection_info,
+    widget_table_info,
+    widget_value,
 )
 
 VALID_SCOPES = frozenset({"auto", "popup", "modal", "window", "all"})
 MAX_WITHIN_DEPTH = 8
-_T = TypeVar("_T")
 
 _shiboken6: Any
 try:
@@ -88,11 +85,6 @@ class _LocatorSpec:
     text_contains: str | None
     scope: str
     visible_only: bool
-
-
-def optional_qt(value: _T | None) -> _T | None:
-    """Widen PySide6 stubs that declare nullable Qt C++ pointers as non-optional."""
-    return value
 
 
 def _strip_mnemonic(text: str) -> str:
@@ -162,44 +154,6 @@ def rect_to_dict(x: int, y: int, w: int, h: int) -> dict[str, int]:
     return {"x": int(x), "y": int(y), "w": int(w), "h": int(h)}
 
 
-def _widget_selection_info(widget: QWidget) -> tuple[str | None, int | None, int | None]:
-    if isinstance(widget, QComboBox):
-        return widget.currentText(), int(widget.currentIndex()), int(widget.count())
-    if isinstance(widget, (QTabBar, QTabWidget)):
-        idx = int(widget.currentIndex())
-        return (widget.tabText(idx) if idx >= 0 else ""), idx, int(widget.count())
-    if isinstance(widget, QTableWidget):
-        return None, int(widget.currentRow()), int(widget.rowCount())
-    if isinstance(widget, QListWidget):
-        return None, int(widget.currentRow()), int(widget.count())
-    if isinstance(widget, QTreeWidget):
-        return None, None, int(widget.topLevelItemCount())
-    return None, None, None
-
-
-def _widget_value(widget: QWidget) -> int | float | None:
-    if not isinstance(widget, (QAbstractSpinBox, QAbstractSlider, QProgressBar)):
-        return None
-    val_fn = getattr(widget, "value", None)
-    if not callable(val_fn):
-        return None
-    raw_val = val_fn()
-    return raw_val if isinstance(raw_val, (int, float)) else None
-
-
-def _widget_scroll_info(widget: QWidget) -> dict[str, int]:
-    if not isinstance(widget, QAbstractScrollArea):
-        return {}
-    vbar = optional_qt(widget.verticalScrollBar())
-    hbar = optional_qt(widget.horizontalScrollBar())
-    return {
-        "vertical_scroll": int(vbar.value()) if vbar is not None else 0,
-        "vertical_scroll_max": int(vbar.maximum()) if vbar is not None else 0,
-        "horizontal_scroll": int(hbar.value()) if hbar is not None else 0,
-        "horizontal_scroll_max": int(hbar.maximum()) if hbar is not None else 0,
-    }
-
-
 def widget_info(widget: QWidget) -> dict[str, Any]:
     """Serialize observable state and geometry of a QWidget."""
     geom = widget.geometry()
@@ -227,7 +181,7 @@ def widget_info(widget: QWidget) -> dict[str, Any]:
         else:
             check_state = "unchecked"
 
-    current_text, current_index, count = _widget_selection_info(widget)
+    current_text, current_index, count = widget_selection_info(widget)
     return {
         "class": type(widget).__name__,
         "ui_id": _widget_ui_id(widget),
@@ -243,13 +197,14 @@ def widget_info(widget: QWidget) -> dict[str, Any]:
         "current_text": current_text,
         "current_index": current_index,
         "count": count,
-        "value": _widget_value(widget),
+        "value": widget_value(widget),
         "geometry": rect_to_dict(geom.x(), geom.y(), geom.width(), geom.height()),
         "global_geometry": rect_to_dict(
             global_origin.x(), global_origin.y(), geom.width(), geom.height()
         ),
         "properties": _dynamic_properties(widget),
-        **_widget_scroll_info(widget),
+        **widget_scroll_info(widget),
+        **widget_table_info(widget),
     }
 
 
