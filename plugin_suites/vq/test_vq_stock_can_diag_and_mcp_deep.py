@@ -1,4 +1,4 @@
-"""Deep E2E tests for VQ stock CAN (22 IDs), NCS services, chassis DTCs, events, dyno, and MCP."""
+"""Deep E2E tests for VQ stock CAN (23 IDs), NCS services, chassis DTCs, events, dyno, and MCP."""
 
 from __future__ import annotations
 
@@ -313,7 +313,7 @@ def _add_road_dyno_widget(client: BridgeClient, title: str) -> str:
     return str(new_id)
 
 
-def test_vq_stock_can_22_ids_and_live_decoded_channels(
+def test_vq_stock_can_23_ids_and_live_decoded_channels(
     studio_launcher: Callable[..., StudioSession],
     vq_plugin_dir: Path,
 ) -> None:
@@ -327,9 +327,9 @@ def test_vq_stock_can_22_ids_and_live_decoded_channels(
                 throttle_pct=50.0,
                 vehicle_speed_kmh=84.5,
                 wheel_speed_fl_kmh=84.0,
-                wheel_speed_fr_kmh=84.5,
-                wheel_speed_rl_kmh=85.5,
-                wheel_speed_rr_kmh=86.0,
+                wheel_speed_fr_kmh=86.5,
+                wheel_speed_rl_kmh=85.0,
+                wheel_speed_rr_kmh=87.5,
                 steering_angle_deg=-23.5,
                 lateral_g=0.45,
                 yaw_rate_deg_s=-12.4,
@@ -360,6 +360,7 @@ def test_vq_stock_can_22_ids_and_live_decoded_channels(
                 throttle_monitor_182=42,
                 ecm_182_shift_tcc_inhibit=True,
                 cold_fast_idle_garage_gate=True,
+                awd_clutch_cmd_raw=28,
                 attesa_snow_lock=True,
                 ecm_1f9_status=True,
                 tcs_gear_keep=True,
@@ -379,21 +380,24 @@ def test_vq_stock_can_22_ids_and_live_decoded_channels(
                 atf_temp_c=85.0,
                 tcm_diag_mux_tag=0x10,
                 tcm_diag_mux_data=0x52,
+                parking_brake=True,
+                odometer_km=142350,
             )
 
         _session, mcp = _connect_live_virtual_can(studio_launcher, vq_plugin_dir, server)
         frames = server.broadcast_stock_can_frames()
         emitted_ids = {can_id for can_id, _payload in frames}
         assert emitted_ids == set(VQ_STOCK_CAN_IDS)
-        assert len(frames) == 22
+        assert len(frames) == 23
+        assert 0x5C5 in emitted_ids
 
         _wait_for_live_values(
             mcp,
             {
                 "wheel_speed_fl_kmh": (84.0, 0.2),
-                "wheel_speed_fr_kmh": (84.5, 0.2),
-                "wheel_speed_rl_kmh": (85.5, 0.2),
-                "wheel_speed_rr_kmh": (86.0, 0.2),
+                "wheel_speed_fr_kmh": (86.5, 0.2),
+                "wheel_speed_rl_kmh": (85.0, 0.2),
+                "wheel_speed_rr_kmh": (87.5, 0.2),
                 "steering_angle_deg": (-23.5, 0.2),
                 "lateral_g": (0.45, 0.02),
                 "yaw_rate_deg_s": (-12.4, 0.3),
@@ -424,6 +428,7 @@ def test_vq_stock_can_22_ids_and_live_decoded_channels(
                 "throttle_monitor_182": (42.0, 0.5),
                 "ecm_182_shift_tcc_inhibit": (1.0, 0.01),
                 "cold_fast_idle_garage_gate": (1.0, 0.01),
+                "awd_clutch_cmd_raw": (28.0, 0.01),
                 "attesa_snow_lock": (1.0, 0.01),
                 "ecm_1f9_status": (1.0, 0.01),
                 "tcs_gear_keep": (1.0, 0.01),
@@ -445,6 +450,8 @@ def test_vq_stock_can_22_ids_and_live_decoded_channels(
                 "mil_on_551": (1.0, 0.01),
                 "atf_temp_c": (85.0, 0.5),
                 "tcm_diag_mux_data": (82.0, 0.01),
+                "parking_brake": (1.0, 0.01),
+                "odometer_km": (142350.0, 0.5),
             },
             timeout=10.0,
         )
@@ -589,7 +596,7 @@ def test_vq_additional_diag_modules_abs_meter_bcm_ipdm(
             settings_overrides=_virtual_can_settings(addr, listen_only=False),
         )
         client = session.client
-        mcp = session.mcp_http()
+        mcp = session.mcp_http(timeout=30.0)
         mcp.initialize()
 
         for idx, (mod_key, target_id, _dtc_code, _expected_prefix) in enumerate(module_cases):
@@ -617,6 +624,119 @@ def test_vq_additional_diag_modules_abs_meter_bcm_ipdm(
             stats = ctrl.get_stats()
         for mod_key, _target_id, _dtc_code, _expected_prefix in module_cases:
             assert stats["module_dtc_counts"][mod_key] == 0
+    finally:
+        server.stop()
+
+
+def test_vq_ncs_clear_dtcs_kwp_and_uds_group_fallbacks(
+    studio_launcher: Callable[..., StudioSession],
+    vq_plugin_dir: Path,
+) -> None:
+    """Verify NissanNcsSession.clear_dtcs() 14 FF 00 -> 14 FF FF -> 14 FF FF FF fallbacks."""
+    server = VirtualHitachiServer(host="127.0.0.1", port=0, broadcast_hz=0.0, cal_id="JK08A")
+    server.start()
+    try:
+        with VirtualEcuControlClient(server.host, server.port) as ctrl:
+            # BCM (0x745): rejects 14 FF 00 (NRC 0x12) -> falls back to KWP2000 14 FF FF.
+            ctrl.command(
+                "set_module_dtcs",
+                module="bcm",
+                dtcs=[0xB210],
+                clear_reject_pdus={"14FF00": 0x12},
+                clear_logs=True,
+            )
+            # IPDM E/R (0x74D): rejects 14 FF 00 (0x31) and 14 FF FF (0x12) -> UDS 14 FF FF FF.
+            ctrl.command(
+                "set_module_dtcs",
+                module="ipdm",
+                dtcs=[0xC140],
+                clear_reject_pdus={"14FF00": 0x31, "14FFFF": 0x12},
+                clear_logs=True,
+            )
+            # ABS (0x740): NRC 0x13 (length) on 14 FF 00 skips duplicate 2B 14 FF FF -> 14 FF FF FF.
+            ctrl.command(
+                "set_module_dtcs",
+                module="abs",
+                dtcs=[0xC110],
+                clear_reject_pdus={"14FF00": 0x13},
+                clear_logs=True,
+            )
+            # Meter (0x743): non-group NRC 0x22 stops immediately without widening/fallback.
+            ctrl.command(
+                "set_module_dtcs",
+                module="meter",
+                dtcs=[0xC120],
+                clear_reject_pdus={"14FF00": 0x22},
+                clear_logs=True,
+            )
+
+        addr = f"{server.host}:{server.port}"
+        session = studio_launcher(
+            demo=False,
+            no_auto_connect=True,
+            extra_plugin_dirs=(_ECU_PACK_DIR, vq_plugin_dir),
+            extra_enabled_plugins=(_ECU_PACK_ID, _VQ_PLUGIN_ID),
+            extra_env={"NULZ_E2E_VIRTUAL_ECU_ADDR": addr},
+            settings_overrides=_virtual_can_settings(addr, listen_only=False),
+        )
+        client = session.client
+        mcp = session.mcp_http(timeout=30.0)
+        mcp.initialize()
+
+        for target_id in ("nissan.vq.bcm", "nissan.vq.ipdm", "nissan.vq.abs"):
+            res = _call_diag_tool_with_confirm(
+                client,
+                mcp,
+                "clear_dtcs",
+                {"target_id": target_id, "rationale": f"Fallback clear {target_id}"},
+                allow_session=False,
+            )
+            assert res["approved"] is True
+            assert res["cleared"] is True, res
+
+        # Meter returns NRC 0x22 immediately; clear_dtcs must fail without sending 14 FF FF.
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(
+                mcp.call_tool,
+                "clear_dtcs",
+                {"target_id": "nissan.vq.meter", "rationale": "Verify NRC 0x22 stops"},
+            )
+            try:
+                client.wait_for_modal(ui_id="dialog.can_confirm", timeout=15.0)
+                client.click({"ui_id": "dialog.can_confirm.approve_once_btn"})
+                client.wait_for_no_modal(timeout=15.0)
+                meter_res = future.result(timeout=20.0)
+            except Exception:
+                if (client.get_state().get("active_modal") or {}).get(
+                    "ui_id"
+                ) == "dialog.can_confirm":
+                    client.dialog_action("reject")
+                    client.wait_for_no_modal(timeout=5.0)
+                raise
+
+        if meter_res.get("isError"):
+            err_text = str(meter_res["content"][0]["text"])
+            assert "0x22" in err_text or "22" in err_text or "conditions" in err_text.lower(), (
+                err_text
+            )
+        else:
+            parsed_meter = _parse_mcp_json(meter_res)
+            assert parsed_meter.get("cleared") is False, parsed_meter
+
+        with VirtualEcuControlClient(server.host, server.port) as ctrl:
+            stats = ctrl.get_stats()
+        assert stats["module_dtc_counts"]["bcm"] == 0
+        assert stats["module_dtc_counts"]["ipdm"] == 0
+        assert stats["module_dtc_counts"]["abs"] == 0
+        assert stats["module_dtc_counts"]["meter"] == 1
+        logs = stats["module_clear_pdu_logs"]
+        assert logs["bcm"] == ["14FF00", "14FFFF"]
+        assert logs["ipdm"] == ["14FF00", "14FFFF", "14FFFFFF"]
+        assert logs["abs"] == ["14FF00", "14FFFFFF"]
+        # NRC 0x22 retries 14 FF 00 once in 0x10 0xFB without widening to 14 FF FF / 14 FF FF FF.
+        assert logs["meter"] == ["14FF00", "14FF00"]
     finally:
         server.stop()
 

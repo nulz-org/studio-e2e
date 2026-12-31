@@ -958,3 +958,89 @@ def test_virtual_ecu_ssm2_can_0xaa_init_nrc_overrides_and_kline(
     with VirtualEcuKlineLink(proc.host, proc.port) as kline_link:
         assert _ssm_kline_exchange(kline_link, b"\xbf") == init_bf
         assert _ssm_kline_exchange(kline_link, b"\xaa") == b"\x7f\xaa\x11"
+
+
+def test_mock_cli_gate_file_handles_spaces_and_fails_on_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify E2E_GATE_FILE supports paths with spaces (env & quoted) and errors on timeout."""
+    from lab.mock_cli_agent import GATE_DIR_ENV, GATE_FILE_TRIGGER, GATE_TIMEOUT_ENV
+    from lab.mock_cli_agent._triggers import TurnCtx
+
+    class _DummyIo:
+        def wait_slow_turn(self, delay_s: float, _on_cancel: object) -> bool:
+            time.sleep(min(delay_s, 0.02))
+            return False
+
+    spaced_dir = tmp_path / "dir with spaces"
+    spaced_dir.mkdir(parents=True)
+
+    # 1. NULZ_E2E_GATE_DIR + filename resolves safely inside a directory with spaces.
+    gate_env = spaced_dir / "gate_env.release"
+    gate_env.write_text("ok", encoding="utf-8")
+    monkeypatch.setenv(GATE_DIR_ENV, str(spaced_dir))
+    monkeypatch.setenv(GATE_TIMEOUT_ENV, "1.0")
+    records_env: list[dict[str, object]] = []
+    ctx_env = TurnCtx(
+        engine="claude",
+        argv=(),
+        mcp_url="",
+        bearer_token="",
+        prompt=f"{GATE_FILE_TRIGGER}={gate_env.name} run",
+        prefix="MOCK_OK",
+        record_fn=lambda row: records_env.append(dict(row)),
+    )
+    cancelled_env = ctx_env.run_triggers(
+        _DummyIo(),
+        request_permission=lambda: "allow",
+        on_cancel=lambda _m: False,
+    )
+    assert cancelled_env is False
+    assert ctx_env.error_message == ""
+    assert "GATE_RELEASED" in ctx_env.extra_lines
+
+    # 2. Quoted absolute path with spaces also resolves without NULZ_E2E_GATE_DIR.
+    monkeypatch.delenv(GATE_DIR_ENV, raising=False)
+    gate_quoted = spaced_dir / "gate quoted.release"
+    gate_quoted.write_text("ok", encoding="utf-8")
+    ctx_quoted = TurnCtx(
+        engine="claude",
+        argv=(),
+        mcp_url="",
+        bearer_token="",
+        prompt=f'{GATE_FILE_TRIGGER}="{gate_quoted}" run',
+        prefix="MOCK_OK",
+        record_fn=lambda _row: None,
+    )
+    cancelled_q = ctx_quoted.run_triggers(
+        _DummyIo(),
+        request_permission=lambda: "allow",
+        on_cancel=lambda _m: False,
+    )
+    assert cancelled_q is False
+    assert ctx_quoted.error_message == ""
+    assert "GATE_RELEASED" in ctx_quoted.extra_lines
+
+    # 3. Missing gate file times out with an explicit error instead of emitting GATE_RELEASED.
+    monkeypatch.setenv(GATE_DIR_ENV, str(spaced_dir))
+    monkeypatch.setenv(GATE_TIMEOUT_ENV, "0.12")
+    records_to: list[dict[str, object]] = []
+    ctx_to = TurnCtx(
+        engine="claude",
+        argv=(),
+        mcp_url="",
+        bearer_token="",
+        prompt=f"{GATE_FILE_TRIGGER}=never_created.release run",
+        prefix="MOCK_OK",
+        record_fn=lambda row: records_to.append(dict(row)),
+    )
+    cancelled_to = ctx_to.run_triggers(
+        _DummyIo(),
+        request_permission=lambda: "allow",
+        on_cancel=lambda _m: False,
+    )
+    assert cancelled_to is False
+    assert "timed out" in ctx_to.error_message.lower()
+    assert "GATE_RELEASED" not in ctx_to.extra_lines
+    assert records_to and records_to[-1].get("error") == ctx_to.error_message

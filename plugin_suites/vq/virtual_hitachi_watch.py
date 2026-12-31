@@ -46,7 +46,10 @@ VQ_STOCK_CAN_IDS: tuple[int, ...] = (
     0x421,
     0x551,
     0x560,
+    0x5C5,
 )
+
+_WHEEL_SPEED_FACTOR = 0.00512
 
 EXTRA_DIAG_MODULES: dict[str, tuple[int, int, bytes]] = {
     "abs": (0x740, 0x760, b"47660JK00A"),
@@ -147,12 +150,14 @@ _INT_FIELDS: frozenset[str] = frozenset(
         "tcm_shift_raw",
         "ecm_180_torque_ctrl_status",
         "throttle_monitor_182",
+        "awd_clutch_cmd_raw",
         "ascd_button",
         "brake_pressure_raw",
         "vdc_status_raw",
         "dashboard_state",
         "tcm_diag_mux_tag",
         "tcm_diag_mux_data",
+        "odometer_km",
     }
 )
 _BOOL_FIELDS: frozenset[str] = frozenset(
@@ -189,6 +194,7 @@ _BOOL_FIELDS: frozenset[str] = frozenset(
         "brake_switch",
         "bcm_brake_switch",
         "mil_on_551",
+        "parking_brake",
     }
 )
 
@@ -560,12 +566,16 @@ class VirtualDiagModule:
     session: int = 0x81
     dtcs: list[tuple[int, int]] = field(default_factory=list)
     freeze_frame: dict[int, bytes] = field(default_factory=dict)
+    clear_reject_pdus: dict[bytes, int] = field(default_factory=dict)
+    clear_pdu_log: list[str] = field(default_factory=list)
     link: IsoTpEcuLink = field(default_factory=IsoTpEcuLink)
 
     def reset(self) -> None:
         self.session = 0x81
         self.dtcs.clear()
         self.freeze_frame.clear()
+        self.clear_reject_pdus.clear()
+        self.clear_pdu_log.clear()
         self.link.reset()
 
     def handle_pdu(self, pdu: bytes, on_clear: Callable[[], None]) -> bytes | None:
@@ -596,15 +606,20 @@ class VirtualDiagModule:
                 data = struct.pack(">HBB", self.dtcs[0][0], 0x40, 0x80)
             resp = b"\x7f\x12\x22" if data is None else bytes((0x52, ff_no, pid)) + data
         elif sid == 0x14 and len(pdu) in (3, 4):
-            self.dtcs.clear()
-            self.freeze_frame.clear()
-            on_clear()
-            resp = b"\x54" + pdu[1:]
+            self.clear_pdu_log.append(pdu.hex().upper())
+            reject_nrc = self.clear_reject_pdus.get(pdu)
+            if reject_nrc is not None:
+                resp = bytes((0x7F, 0x14, reject_nrc & 0xFF))
+            else:
+                self.dtcs.clear()
+                self.freeze_frame.clear()
+                on_clear()
+                resp = b"\x54" + pdu[1:]
         return bytes((0x7F, sid, 0x11)) if resp is None else resp
 
 
 def encode_stock_can_frames(st: Any) -> list[tuple[int, bytes]]:
-    """Emit all 22 standard ``VQ_STOCK_CAN_IDS`` frames matching ``vq-telemetry-def.json``."""
+    """Emit all 23 standard ``VQ_STOCK_CAN_IDS`` frames matching ``vq-telemetry-def.json``."""
     pack = struct.pack
     rpm_raw = _clamp(st.rpm * 8.0, 0, 0xFFFE)
     vss_raw = _clamp(st.vehicle_speed_kmh * 100.0, 0, 0xFFFE)
@@ -675,6 +690,7 @@ def encode_stock_can_frames(st: Any) -> list[tuple[int, bytes]]:
     _pack_msb0(b182, 50, 1, 1 if st.cold_fast_idle_garage_gate else 0)
 
     b1a5 = bytearray(8)
+    b1a5[2] = st.awd_clutch_cmd_raw & 0xFF
     _pack_msb0(b1a5, 26, 2, 3 if st.attesa_snow_lock else 0)
 
     b1f9 = bytearray(8)
@@ -718,6 +734,10 @@ def encode_stock_can_frames(st: Any) -> list[tuple[int, bytes]]:
     b560[1] = st.tcm_diag_mux_tag & 0xFF
     b560[2] = st.tcm_diag_mux_data & 0xFF
 
+    b5c5 = bytearray(8)
+    b5c5[0] = 0x44 if st.parking_brake else 0x40
+    b5c5[1:4] = (st.odometer_km & 0xFFFFFF).to_bytes(3, "big")
+
     lat_raw = _clamp((163.835 - st.lateral_g) / 0.005, 0, 0xFFFF)
     yaw_raw = _clamp((6553.4 - st.yaw_rate_deg_s) / 0.2, 0, 0xFFFF)
     steer_raw = _clamp(st.steering_angle_deg / 0.1, -32768, 32767)
@@ -743,15 +763,21 @@ def encode_stock_can_frames(st: Any) -> list[tuple[int, bytes]]:
             0x284,
             pack(
                 ">HHHH",
-                _clamp(ws_fl * 200.0, 0, 0xFFFE),
-                _clamp(ws_fr * 200.0, 0, 0xFFFE),
+                _clamp(ws_fr / _WHEEL_SPEED_FACTOR, 0, 0xFFFE),
+                _clamp(ws_fl / _WHEEL_SPEED_FACTOR, 0, 0xFFFE),
                 vss_raw,
                 0,
             ),
         ),
         (
             0x285,
-            pack(">HHHH", _clamp(ws_rl * 200.0, 0, 0xFFFE), _clamp(ws_rr * 200.0, 0, 0xFFFE), 0, 0),
+            pack(
+                ">HHHH",
+                _clamp(ws_rr / _WHEEL_SPEED_FACTOR, 0, 0xFFFE),
+                _clamp(ws_rl / _WHEEL_SPEED_FACTOR, 0, 0xFFFE),
+                0,
+                0,
+            ),
         ),
         (0x2A0, pack(">BHH3x", 0, lat_raw, yaw_raw)),
         (0x2B4, pack(">H6x", _clamp(st.brake_pressure_raw, 0, 0xFFFF))),
@@ -775,6 +801,7 @@ def encode_stock_can_frames(st: Any) -> list[tuple[int, bytes]]:
             ),
         ),
         (0x560, bytes(b560)),
+        (0x5C5, bytes(b5c5)),
     ]
 
 
@@ -786,7 +813,7 @@ def encode_vq_v3_frames(
     protocol_version: int,
     schema_crc16: int,
 ) -> list[tuple[int, bytes]]:
-    """Encode ``0x6F0..0x6F8``, 22 stock Nissan CAN frames, and active ``0x6F9`` watch frames."""
+    """Encode ``0x6F0..0x6F8``, 23 stock Nissan CAN frames, and active ``0x6F9`` watch frames."""
     if not getattr(st, "vq_stream_enabled", True):
         return encode_stock_can_frames(st)
     st.seq8 = (st.seq8 + 1) & 0xFF

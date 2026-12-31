@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 
 from ._widget_meta import (
     optional_qt,  # noqa: F401
+    widget_combo_info,
     widget_scroll_info,
     widget_selection_info,
     widget_table_info,
@@ -203,6 +204,7 @@ def widget_info(widget: QWidget) -> dict[str, Any]:
             global_origin.x(), global_origin.y(), geom.width(), geom.height()
         ),
         "properties": _dynamic_properties(widget),
+        **widget_combo_info(widget),
         **widget_scroll_info(widget),
         **widget_table_info(widget),
     }

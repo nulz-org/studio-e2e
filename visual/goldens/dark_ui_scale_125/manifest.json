@@ -13,21 +13,21 @@
       "dpr": 1.0,
       "file": "channels_dock_open.png",
       "height": 900,
-      "sha256": "f43190393ed69600a1f154a24c9ae6e22bcebbcd54559a70fa8ccc0d229239a6",
+      "sha256": "c3b014c0b1bbb26ac2e5c2dd67ec10f01265aceb557658b3c1b2c17e3542a526",
       "width": 1440
     },
     "main_replay_stopped": {
       "dpr": 1.0,
       "file": "main_replay_stopped.png",
       "height": 900,
-      "sha256": "b0a99568735a6ec801e8eefe0bc51a658f565fcec3069880e8f4b2849df9310c",
+      "sha256": "7aa568ab77b073797009f7f871db5339517de86d54d474f0fd1cb9d6015a1eea",
       "width": 1440
     },
     "workspace_canvas": {
       "dpr": 1.0,
       "file": "workspace_canvas.png",
       "height": 1014,
-      "sha256": "f4acbe406c1efb242b960f1c8384aaed6ab8dd56a381116497c3245049cec32f",
+      "sha256": "06c87f4305f7dfe33400909afa90b72c86c3f69ea2b8208639c00ae92660bc27",
       "width": 1388
     }
   }

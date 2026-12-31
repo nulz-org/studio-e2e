@@ -1354,7 +1354,7 @@ def test_virtual_hitachi_stock_can_22_ids_and_ncs_extended() -> None:
         },
     )
     stock = dict(core.emit_stock_can_frames())
-    assert set(stock.keys()) == set(VQ_STOCK_CAN_IDS) and len(stock) == 22
+    assert set(stock.keys()) == set(VQ_STOCK_CAN_IDS) and len(stock) == 23
     assert struct.unpack_from("<h", stock[0x002], 0)[0] == -245
     assert ((stock[0x160][0] << 4) | (stock[0x160][1] >> 4)) == 1300
     assert (((stock[0x160][1] & 0x0F) << 8) | stock[0x160][2]) == 720
@@ -1369,8 +1369,8 @@ def test_virtual_hitachi_stock_can_22_ids_and_ncs_extended() -> None:
     assert (((stock[0x180][3] & 0x0F) << 8) | stock[0x180][4]) == 820
     assert (stock[0x1A5][3] & 0x30) == 0x30 and (stock[0x1F9][0] & 0x08) == 0x08
     assert (stock[0x245][3] & 0x18) == 0x00 and (stock[0x2DE][1] & 0x04) == 0x04
-    assert struct.unpack_from(">HH", stock[0x284], 0) == (14000, 14200)
-    assert struct.unpack_from(">HH", stock[0x285], 0) == (14800, 15000)
+    assert struct.unpack_from(">HH", stock[0x284], 0) == (13867, 13672)
+    assert struct.unpack_from(">HH", stock[0x285], 0) == (14648, 14453)
     lat_raw, yaw_raw = struct.unpack_from(">HH", stock[0x2A0], 1)
     assert 163.835 - lat_raw * 0.005 == pytest.approx(0.42, abs=0.01)
     assert 6553.4 - yaw_raw * 0.2 == pytest.approx(12.6, abs=0.25)

@@ -1158,7 +1158,7 @@ def test_target_scoped_dtc_manager_scan_all_freeze_frame_clear_nrc23_and_mcp(
 
             combo_info = client.get_widget_info({"ui_id": "dialog.dtc.session"})
             assert "All Compatible Modules" in str(combo_info.get("current_text", ""))
-            assert client.get_widget_info({"ui_id": "dialog.dtc.clear_btn"}).get("enabled") is False
+            assert client.get_widget_info({"ui_id": "dialog.dtc.clear_btn"}).get("enabled") is True
             assert (
                 client.get_widget_info({"ui_id": "dialog.dtc.freeze_btn"}).get("enabled") is False
             )

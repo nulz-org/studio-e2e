@@ -72,6 +72,26 @@ def widget_scroll_info(widget: QWidget) -> dict[str, int]:
     }
 
 
+def widget_combo_info(widget: QWidget) -> dict[str, Any]:
+    if not isinstance(widget, QComboBox):
+        return {}
+    items: list[dict[str, Any]] = []
+    for idx in range(widget.count()):
+        raw_data = widget.itemData(idx)
+        data = raw_data if isinstance(raw_data, (str, int, float, bool)) else None
+        raw_tip = widget.itemData(idx, Qt.ItemDataRole.ToolTipRole)
+        items.append(
+            {
+                "index": idx,
+                "text": widget.itemText(idx),
+                "tooltip": str(raw_tip) if isinstance(raw_tip, str) else "",
+                "has_icon": not widget.itemIcon(idx).isNull(),
+                "data": data,
+            }
+        )
+    return {"items": items}
+
+
 def widget_table_info(widget: QWidget) -> dict[str, Any]:
     if not isinstance(widget, QTableWidget):
         return {}
@@ -88,6 +108,13 @@ def widget_table_info(widget: QWidget) -> dict[str, Any]:
     else:
         sort_section = -1
         sort_order = None
+    col_count = int(widget.columnCount())
+    col_widths = [int(widget.columnWidth(c)) for c in range(col_count)]
+    col_headers: list[str] = []
+    for c in range(col_count):
+        h_item = optional_qt(widget.horizontalHeaderItem(c))
+        col_headers.append(h_item.text() if h_item is not None else "")
+    vp = optional_qt(widget.viewport())
     return {
         "word_wrap": bool(widget.wordWrap()),
         "text_elide_mode": _ELIDE_MODE_NAMES.get(
@@ -97,4 +124,8 @@ def widget_table_info(widget: QWidget) -> dict[str, Any]:
         "sort_indicator_shown": indicator_shown,
         "sort_indicator_section": sort_section,
         "sort_indicator_order": sort_order,
+        "column_count": col_count,
+        "column_widths": col_widths,
+        "column_headers": col_headers,
+        "viewport_width": int(vp.width()) if vp is not None else 0,
     }

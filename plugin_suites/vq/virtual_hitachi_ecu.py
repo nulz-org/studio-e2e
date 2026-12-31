@@ -1,6 +1,6 @@
 """Standalone virtual Hitachi SH7058/SH7059 ECM + RE5R05A MPC555 TCM simulator.
 
-Provides VQ CAN v3 broadcast telemetry (``0x6F0..0x6F9``), all 22 stock Nissan CAN IDs,
+Provides VQ CAN v3 broadcast telemetry (``0x6F0..0x6F9``), all 23 stock Nissan CAN IDs,
 ``vq.ramtune_v1`` (``0x6FF``/``0x6FE``), ``vq.watch_v3`` (``0x6FF``/``0x6F9``), Nissan NCS
 (``0x10``/``0x21``/``0x22``/``0x23``/``0x2C``/``0x30``/``0x3B``/``0xAC``), Hitachi bootloader
 and opt-in ``10 FA`` ST M95320 EEPROM RAM-kernel (``0x7E0``/``0x7E8``), ABS/Meter/BCM/IPDM
@@ -230,6 +230,7 @@ class VirtualHitachiVqState:
     throttle_monitor_182: int = 0
     ecm_182_shift_tcc_inhibit: bool = False
     cold_fast_idle_garage_gate: bool = False
+    awd_clutch_cmd_raw: int = 0
     attesa_snow_lock: bool = False
     ecm_1f9_status: bool = False
     ascd_button: int = 32
@@ -263,6 +264,8 @@ class VirtualHitachiVqState:
     atf_temp_c: float = 80.0
     tcm_diag_mux_tag: int = 0x10
     tcm_diag_mux_data: int = ord("R")
+    parking_brake: bool = False
+    odometer_km: int = 128450
     ecm_dtcs: list[tuple[int, int]] = field(default_factory=list)
     tcm_can_dtcs: list[tuple[int, int]] = field(default_factory=list)
     tcm_kline_dtcs: list[tuple[int, int]] = field(default_factory=list)
@@ -302,6 +305,8 @@ class VirtualHitachiVqState:
     tcm_kline_allow_0xac: bool = True
     tcm_kline_allow_0x2c: bool = True
     tcm_kline_allow_0x12: bool = True
+    tcm_kline_drop_0xac: bool = False
+    tcm_kline_allow_0x3e: bool = True
     tcm_kline_sid14_levels: list[int] = field(default_factory=list)
     tcm_kline_pdu_log: list[str] = field(default_factory=list)
     tcm_bl: VirtualTcmBootloaderState = field(default_factory=VirtualTcmBootloaderState)
@@ -382,11 +387,11 @@ class VirtualHitachiVqCore:
         st.in_bootloader = not (boot_ok and (tail_ok or not tail_erased))
 
     def emit_stock_can_frames(self) -> list[tuple[int, bytes]]:
-        """Emit valid frames for all 22 ``VQ_STOCK_CAN_IDS`` from current state."""
+        """Emit valid frames for all 23 ``VQ_STOCK_CAN_IDS`` from current state."""
         return encode_stock_can_frames(self.state)
 
     def broadcast_frames(self) -> list[tuple[int, bytes]]:
-        """Return VQ CAN v3 (``0x6F0..0x6F9``) and all 22 stock Nissan CAN frames."""
+        """Return VQ CAN v3 (``0x6F0..0x6F9``) and all 23 stock Nissan CAN frames."""
         self.state.stats["broadcast_ticks"] += 1
         return encode_vq_v3_frames(
             self.state,
@@ -777,6 +782,13 @@ class VirtualHitachiVqCore:
                     int(k, 0) if isinstance(k, str) else int(k): bytes.fromhex(str(v))
                     for k, v in msg["freeze_frame"].items()
                 }
+            if isinstance(msg.get("clear_reject_pdus"), dict):
+                mod.clear_reject_pdus = {
+                    bytes.fromhex(str(k)): int(v, 0) if isinstance(v, str) else int(v)
+                    for k, v in msg["clear_reject_pdus"].items()
+                }
+            if msg.get("clear_logs"):
+                mod.clear_pdu_log.clear()
         return {"ok": True, "module": name, "dtc_count": len(dtcs)}
 
     def _cmd_set_fault(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -929,6 +941,9 @@ class VirtualHitachiVqCore:
             "tcm_rom_sha256": hashlib.sha256(st.tcm_rom).hexdigest(),
             "tcm_boot_sha256": hashlib.sha256(st.tcm_rom[:MPC555_BOOT_END]).hexdigest(),
             "module_dtc_counts": {name: len(mod.dtcs) for name, mod in self.modules.items()},
+            "module_clear_pdu_logs": {
+                name: list(mod.clear_pdu_log) for name, mod in self.modules.items()
+            },
             "active_tests_count": len(st.active_tests),
             "work_support_count": len(st.work_support),
             "stats": dict(st.stats),

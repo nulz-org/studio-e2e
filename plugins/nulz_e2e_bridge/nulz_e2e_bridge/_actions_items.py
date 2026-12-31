@@ -313,12 +313,7 @@ def _resolve_qtable_row(widget: QTableWidget, params: dict[str, Any], col: int) 
     raise BridgeError("BAD_REQUEST", "select_list_item on QTableWidget requires row/index/text")
 
 
-def _prepare_qtable_row(
-    widget: QTableWidget,
-    params: dict[str, Any],
-) -> tuple[dict[str, Any], Callable[[], None]]:
-    col = int(params.get("column", 0))
-    row = _resolve_qtable_row(widget, params, col)
+def _read_qtable_item_fields(widget: QTableWidget, row: int, col: int) -> dict[str, Any]:
     item = widget.item(row, col)
     item_text = item.text() if item is not None else ""
     item_tooltip = item.toolTip() if item is not None else ""
@@ -330,6 +325,35 @@ def _prepare_qtable_row(
         else None
     )
     diff_tag = str(raw_diff_tag) if isinstance(raw_diff_tag, str) and raw_diff_tag else None
+    check_state: str | None = None
+    if (
+        item is not None
+        and bool(item.flags() & Qt.ItemFlag.ItemIsUserCheckable)
+        and item.data(Qt.ItemDataRole.CheckStateRole) is not None
+    ):
+        raw_cs = item.checkState()
+        if raw_cs == Qt.CheckState.PartiallyChecked:
+            check_state = "partially_checked"
+        elif raw_cs == Qt.CheckState.Checked:
+            check_state = "checked"
+        else:
+            check_state = "unchecked"
+    return {
+        "text": item_text,
+        "tooltip": item_tooltip,
+        "user_data": user_data,
+        "diff_tag": diff_tag,
+        "check_state": check_state,
+    }
+
+
+def _prepare_qtable_row(
+    widget: QTableWidget,
+    params: dict[str, Any],
+) -> tuple[dict[str, Any], Callable[[], None]]:
+    col = int(params.get("column", 0))
+    row = _resolve_qtable_row(widget, params, col)
+    fields = _read_qtable_item_fields(widget, row, col)
     do_double_click = bool(params.get("double_click", False))
     do_right_click = bool(params.get("right_click", False))
     do_click = bool(params.get("click", False))
@@ -354,10 +378,8 @@ def _prepare_qtable_row(
     return {
         "row": row,
         "index": row,
-        "text": item_text,
-        "tooltip": item_tooltip,
-        "user_data": user_data,
-        "diff_tag": diff_tag,
+        "column": col,
+        **fields,
     }, _dispatch
 
 
@@ -382,6 +404,11 @@ def handle_select_list_item(
     if async_dispatch:
         return DeferredAction({"dispatched": True, **result}, dispatch)
     dispatch()
+    if isinstance(widget, QTableWidget) and _is_alive(widget):
+        row = int(result["row"])
+        col = int(result["column"])
+        if widget.item(row, col) is not None:
+            result.update(_read_qtable_item_fields(widget, row, col))
     return result
 
 

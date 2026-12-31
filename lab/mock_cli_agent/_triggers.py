@@ -7,6 +7,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,10 +35,17 @@ NEAR_LIMIT_TRIGGER = "E2E_NEAR_LIMIT"
 ERROR_TURN_TRIGGER = "E2E_ERROR_TURN"
 ECHO_AGREEMENTS_TRIGGER = "E2E_ECHO_AGREEMENTS"
 SLOW_TURN_TRIGGER = "E2E_SLOW_TURN"
+GATE_FILE_TRIGGER = "E2E_GATE_FILE"
+GATE_DIR_ENV = "NULZ_E2E_GATE_DIR"
+GATE_TIMEOUT_ENV = "NULZ_E2E_GATE_TIMEOUT_S"
+DEFAULT_GATE_TIMEOUT_S = 120.0
+PARTIAL_TEXT_TRIGGER = "E2E_PARTIAL_TEXT"
 QUESTION_SINGLE_RE = re.compile(r"\bE2E_ASK_QUESTION\b")
 QUESTION_MULTI_RE = re.compile(r"\bE2E_ASK_QUESTION_MULTI\b")
 QUESTION_LONG_RE = re.compile(r"\bE2E_ASK_QUESTION_LONG\b")
 _SLOW_TURN_RE = re.compile(r"\bE2E_SLOW_TURN(?:=([0-9]+(?:\.[0-9]+)?))?\b")
+_GATE_FILE_RE = re.compile(r'\bE2E_GATE_FILE=(?:"([^"]+)"|([^\s]+))')
+_PARTIAL_TEXT_RE = re.compile(r"\bE2E_PARTIAL_TEXT=([^\s]+)")
 _ATTACHMENT_ID_RE = re.compile(r"\batt[-_][A-Za-z0-9]+\b")
 _AUTO_TITLE_MARKERS = (
     "Generate a concise 2-5 word",
@@ -524,6 +532,58 @@ class TurnCtx:
             )
         return False
 
+    @staticmethod
+    def _resolve_gate_path(raw: str) -> Path:
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            gate_dir = os.environ.get(GATE_DIR_ENV, "").strip()
+            if gate_dir:
+                return Path(gate_dir) / candidate
+        return candidate
+
+    @staticmethod
+    def _parse_gate_timeout_s() -> float:
+        raw = os.environ.get(GATE_TIMEOUT_ENV, "").strip()
+        if not raw:
+            return DEFAULT_GATE_TIMEOUT_S
+        try:
+            val = float(raw)
+        except ValueError:
+            return DEFAULT_GATE_TIMEOUT_S
+        return val if val > 0.0 else DEFAULT_GATE_TIMEOUT_S
+
+    def _run_gate_file_trigger(
+        self,
+        user_text: str,
+        io: Any,  # noqa: ANN401
+        *,
+        on_cancel: Callable[[dict[str, Any]], bool],
+        on_thinking: Callable[[str], None] | None,
+        on_text: Callable[[str], None] | None,
+    ) -> bool:
+        gate_match = _GATE_FILE_RE.search(user_text)
+        if gate_match is None:
+            return False
+        raw_gate = gate_match.group(1) if gate_match.group(1) is not None else gate_match.group(2)
+        gate_path = self._resolve_gate_path(raw_gate)
+        if on_thinking is not None:
+            on_thinking(f"Waiting on gate {gate_path.name}...")
+        partial_match = _PARTIAL_TEXT_RE.search(user_text)
+        if partial_match is not None and on_text is not None:
+            on_text(f"{partial_match.group(1)}\n")
+        deadline = time.monotonic() + self._parse_gate_timeout_s()
+        while not gate_path.exists() and time.monotonic() < deadline:
+            if io.wait_slow_turn(0.05, on_cancel):
+                self.record(cancelled=True)
+                return True
+        if not gate_path.exists():
+            self.error_message = f"E2E_GATE_FILE timed out waiting for {gate_path}"
+            self.recoverable_error = False
+            self.record(error=self.error_message)
+            return False
+        self.extra_lines.append("GATE_RELEASED")
+        return False
+
     def _run_early_exit_triggers(
         self,
         user_text: str,
@@ -584,14 +644,23 @@ class TurnCtx:
         self._run_read_attachment(user_text)
         if self._run_permission_trigger(user_text, request_permission):
             return True
-        self._run_static_triggers(user_text)
-        slow_s = parse_slow_turn_seconds(self.prompt, mcp_url=self.mcp_url)
-        if slow_s is not None:
-            if on_slow_start is not None:
-                on_slow_start()
-            if io.wait_slow_turn(slow_s, on_cancel):
-                self.record(cancelled=True)
-                return True
+        if self._run_gate_file_trigger(
+            user_text,
+            io,
+            on_cancel=on_cancel,
+            on_thinking=on_thinking,
+            on_text=on_text,
+        ):
+            return True
+        if not self.error_message:
+            self._run_static_triggers(user_text)
+            slow_s = parse_slow_turn_seconds(self.prompt, mcp_url=self.mcp_url)
+            if slow_s is not None:
+                if on_slow_start is not None:
+                    on_slow_start()
+                if io.wait_slow_turn(slow_s, on_cancel):
+                    self.record(cancelled=True)
+                    return True
         return False
 
     def format_reply(self) -> str:

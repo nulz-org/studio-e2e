@@ -78,6 +78,13 @@ _DEMO_REQUIRED_CHANNELS: tuple[str, ...] = (
     "normalized_load",
     "final_timing",
     "battery_voltage",
+    "wheel_speed_fl_kmh",
+    "wheel_speed_fr_kmh",
+    "wheel_speed_rl_kmh",
+    "wheel_speed_rr_kmh",
+    "awd_clutch_cmd_raw",
+    "parking_brake",
+    "odometer_km",
 )
 
 
@@ -434,6 +441,9 @@ def test_vq_live_can_v3_telemetry_and_event_rules(
 
 def test_vq_demo_source_preset_and_visual_render_sanity(
     studio_launcher: Callable[..., StudioSession],
+    studio_dir: Path,
+    studio_python: Path,
+    studio_bin: Path | None,
     vq_plugin_dir: Path,
 ) -> None:
     session = studio_launcher(
@@ -523,7 +533,106 @@ def test_vq_demo_source_preset_and_visual_render_sanity(
         timeout=10.0,
         description="VQ demo channels populated",
     )
+    demo_snap = _parse_mcp_json(
+        mcp.call_tool(
+            "get_live_snapshot",
+            {
+                "channels": [
+                    "odometer_km",
+                    "parking_brake",
+                    "awd_clutch_cmd_raw",
+                    "wheel_speed_fl_kmh",
+                    "wheel_speed_fr_kmh",
+                    "wheel_speed_rl_kmh",
+                    "wheel_speed_rr_kmh",
+                ]
+            },
+        )
+    )["values"]
+    assert float(demo_snap["odometer_km"]) == pytest.approx(128450.0, abs=1.0)
+    assert float(demo_snap["parking_brake"]) in (0.0, 1.0)
+    assert 0.0 <= float(demo_snap["awd_clutch_cmd_raw"]) <= 0x24
     _wait_for_protocol_v3_verified(mcp)
+
+    # Verify demo 0x284/0x285 right-before-left encoding & VqCanFrameDecoder polarity end-to-end.
+    if studio_bin is None:
+        import os
+        import subprocess
+
+        probe_script = r"""
+import json, struct, sys
+from pathlib import Path
+from nulz.plugins.builtins import create_plugin_host
+from nulz.plugins.host_discovery import load_dir_plugin
+
+vq_dir = Path(sys.argv[1])
+host = create_plugin_host(
+    include_dbc=False,
+    include_flashers=False,
+    include_subaru=False,
+    include_entry_points=False,
+)
+rec = load_dir_plugin(host, vq_dir, disabled=frozenset())
+assert rec.state == "loaded", f"nulz.vq failed: {rec.state} {rec.error}"
+demo_src = host.demo_sources.get("nulz.vq.can_v3_demo")
+dec = host.can_decoders.get("nulz.vq.can_v3")
+assert demo_src is not None and dec is not None
+demo_src.reset()
+frames = [*demo_src.step(0.0, 0.02), *demo_src.step(21.0, 0.02)]
+decoded = {}
+raw_284 = b""
+raw_285 = b""
+for fr in frames:
+    if fr.arbitration_id == 0x284:
+        raw_284 = bytes(fr.data)
+    elif fr.arbitration_id == 0x285:
+        raw_285 = bytes(fr.data)
+    decoded.update(dec.decode_frame(fr.arbitration_id, fr.data))
+assert len(raw_284) >= 4 and len(raw_285) >= 4
+fr_raw, fl_raw = struct.unpack_from(">HH", raw_284, 0)
+rr_raw, rl_raw = struct.unpack_from(">HH", raw_285, 0)
+print(
+    json.dumps(
+        {
+            "fr_raw": fr_raw,
+            "fl_raw": fl_raw,
+            "rr_raw": rr_raw,
+            "rl_raw": rl_raw,
+            "steer": float(decoded["steering_angle_deg"]),
+            "fl": float(decoded["wheel_speed_fl_kmh"]),
+            "fr": float(decoded["wheel_speed_fr_kmh"]),
+            "rl": float(decoded["wheel_speed_rl_kmh"]),
+            "rr": float(decoded["wheel_speed_rr_kmh"]),
+            "odo": float(decoded["odometer_km"]),
+        }
+    )
+)
+"""
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("NULZ_")}
+        existing_py = env.get("PYTHONPATH", "")
+        py_parts = [p for p in existing_py.split(os.pathsep) if p] if existing_py else []
+        env["PYTHONPATH"] = os.pathsep.join([str(studio_dir), *py_parts])
+        env["PYTHONUTF8"] = "1"
+        proc = subprocess.run(
+            [str(studio_python), "-c", probe_script, str(vq_plugin_dir / _VQ_PLUGIN_ID)],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+        pol = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert pol["steer"] > 8.0, pol
+        assert pol["fl_raw"] > pol["fr_raw"] and pol["rl_raw"] > pol["rr_raw"], pol
+        assert pol["fl"] == pytest.approx(pol["fl_raw"] * 0.00512, abs=0.05)
+        assert pol["fr"] == pytest.approx(pol["fr_raw"] * 0.00512, abs=0.05)
+        assert pol["rl"] == pytest.approx(pol["rl_raw"] * 0.00512, abs=0.05)
+        assert pol["rr"] == pytest.approx(pol["rr_raw"] * 0.00512, abs=0.05)
+        assert pol["fl"] > pol["fr"] and pol["rl"] > pol["rr"], pol
+        assert pol["odo"] == pytest.approx(128450.0, abs=1.0)
 
     client.clear_focus()
     client.process_events(rounds=4, delay_ms=400)
