@@ -29,6 +29,7 @@ expected_capabilities = [
     "dynamic_watch",
     "rom_definition_source",
     "rom_overlay_provider",
+    "rom_image_resolver",
     "toolbar",
     "status_pill",
     "menu",
@@ -53,5 +54,6 @@ expected_diagnostic_targets = [
     "nissan.vq.tcm_kline",
 ]
 expected_mcp_extensions = ["nulz.vq.mcp"]
+expected_rom_image_resolvers = ["nulz.vq.rom_resolver"]
 expected_rom_overlay_providers = ["nulz.vq.patch_overlays"]
 expected_mcp_extra_servers = ["vq_kb", "vq_consult"]
