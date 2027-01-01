@@ -12,6 +12,7 @@ import pytest
 
 from harness.app_launcher import REPO_ROOT
 from lab.virtual_ecu.client import VirtualEcuControlClient
+from plugin_suites.vq import assert_vq_version_at_least
 from plugin_suites.vq.test_vq_rom_diagnostics_flash_mcp import (
     _call_diag_tool_with_confirm,
     _parse_mcp_json,
@@ -1295,8 +1296,7 @@ def test_vq_v131_stock_can_axis_bindings_live_overlay_and_coolant_degf_conversio
             [str(vq_root), str(jk08a_path), _JK08A_IDLE_TARGET_UPPER_ID],
             timeout=60.0,
         )
-        ver_parts = tuple(int(p) for p in str(probe["plugin_version"]).split(".")[:3])
-        assert ver_parts >= (1, 13, 1)
+        assert_vq_version_at_least(probe["plugin_version"], (1, 13, 1))
         assert probe["x_channel"] == "coolant_551_c"
         assert math.isclose(float(probe["hot_x_val"]), 90.0, abs_tol=1e-3)
         assert math.isclose(float(probe["hot_fx"]), 13.0, abs_tol=1e-3)

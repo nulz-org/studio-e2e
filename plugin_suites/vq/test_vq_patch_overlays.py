@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import struct
@@ -10,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from plugin_suites.vq import assert_vq_version_at_least
 from plugin_suites.vq.test_vq_rom_diagnostics_flash_mcp import (
     _parse_mcp_json,
     _run_studio_python_json,
@@ -205,6 +207,7 @@ def _build_1me3b_rom(*, mscf: bool = False, mspe: bool = False, ltcf: bool = Fal
 
 
 _OVERLAY_PROVIDER_PROBE_SCRIPT = r"""
+import hashlib
 import json, sys
 from pathlib import Path
 from nulz.plugins.builtins import create_plugin_host
@@ -331,8 +334,7 @@ def test_vq_patch_overlays_stock_vs_patched_mcp_compare_and_ui(
         assert vq_rec is not None and vq_rec.get("state") == "loaded"
         assert vq_rec.get("ui_loaded") is True
         assert vq_rec.get("api_version") == "1.5"
-        ver = tuple(int(p) for p in str(vq_rec.get("version") or "0.0.0").split(".")[:3])
-        assert ver >= (1, 14, 0), f"Expected nulz.vq >= 1.14.0, got {vq_rec.get('version')!r}"
+        assert_vq_version_at_least(vq_rec.get("version"), (1, 14, 0))
         assert _VQ_OVERLAY_PROVIDER_ID in (
             (host_info.get("registries") or {}).get("rom_overlay_providers") or ()
         )
@@ -749,34 +751,42 @@ def test_vq_patch_overlays_stock_vs_patched_mcp_compare_and_ui(
 
 
 def test_vq_patch_overlays_bundled_pack_invariants(vq_plugin_dir: Path) -> None:
-    """Verify bundled stock-only rom-defs shards and committed patch-pack.json invariants."""
+    """Verify bundled stock-only rom-defs shards and sharded data/patch-pack/ invariants."""
     vq_root = vq_plugin_dir / _VQ_PLUGIN_ID
 
     pack_toml = tomllib.loads((vq_root / "data" / "pack.toml").read_text(encoding="utf-8"))
-    assert pack_toml["pack"]["patch_pack"] == "patch-pack.json"
-    assert pack_toml["pack"]["assets"]["patch_pack"] == "patch-pack.json"
+    assert pack_toml["pack"]["patch_pack"] == "patch-pack"
+    assert pack_toml["pack"]["assets"]["patch_pack"] == "patch-pack"
     assert "patch_overlays" not in pack_toml["pack"]
     assert not (vq_root / "data" / "patch-overlays").exists()
+    assert not (vq_root / "data" / "patch-pack.json").exists()
 
-    patch_pack = json.loads((vq_root / "data" / "patch-pack.json").read_text(encoding="utf-8"))
+    patch_pack_dir = vq_root / "data" / "patch-pack"
+    patch_pack = json.loads((patch_pack_dir / "index.json").read_text(encoding="utf-8"))
     assert patch_pack["schema_version"] == 1
-    assert patch_pack["pack_format"] == "patch-pack-v1"
+    assert patch_pack["pack_format"] == "patch-pack-sharded-v1"
     layouts = patch_pack["layouts"]
-    assert isinstance(layouts, dict) and len(layouts) == 33
+    assert isinstance(layouts, dict) and len(layouts) >= 33
     assert set(layouts) >= _BASELINE_OVERLAY_LAYOUTS
-    for lid, lay in layouts.items():
-        anchor = lay.get("header_anchor_addr")
-        flash_size = int(lay["flash_size"])
-        assert (
-            isinstance(anchor, int)
-            and not isinstance(anchor, bool)
-            and anchor >= 0x020000
-            and anchor + 0x180 <= flash_size
-        ), f"Invalid header_anchor_addr in patch-pack.json for {lid!r}: {lay!r}"
-        cs_map = lay.get("checksum_layout_by_rom")
-        assert isinstance(cs_map, dict) and set(cs_map) == set(lay["roms"])
+    assert len(patch_pack.get("deferred_layouts") or ()) >= 1
+    actual_pp_jsons = {p.name for p in patch_pack_dir.glob("*.json")}
+    expected_pp_jsons = {"index.json", *(f"{lid}.json" for lid in layouts)}
+    assert actual_pp_jsons == expected_pp_jsons
+
+    # Archetype templates (>= 69) and zero default_dependencies across all 5 features (vq#412).
+    templates = patch_pack["archetype_templates"]["templates"]
+    assert isinstance(templates, dict) and len(templates) >= 69
+    default_deps = patch_pack["feature_graph"]["default_dependencies"]
+    assert default_deps == {
+        "can_telemetry": [],
+        "launch_control": [],
+        "live_tuning": [],
+        "map_switching": [],
+        "rotational_idle": [],
+    }
 
     ov_doc = patch_pack["overlay_descriptors"]
+    assert "layouts" not in ov_doc
     ov_features = set(ov_doc["features"])
     assert {
         "map_switching",
@@ -786,7 +796,7 @@ def test_vq_patch_overlays_bundled_pack_invariants(vq_plugin_dir: Path) -> None:
         "live_tuning",
     } <= ov_features
     shared_tables = ov_doc["shared_tables"]
-    assert isinstance(shared_tables, list) and len(shared_tables) >= 2
+    assert isinstance(shared_tables, list) and len(shared_tables) >= 91
     shared_by_id: dict[str, dict[str, Any]] = {}
     for tbl in shared_tables:
         tid = str(tbl["id"])
@@ -801,53 +811,102 @@ def test_vq_patch_overlays_bundled_pack_invariants(vq_plugin_dir: Path) -> None:
     assert shared_by_id["patch:can_telemetry:tick_divisor"]["section_id"] == "CAN_CFG"
     assert shared_by_id["patch:can_telemetry:tick_divisor"]["offset"] == 6
 
-    ov_layouts = ov_doc["layouts"]
-    assert set(ov_layouts) <= set(layouts)
-    assert set(ov_layouts) >= _BASELINE_OVERLAY_LAYOUTS
+    ready_layouts: list[str] = []
+    ready_roms = 0
+    planned_layouts: list[str] = []
+    planned_roms = 0
+    standalone_lt_layouts: list[str] = []
+    icc_only_map: dict[str, list[str]] = {}
     checked_shared_pairs = 0
-    for lid, ov_lay in ov_layouts.items():
-        flash_size = int(layouts[lid]["flash_size"])
-        sections = ov_lay.get("sections")
-        assert isinstance(sections, dict)
-        assert {"MS_SLOTS", "MS_SLOTS_ALT", "MS_CFG"} <= set(sections)
-        if lid == "1me3b":
-            assert "MS_SLOTS_IGN_STATE" in sections
-        if lid == "7mfk":
-            assert "CAN_CFG" in sections
-        for sec_id, sec_meta in sections.items():
-            base = sec_meta.get("base")
-            size = sec_meta.get("size")
-            assert (
-                isinstance(base, int)
-                and not isinstance(base, bool)
-                and isinstance(size, int)
-                and not isinstance(size, bool)
-                and base >= 0x8200
-                and size > 0
-                and base + size <= flash_size
-            ), (lid, sec_id, sec_meta)
-        for slot in ov_lay.get("map_slots") or ():
-            sec_id = str(slot[3])
-            tbl_off = slot[4]
-            assert sec_id in sections, (lid, slot[0])
-            assert (
-                isinstance(tbl_off, int)
-                and not isinstance(tbl_off, bool)
-                and 0 <= tbl_off < int(sections[sec_id]["size"])
-            ), (lid, slot[0], tbl_off, sections[sec_id])
-        for tbl in shared_tables:
-            sec_id = str(tbl["section_id"])
-            if sec_id in sections:
-                tbl_off = int(tbl["offset"])
-                assert 0 <= tbl_off < int(sections[sec_id]["size"]), (
-                    lid,
-                    tbl["id"],
-                    sec_id,
-                    tbl_off,
-                    sections[sec_id],
-                )
-                checked_shared_pairs += 1
-    assert checked_shared_pairs >= len(ov_layouts)
+    for lid, lay in layouts.items():
+        anchor = lay.get("header_anchor_addr")
+        flash_size = int(lay["flash_size"])
+        assert (
+            isinstance(anchor, int)
+            and not isinstance(anchor, bool)
+            and anchor >= 0x020000
+            and anchor + 0x180 <= flash_size
+        ), f"Invalid header_anchor_addr in patch-pack/index.json for {lid!r}: {lay!r}"
+        cs_map = lay.get("checksum_layout_by_rom")
+        assert isinstance(cs_map, dict) and set(cs_map) == set(lay["roms"])
+        assert lay.get("file") == f"{lid}.json"
+        assert isinstance(lay.get("shard_sha256"), str) and len(lay["shard_sha256"]) == 64
+
+        shard_path = patch_pack_dir / str(lay["file"])
+        shard_doc = json.loads(shard_path.read_text(encoding="utf-8"))
+        canon_sha = hashlib.sha256(
+            json.dumps(shard_doc, separators=(",", ":"), sort_keys=True, ensure_ascii=True).encode(
+                "utf-8"
+            )
+        ).hexdigest()
+        assert lay["shard_sha256"] == canon_sha, f"shard_sha256 mismatch for {lid!r}"
+        assert shard_doc["schema_version"] == 1
+        assert shard_doc["pack_format"] == "patch-pack-shard-v1"
+        assert shard_doc["layout_id"] == lid
+        icc_roms = shard_doc.get("can_telemetry_only_roms") or []
+        if icc_roms:
+            icc_only_map[lid] = list(icc_roms)
+
+        if lay.get("status") == "ready":
+            ready_layouts.append(lid)
+            ready_roms += len(lay["roms"])
+            if bool((shard_doc.get("runtime_spec") or {}).get("live_tuning_standalone_can")):
+                standalone_lt_layouts.append(lid)
+            ov_lay = shard_doc["overlay_descriptor"]
+            sections = ov_lay.get("sections")
+            assert isinstance(sections, dict)
+            assert {"MS_SLOTS", "MS_SLOTS_ALT", "MS_CFG", "CAN_CFG"} <= set(sections)
+            assert lay.get("sections") == sections
+            if lid == "1me3b":
+                assert "MS_SLOTS_IGN_STATE" in sections
+            for sec_id, sec_meta in sections.items():
+                base = sec_meta.get("base")
+                size = sec_meta.get("size")
+                assert (
+                    isinstance(base, int)
+                    and not isinstance(base, bool)
+                    and isinstance(size, int)
+                    and not isinstance(size, bool)
+                    and base >= 0x8200
+                    and size > 0
+                    and base + size <= flash_size
+                ), (lid, sec_id, sec_meta)
+            for slot in ov_lay.get("map_slots") or ():
+                sec_id = str(slot[3])
+                tbl_off = slot[4]
+                assert sec_id in sections, (lid, slot[0])
+                assert (
+                    isinstance(tbl_off, int)
+                    and not isinstance(tbl_off, bool)
+                    and 0 <= tbl_off < int(sections[sec_id]["size"])
+                ), (lid, slot[0], tbl_off, sections[sec_id])
+            for tbl in shared_tables:
+                sec_id = str(tbl["section_id"])
+                if sec_id in sections:
+                    tbl_off = int(tbl["offset"])
+                    assert 0 <= tbl_off < int(sections[sec_id]["size"]), (
+                        lid,
+                        tbl["id"],
+                        sec_id,
+                        tbl_off,
+                        sections[sec_id],
+                    )
+                    checked_shared_pairs += 1
+        else:
+            planned_layouts.append(lid)
+            planned_roms += len(lay["roms"])
+
+    assert len(ready_layouts) >= 23 and ready_roms >= 150
+    assert len(ready_layouts) + len(planned_layouts) == len(layouts)
+    assert ready_roms + planned_roms >= 181
+    assert "1me3b" in standalone_lt_layouts
+    for icc_lid, expected_roms in {
+        "1bf0a": {"1BF2A"},
+        "1ca4a": {"1CA5A", "1CJ1A"},
+        "1cj1b": {"1CJ1B"},
+    }.items():
+        assert expected_roms <= set(icc_only_map.get(icc_lid, ())), (icc_lid, icc_only_map)
+    assert checked_shared_pairs >= len(ready_layouts)
 
     rom_defs_dir = vq_root / "data" / "rom-defs"
     rom_index = json.loads((rom_defs_dir / "index.json").read_text(encoding="utf-8"))
@@ -918,8 +977,7 @@ def test_vq_patch_overlays_provider_axis_gating_and_truncation(
         timeout=60.0,
     )
     assert probe["api_version"] == "1.5"
-    ver = tuple(int(p) for p in str(probe["plugin_version"]).split(".")[:3])
-    assert ver >= (1, 14, 0)
+    assert_vq_version_at_least(probe["plugin_version"], (1, 14, 0))
 
     assert probe["jk_lt_only_axes"] == 26
     assert probe["jk_ms_lt_axes"] == 58
@@ -936,6 +994,7 @@ def test_vq_patch_overlays_provider_axis_gating_and_truncation(
 
 _VQBH_V2_OVERLAY_PROBE_SCRIPT = r"""
 import importlib
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -967,9 +1026,13 @@ assert base_def is not None and base_def.rom_id.xmlid == "JK08A"
 ov_mod = importlib.import_module(type(ov_prov).__module__)
 vqbh = importlib.import_module(f"{ov_mod.__package__}.vq_rom_builder.vqbh")
 alloc = importlib.import_module(f"{ov_mod.__package__}.vq_rom_builder.allocator")
-patch_pack_doc = json.loads((vq_dir / "data" / "patch-pack.json").read_text(encoding="utf-8"))
-ov_7mfk = patch_pack_doc["overlay_descriptors"]["layouts"]["7mfk"]
-shared_tables = patch_pack_doc["overlay_descriptors"]["shared_tables"]
+patch_pack_index = json.loads(
+    (vq_dir / "data" / "patch-pack" / "index.json").read_text(encoding="utf-8")
+)
+ov_7mfk = json.loads(
+    (vq_dir / "data" / "patch-pack" / "7mfk.json").read_text(encoding="utf-8")
+)["overlay_descriptor"]
+shared_tables = patch_pack_index["overlay_descriptors"]["shared_tables"]
 default_anchor = 0x0E1A00
 
 # 1. Relocated VQBH v2 (MS + MSPE + LT, NO legacy MSCF/LTCF markers at canonical addresses).

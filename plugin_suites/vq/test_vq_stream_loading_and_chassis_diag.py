@@ -704,9 +704,11 @@ def test_vq_chassis_13_targets_live_data_14_service_actions_and_fail_fast(
             [str(vq_plugin_dir / _VQ_PLUGIN_ID), str(_ECU_PACK_DIR), addr],
         )
 
-        assert len(data["target_ids"]) == 13
+        assert len(data["target_ids"]) == 27
+        assert "nissan.vq.meter_early" in data["target_ids"]
+        assert not any("srs" in tid or "airbag" in tid for tid in data["target_ids"])
         assert data["chassis_protocol_ids"] == ["nissan-chassis-can", "nissan-chassis-kline"]
-        assert data["total_actions"] == 34
+        assert data["total_actions"] == 89
 
         # Live Data values & DTC scan/clear verified across CAN AWD/ABS and K-Line AWD/ABS.
         awd_can = data["can_live"]["nissan.vq.awd"]

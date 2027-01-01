@@ -68,21 +68,8 @@ _EXPECTED_QH0_AXIS_RULES: tuple[str, ...] = (
     "nulz.vq.qh0_flow_pot_pct",
     "nulz.vq.qh0_flow_pot_raw",
 )
-_EXPECTED_DIAG_TARGETS: tuple[str, ...] = (
-    "nissan.vq.ecm",
-    "nissan.vq.tcm_can",
-    "nissan.vq.awd",
-    "nissan.vq.abs",
-    "nissan.vq.meter",
-    "nissan.vq.bcm",
-    "nissan.vq.ipdm",
-    "nissan.vq.tcm_kline",
-    "nissan.vq.awd_kline",
-    "nissan.vq.abs_kline",
-    "nissan.vq.4was_main",
-    "nissan.vq.4was_front",
-    "nissan.vq.eps",
-)
+from plugin_suites.vq import VQ_EXPECTED_DIAG_TARGETS as _EXPECTED_DIAG_TARGETS
+
 _EXPECTED_KB_TOOLS: frozenset[str] = frozenset(
     {
         "kb_brief",
@@ -965,6 +952,7 @@ def test_vq_diagnostics_ecm_tcm_can_and_tcm_kline(
     targets_payload = _parse_mcp_json(mcp.call_tool("list_diagnostic_targets"))
     target_ids = {str(item["target_id"]) for item in targets_payload["targets"]}
     assert set(_EXPECTED_DIAG_TARGETS) <= target_ids
+    assert not any("srs" in tid or "airbag" in tid for tid in target_ids), target_ids
 
     ecm_read = _call_diag_tool_with_confirm(
         client,
@@ -1155,7 +1143,7 @@ def test_vq_tcm_kline_ddl2_polling_freeze_frame_and_service_actions(
     }
     assert probe["target_supports_freeze_frame"] is True
     assert probe["target_supports_live_polling"] is True
-    assert probe["total_service_actions"] == 34
+    assert probe["total_service_actions"] == 89
     assert probe["tcm_action_ids"] == [
         "nissan.vq.tcm.ws.adaptation_reset",
         "nissan.vq.tcm.ws.factory_init",

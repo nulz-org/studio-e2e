@@ -58,6 +58,7 @@ jobs:
           tests/test_platform_stubs_unit.py
           tests/test_plugin_suites_unit.py
           tests/test_conformance_sdk_v15_unit.py
+          tests/test_batch3_sdk_v16_and_vq_unit.py
           tests/test_measure_coverage_unit.py
           tests/test_coverage_badges_and_publish_unit.py
           tests/test_perf_client_and_report_unit.py

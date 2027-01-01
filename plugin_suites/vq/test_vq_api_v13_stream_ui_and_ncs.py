@@ -860,16 +860,30 @@ def test_vq_ecm_ncs_live_polling_s3_recovery_ltv_vin_crc_and_capabilities(
         "nissan.vq.tcm_kline",
         "nissan.vq.awd_kline",
         "nissan.vq.abs_kline",
+        "nissan.vq.hvac",
+        "nissan.vq.tpms",
+        "nissan.vq.auto_drive_pos",
+        "nissan.vq.ikey",
+        "nissan.vq.afs",
+        "nissan.vq.headlamp_levelizer",
+        "nissan.vq.sonar",
     ):
         assert t_live[live_tid] is True, f"Expected supports_live_polling=True on {live_tid}"
     for non_poll_tid in (
         "nissan.vq.tcm_can",
         "nissan.vq.meter",
+        "nissan.vq.meter_early",
         "nissan.vq.bcm",
         "nissan.vq.ipdm",
         "nissan.vq.4was_main",
         "nissan.vq.4was_front",
         "nissan.vq.eps",
+        "nissan.vq.avm",
+        "nissan.vq.multi_av",
+        "nissan.vq.icc",
+        "nissan.vq.laser_radar",
+        "nissan.vq.precrash_seatbelt",
+        "nissan.vq.convertible_roof",
     ):
         assert t_live[non_poll_tid] is False, (
             f"Expected supports_live_polling=False on {non_poll_tid}"

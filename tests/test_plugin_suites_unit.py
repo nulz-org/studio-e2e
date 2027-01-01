@@ -249,21 +249,9 @@ def test_plugin_manifest_loads_and_validates(tmp_path: Path) -> None:
     assert entry.expected_flashers == ("hitachi.can_native", "nissan.tcm.re5r05a_mpc555")
     assert entry.expected_rom_image_resolvers == ("nulz.vq.rom_resolver",)
     assert entry.expected_rom_overlay_providers == ("nulz.vq.patch_overlays",)
-    assert entry.expected_diagnostic_targets == (
-        "nissan.vq.ecm",
-        "nissan.vq.tcm_can",
-        "nissan.vq.awd",
-        "nissan.vq.abs",
-        "nissan.vq.meter",
-        "nissan.vq.bcm",
-        "nissan.vq.ipdm",
-        "nissan.vq.tcm_kline",
-        "nissan.vq.awd_kline",
-        "nissan.vq.abs_kline",
-        "nissan.vq.4was_main",
-        "nissan.vq.4was_front",
-        "nissan.vq.eps",
-    )
+    from plugin_suites.vq import VQ_EXPECTED_DIAG_TARGETS
+
+    assert entry.expected_diagnostic_targets == VQ_EXPECTED_DIAG_TARGETS
     assert entry.expected_mcp_extra_servers == ("vq_kb", "vq_consult")
 
     with pytest.raises(KeyError):

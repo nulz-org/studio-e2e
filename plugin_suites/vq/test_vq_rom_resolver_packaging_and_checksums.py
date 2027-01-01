@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from plugin_suites.vq import assert_vq_version_at_least
 from plugin_suites.vq.vq_rom_fixture import (
     SH7058_ROM_SIZE,
     SH7059_ROM_SIZE,
@@ -44,6 +45,7 @@ _EXPECTED_ROM_BUILDER_FILES: frozenset[str] = frozenset(
         "vq_rom_builder/__init__.py",
         "vq_rom_builder/_builder_types.py",
         "vq_rom_builder/_identify_parse.py",
+        "vq_rom_builder/_patch_pack_validate.py",
         "vq_rom_builder/allocator.py",
         "vq_rom_builder/builder.py",
         "vq_rom_builder/errors.py",
@@ -520,6 +522,7 @@ mod_id = importlib.import_module("vq_rom_builder.identify")
 mod_parse = importlib.import_module("vq_rom_builder._identify_parse")
 mod_mb = importlib.import_module("vq_rom_builder.mailbox")
 mod_pp = importlib.import_module("vq_rom_builder.patch_pack")
+mod_pp_val = importlib.import_module("vq_rom_builder._patch_pack_validate")
 mod_vqbh = importlib.import_module("vq_rom_builder.vqbh")
 mod_hf_probe = importlib.import_module("hitachi_flasher.vqbh_probe")
 
@@ -559,6 +562,14 @@ print(
                 "allocate_mailboxes": callable(getattr(mod_mb, "allocate_mailboxes", None)),
                 "scan_mailbox_table": callable(getattr(mod_mb, "scan_mailbox_table", None)),
                 "loads_patch_pack": callable(getattr(mod_pp, "loads_patch_pack", None)),
+                "loads_patch_pack_index": callable(getattr(mod_pp, "loads_patch_pack_index", None)),
+                "loads_patch_pack_shard": callable(getattr(mod_pp, "loads_patch_pack_shard", None)),
+                "validate_patch_pack_shard_doc": callable(
+                    getattr(mod_pp, "validate_patch_pack_shard_doc", None)
+                ),
+                "canonical_json_sha256": callable(
+                    getattr(mod_pp_val, "canonical_json_sha256", None)
+                ),
                 "extract_overlay_index_for_identify": callable(
                     getattr(mod_pp, "extract_overlay_index_for_identify", None)
                 ),
@@ -836,16 +847,24 @@ def test_vq_plugin_zip_packaging_rom_builder_and_sdk_contract(
             f"Missing bundled hitachi_flasher modules in {zip_path}: {missing_hf}"
         )
         assert "data_pack_patch.py" in names
-        for chassis_mod in (
+        assert "data_pack_sharded.py" in names
+        for mod in (
             "protocols_chassis_dids.py",
             "protocols_chassis_can.py",
+            "protocols_chassis_can_services.py",
             "protocols_chassis_kline.py",
             "protocols_chassis_kline_services.py",
+            "protocols_body_dids.py",
             "service_actions_chassis_catalog.py",
             "service_actions_chassis.py",
+            "service_actions_body_catalog.py",
+            "service_actions_body.py",
+            "service_actions_bcm_ipdm_catalog.py",
+            "service_actions_bcm_ipdm.py",
         ):
-            assert chassis_mod in names, f"Missing chassis module {chassis_mod!r} in {zip_path}"
-        assert "data/patch-pack.json" in names
+            assert mod in names, f"Missing bundled module {mod!r} in {zip_path}"
+        assert "data/patch-pack.json" not in names
+        assert "data/patch-pack/index.json" in names
         assert not any(name.startswith("data/patch-overlays/") for name in names)
 
         forbidden_hits = sorted(
@@ -856,14 +875,23 @@ def test_vq_plugin_zip_packaging_rom_builder_and_sdk_contract(
         plugin_meta = tomllib.loads(zf.read("plugin.toml").decode("utf-8"))["plugin"]
         assert plugin_meta["id"] == _VQ_PLUGIN_ID
         assert plugin_meta["api_version"] == "1.5"
-        ver = tuple(int(part) for part in str(plugin_meta["version"]).split(".")[:3])
-        assert ver >= (1, 20, 0), f"Expected nulz.vq >= 1.20.0, got {plugin_meta['version']!r}"
+        assert_vq_version_at_least(plugin_meta["version"], (1, 20, 0))
         assert "rom_image_resolver" in set(plugin_meta["capabilities"])
 
         pack_meta = tomllib.loads(zf.read("data/pack.toml").decode("utf-8"))["pack"]
-        assert pack_meta["patch_pack"] == "patch-pack.json"
-        assert pack_meta["assets"]["patch_pack"] == "patch-pack.json"
+        assert pack_meta["version"] == plugin_meta["version"]
+        assert pack_meta["patch_pack"] == "patch-pack"
+        assert pack_meta["assets"]["patch_pack"] == "patch-pack"
         assert "patch_overlays" not in pack_meta
+
+        # Exactly one sharded-v1 index.json in ZIP (data/rom-defs/index.json).
+        sharded_v1_indices = [
+            n
+            for n in sorted(names)
+            if n.endswith("/index.json")
+            and json.loads(zf.read(n).decode("utf-8")).get("pack_format") == "sharded-v1"
+        ]
+        assert sharded_v1_indices == ["data/rom-defs/index.json"]
 
         rom_index = json.loads(zf.read("data/rom-defs/index.json").decode("utf-8"))
         assert rom_index["pack_format"] == "sharded-v1"
@@ -895,11 +923,24 @@ def test_vq_plugin_zip_packaging_rom_builder_and_sdk_contract(
         assert gg0c["qualified"] is False
         assert gg0c["excluded_reason"] == "unqualified_1ux0e_image"
 
-        patch_pack = json.loads(zf.read("data/patch-pack.json").decode("utf-8"))
-        assert patch_pack["pack_format"] == "patch-pack-v1"
+        patch_pack = json.loads(zf.read("data/patch-pack/index.json").decode("utf-8"))
+        assert patch_pack["pack_format"] == "patch-pack-sharded-v1"
         pp_layouts = patch_pack["layouts"]
-        assert len(pp_layouts) == 33
+        assert len(pp_layouts) >= 33
+        pp_zip_jsons = {
+            n.removeprefix("data/patch-pack/")
+            for n in names
+            if n.startswith("data/patch-pack/") and n.endswith(".json")
+        }
+        assert pp_zip_jsons == {"index.json", *(f"{lid}.json" for lid in pp_layouts)}
         for lid, lay in pp_layouts.items():
+            shard_zip_path = f"data/patch-pack/{lid}.json"
+            assert shard_zip_path in names, f"Missing patch-pack shard {shard_zip_path}"
+            shard_doc = json.loads(zf.read(shard_zip_path).decode("utf-8"))
+            canon = json.dumps(shard_doc, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
+            assert lay["shard_sha256"] == hashlib.sha256(canon.encode("utf-8")).hexdigest()
+            assert shard_doc["pack_format"] == "patch-pack-shard-v1"
+            assert shard_doc["layout_id"] == lid
             cs_map = lay.get("checksum_layout_by_rom")
             assert isinstance(cs_map, dict) and cs_map, (
                 f"Missing checksum_layout_by_rom on patch-pack layout {lid!r}"
@@ -968,6 +1009,10 @@ def test_vq_plugin_zip_packaging_rom_builder_and_sdk_contract(
         "allocate_mailboxes",
         "scan_mailbox_table",
         "loads_patch_pack",
+        "loads_patch_pack_index",
+        "loads_patch_pack_shard",
+        "validate_patch_pack_shard_doc",
+        "canonical_json_sha256",
         "extract_overlay_index_for_identify",
         "encode_vqbh",
         "parse_vqbh",

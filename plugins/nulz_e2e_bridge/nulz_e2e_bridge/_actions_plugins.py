@@ -82,6 +82,7 @@ def _collect_registries(ctrl: Any, host: Any) -> dict[str, Any]:  # noqa: ANN401
         "rom_overlay_providers": _optional_provider_ids(
             host, "rom_overlay_providers", "provider_id"
         ),
+        "rom_builders": _optional_provider_ids(host, "rom_builders", "provider_id"),
         "rom_definition_sources": int(host.rom_definition_source_count()),
         "rom_definition_paths": [str(p) for p in host.bundled_rom_definition_paths()],
         "checksums": sorted(_extract_id(p, "provider_id") for p in host.checksums.providers()),
