@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import os
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -79,6 +81,42 @@ def _plugin_state(win: QWidget) -> dict[str, Any]:
     }
 
 
+_MISSING = object()
+
+
+def _live_bus_state(win: QWidget) -> dict[str, Any]:
+    ctrl = getattr(win, "controller", None)
+    retiring_fn = getattr(ctrl, "active_retiring_live_workers", None)
+    retiring_count = 0
+    if callable(retiring_fn):
+        with contextlib.suppress(AttributeError, RuntimeError, TypeError):
+            retiring = retiring_fn()
+            if isinstance(retiring, Iterable) and not isinstance(retiring, (str, bytes)):
+                retiring_count = sum(1 for _ in retiring)
+
+    live_bus_active = retiring_count > 0
+    safety_fn = getattr(win, "install_safety_state", None)
+    if callable(safety_fn):
+        with contextlib.suppress(AttributeError, RuntimeError, TypeError):
+            safety = safety_fn()
+            live_connected = getattr(safety, "live_connected", _MISSING)
+            if live_connected is not _MISSING and live_connected is not None:
+                return {
+                    "retiring_live_workers": retiring_count,
+                    "live_bus_active": bool(live_connected) or live_bus_active,
+                }
+
+    has_live_fn = getattr(win, "_has_active_live_bus", None)
+    if callable(has_live_fn):
+        with contextlib.suppress(AttributeError, RuntimeError, TypeError):
+            live_bus_active = bool(has_live_fn()) or live_bus_active
+
+    return {
+        "retiring_live_workers": retiring_count,
+        "live_bus_active": live_bus_active,
+    }
+
+
 def _open_dialogs() -> list[dict[str, Any]]:
     dialogs: list[dict[str, Any]] = []
     seen: set[int] = set()
@@ -135,6 +173,7 @@ def handle_get_state(win: QWidget, params: dict[str, Any]) -> dict[str, Any]:
         "dock_states": dock_states,
         "dock_hover_open": dock_hover_open,
         **_plugin_state(win),
+        **_live_bus_state(win),
         "toasts": collect_toasts(win),
         "fps_overlay_visible": bool(fps_overlay.isVisible()) if fps_overlay is not None else False,
     }

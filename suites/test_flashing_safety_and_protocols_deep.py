@@ -1080,7 +1080,8 @@ def test_live_disconnect_reconnect_recovery(
             description="initial DBC RPM streaming",
         )
 
-        # Drop all TCP data clients on VirtualECU -> source_state leaves 'connected'.
+        # Drop all TCP data clients on VirtualECU -> source_state leaves 'connected'
+        # and the live worker finishes exiting before reconnect.
         ctrl.drop_data_clients()
         _wait_until(
             lambda: (
@@ -1088,9 +1089,14 @@ def test_live_disconnect_reconnect_recovery(
                     mcp.call_tool("get_dashboard_state", {"section": "connection"})
                 )["connection"].get("source_state")
                 in {"error", "stopped"}
+                and (st := client.get_state())["retiring_live_workers"] == 0
+                and st["live_bus_active"] is False
             ),
             timeout=10.0,
-            description="source_state transitions to error/stopped after drop_data_clients",
+            description=(
+                "source_state transitions to error/stopped and live worker exits "
+                "after drop_data_clients"
+            ),
         )
 
         # Change telemetry and reconnect via shell.btn.connect.

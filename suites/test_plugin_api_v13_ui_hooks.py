@@ -613,12 +613,19 @@ def _connect_virtual_can(client: BridgeClient, mcp: McpHttpClient) -> None:
     )
 
 
-def _disconnect_virtual_can(mcp: McpHttpClient) -> None:
+def _disconnect_virtual_can(client: BridgeClient, mcp: McpHttpClient) -> None:
     _parse_mcp_payload(mcp.call_tool("control_can_connection", {"action": "disconnect"}))
+
+    def _is_fully_disconnected() -> bool:
+        if _get_section(mcp, "connection").get("source_state") == "connected":
+            return False
+        state = client.get_state()
+        return bool(state["retiring_live_workers"] == 0 and state["live_bus_active"] is False)
+
     _wait_until(
-        lambda: _get_section(mcp, "connection").get("source_state") != "connected",
+        _is_fully_disconnected,
         timeout=10.0,
-        description="VirtualECU CAN disconnected",
+        description="VirtualECU CAN disconnected and live worker retired",
     )
 
 
@@ -891,7 +898,7 @@ def test_ui_plugin_context_can_rx_live_only_audio_cue_and_lifecycle(
                 timeout=12.0,
                 description="disconnected bus_lifecycle event marshaled onto GUI thread",
             )
-            _disconnect_virtual_can(mcp)
+            _disconnect_virtual_can(client, mcp)
 
             client.trigger_action(ui_id="menu.tools.ecu_tools", async_dispatch=True)
             client.wait_for_dialog(ui_id="dialog.ecu_tools", modal=False)
@@ -972,7 +979,7 @@ def test_ui_plugin_context_unload_reload_rollback_and_shutdown_detachment(
                 timeout=10.0,
                 description="gen=1 live CAN RX received",
             )
-            _disconnect_virtual_can(mcp)
+            _disconnect_virtual_can(client, mcp)
             _wait_until(
                 lambda: any(
                     e.get("event") == "bus_lifecycle"
@@ -1023,7 +1030,7 @@ def test_ui_plugin_context_unload_reload_rollback_and_shutdown_detachment(
             ctrl.inject_frame(_HOOK_CAN_ID, bytes.fromhex(disabled_payload))
             _wait_raw_can_frame(mcp, _HOOK_CAN_ID, disabled_payload)
             _wait_pump_drained(client)
-            _disconnect_virtual_can(mcp)
+            _disconnect_virtual_can(client, mcp)
             client.process_events(rounds=5)
 
             after_disabled_traffic = _read_audit(audit_path)
@@ -1088,7 +1095,7 @@ def test_ui_plugin_context_unload_reload_rollback_and_shutdown_detachment(
             lc_before_disc = sum(
                 1 for e in _read_audit(audit_path) if e.get("event") == "bus_lifecycle"
             )
-            _disconnect_virtual_can(mcp)
+            _disconnect_virtual_can(client, mcp)
             _wait_until(
                 lambda: (
                     sum(1 for e in _read_audit(audit_path) if e.get("event") == "bus_lifecycle")

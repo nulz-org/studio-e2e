@@ -391,6 +391,20 @@ def test_kline_bus_mcp_tools_confirm_bus_transmit_grants_and_exclusivity(
             #        independent K-Line session active.
             _parse_mcp_payload(mcp.call_tool("control_can_connection", {"action": "connect"}))
             _parse_mcp_payload(mcp.call_tool("control_can_connection", {"action": "disconnect"}))
+            _wait_until(
+                lambda: (
+                    _parse_mcp_payload(
+                        mcp.call_tool("get_dashboard_state", {"section": "connection"})
+                    )
+                    .get("connection", {})
+                    .get("source_state")
+                    != "connected"
+                    and (st := client.get_state())["retiring_live_workers"] == 0
+                    and st["live_bus_active"] is False
+                ),
+                timeout=10.0,
+                description="distinct CAN transport disconnected and live worker retired",
+            )
             after_can_stop = _parse_mcp_payload(
                 mcp.call_tool("monitor_bus", {"bus_type": "kline", "mode": "status"})
             )
