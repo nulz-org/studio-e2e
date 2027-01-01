@@ -449,10 +449,22 @@ def _open_agent_chat(session: StudioSession) -> None:
             description="agent_chat dock visible",
         )
     client.wait_for({"ui_id": "dock.agent_chat.prompt_edit"})
+    client.wait_for({"ui_id": "dock.agent_chat.send_btn"})
+
+
+def _is_chat_idle(client: BridgeClient) -> bool:
+    info = client.get_widget_info({"ui_id": "dock.agent_chat.send_btn"})
+    props = info.get("properties")
+    return not (isinstance(props, dict) and props.get("busy") == "true")
 
 
 def _send_prompt(session: StudioSession, text: str) -> None:
     client = session.client
+    _wait_until(
+        lambda: _is_chat_idle(client),
+        timeout=15.0,
+        description="chat dock idle before sending prompt",
+    )
     client.set_text({"ui_id": "dock.agent_chat.prompt_edit"}, text)
     client.click({"ui_id": "dock.agent_chat.send_btn"})
 
@@ -581,7 +593,7 @@ def test_agent_chat_compact_bar_and_inline_cards_narrow_dock_dark_and_day(
 
             # Wait for turn to finish before next card.
             _wait_until(
-                lambda: client.get_widget_info({"ui_id": "dock.agent_chat.send_btn"})["enabled"],
+                lambda: _is_chat_idle(client),
                 timeout=15.0,
                 description="permission turn completed",
             )
@@ -629,7 +641,7 @@ def test_agent_chat_compact_bar_and_inline_cards_narrow_dock_dark_and_day(
             client.click({"ui_id": "agent.card.can_confirm.deny_btn"})
             client.wait_gone({"ui_id": "agent.card.can_confirm"})
             _wait_until(
-                lambda: client.get_widget_info({"ui_id": "dock.agent_chat.send_btn"})["enabled"],
+                lambda: _is_chat_idle(client),
                 timeout=15.0,
                 description="kline confirm turn completed",
             )
@@ -648,5 +660,10 @@ def test_agent_chat_compact_bar_and_inline_cards_narrow_dock_dark_and_day(
             assert scroll_areas, "Expected BoundedFitScrollArea inside QuestionCard"
             client.click({"ui_id": "agent.card.question.cancel_btn"})
             client.wait_gone({"ui_id": "agent.card.question"})
+            _wait_until(
+                lambda: _is_chat_idle(client),
+                timeout=15.0,
+                description="question cancel turn completed",
+            )
         finally:
             _dismiss_all_dialogs(session)
