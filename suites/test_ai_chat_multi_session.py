@@ -654,9 +654,14 @@ def test_ai_chat_per_session_can_tx_isolation_mcp_ownership_and_bus_arbiter(
             .get("connection", {})
             .get("mode")
             != "live"
+            and (st := client.get_state())["retiring_live_workers"] == 0
+            and st["live_bus_active"] is False
         ),
         timeout=10.0,
-        description="VirtualECU live CAN disconnected before diagnostics BusToolArbiter test",
+        description=(
+            "VirtualECU live CAN disconnected and worker retired "
+            "before diagnostics BusToolArbiter test"
+        ),
     )
     read_ecu_dir = format_mcp_directive(
         "read_dtcs",

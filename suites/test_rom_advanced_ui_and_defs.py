@@ -526,9 +526,13 @@ def test_live_tuning_popover_enable_edit_unmap_verify_diverge_and_actions(
                     in str(
                         client.get_widget_info({"ui_id": "rom.pill.live"}).get("text", "")
                     ).lower()
+                    and (st := client.get_state())["retiring_live_workers"] == 0
+                    and st["live_bus_active"] is False
                 ),
                 timeout=10.0,
-                description="rom.pill.live transitions to Diverged after bus drop",
+                description=(
+                    "rom.pill.live transitions to Diverged and live worker exits after bus drop"
+                ),
             )
 
             # Reconnect transport and inspect popover recovery controls.
