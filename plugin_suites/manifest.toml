@@ -56,6 +56,7 @@ expected_diagnostic_targets = [
     "nissan.vq.awd",
     "nissan.vq.abs",
     "nissan.vq.meter",
+    "nissan.vq.meter_early",
     "nissan.vq.bcm",
     "nissan.vq.ipdm",
     "nissan.vq.tcm_kline",
@@ -64,6 +65,19 @@ expected_diagnostic_targets = [
     "nissan.vq.4was_main",
     "nissan.vq.4was_front",
     "nissan.vq.eps",
+    "nissan.vq.hvac",
+    "nissan.vq.tpms",
+    "nissan.vq.auto_drive_pos",
+    "nissan.vq.ikey",
+    "nissan.vq.afs",
+    "nissan.vq.headlamp_levelizer",
+    "nissan.vq.sonar",
+    "nissan.vq.avm",
+    "nissan.vq.multi_av",
+    "nissan.vq.icc",
+    "nissan.vq.laser_radar",
+    "nissan.vq.precrash_seatbelt",
+    "nissan.vq.convertible_roof",
 ]
 expected_mcp_extensions = ["nulz.vq.mcp"]
 expected_rom_image_resolvers = ["nulz.vq.rom_resolver"]

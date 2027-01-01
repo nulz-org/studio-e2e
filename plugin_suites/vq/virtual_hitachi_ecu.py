@@ -866,18 +866,47 @@ class VirtualHitachiVqCore:
             raise ValueError(f"module {raw_name!r} does not support set_chassis_state")
         if msg.get("absent") is not None:
             target.absent = bool(msg["absent"])
+        if msg.get("uds_only") is not None and hasattr(target, "uds_only"):
+            target.uds_only = bool(msg["uds_only"])
         if msg.get("reject_bitmap_bank0") is not None:
             target.reject_bitmap_bank0 = bool(msg["reject_bitmap_bank0"])
         if msg.get("disabled_lids") is not None:
             target.disabled_lids = {int(v) for v in msg["disabled_lids"]}
         if msg.get("disabled_rids") is not None and hasattr(target, "disabled_rids"):
             target.disabled_rids = {int(v) for v in msg["disabled_rids"]}
+        if msg.get("disabled_ws_lids") is not None and hasattr(target, "disabled_ws_lids"):
+            target.disabled_ws_lids = {int(v) for v in msg["disabled_ws_lids"]}
+        if msg.get("disabled_read_lids") is not None and hasattr(target, "disabled_read_lids"):
+            target.disabled_read_lids = {int(v) for v in msg["disabled_read_lids"]}
         if msg.get("omit_dids") is not None:
             target.omit_dids = {int(v) for v in msg["omit_dids"]}
         if msg.get("eps_spec_mode") is not None and hasattr(target, "eps_spec_mode"):
             target.eps_spec_mode = str(msg["eps_spec_mode"])
+        if msg.get("spec_mode") is not None and hasattr(target, "spec_mode"):
+            target.spec_mode = str(msg["spec_mode"])
+        if msg.get("bcm_ipdm_profile") is not None and hasattr(target, "bcm_ipdm_profile"):
+            target.bcm_ipdm_profile = str(msg["bcm_ipdm_profile"])
+        if msg.get("stop_dialect") is not None and hasattr(target, "stop_dialect"):
+            target.stop_dialect = str(msg["stop_dialect"])
+        if msg.get("reject_stop_trailer") is not None and hasattr(target, "reject_stop_trailer"):
+            target.reject_stop_trailer = bool(msg["reject_stop_trailer"])
+        if msg.get("s3_nrc80_once") is not None and hasattr(target, "s3_nrc80_once"):
+            target.s3_nrc80_once = bool(msg["s3_nrc80_once"])
+        if msg.get("enforce_c0_nrc80") is not None and hasattr(target, "enforce_c0_nrc80"):
+            target.enforce_c0_nrc80 = bool(msg["enforce_c0_nrc80"])
+        if msg.get("force_bitmap_continuation") is not None and hasattr(
+            target, "force_bitmap_continuation"
+        ):
+            target.force_bitmap_continuation = bool(msg["force_bitmap_continuation"])
+        if msg.get("ecu_id_2183_hex") is not None and hasattr(target, "ecu_id_2183"):
+            target.ecu_id_2183 = bytes.fromhex(str(msg["ecu_id_2183_hex"]))
         if msg.get("drop_0xac") is not None and hasattr(target, "drop_0xac"):
             target.drop_0xac = bool(msg["drop_0xac"])
+        if isinstance(msg.get("clear_reject_pdus"), dict):
+            target.clear_reject_pdus = {
+                bytes.fromhex(str(k)): int(v, 0) if isinstance(v, str) else int(v)
+                for k, v in msg["clear_reject_pdus"].items()
+            }
         if msg.get("dtcs") is not None:
             dtcs = normalize_dtcs(msg["dtcs"])
             if name == "tcm_can":

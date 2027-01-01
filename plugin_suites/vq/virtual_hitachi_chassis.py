@@ -6,6 +6,10 @@ import struct
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from .virtual_hitachi_body import (
+    HEADLAMP_LEVELIZER_KLINE_TARGET_ADDR,
+    HLL_KLINE_DIDS,
+)
 from .virtual_hitachi_ncs import encode_support_bitmap_bank
 
 if TYPE_CHECKING:
@@ -232,10 +236,14 @@ class VirtualKlineChassisModule:
     bitmap_banks: tuple[int, ...]
     did_table: dict[int, bytes]
     io_lids: frozenset[int]
+    write_lids: frozenset[int] = frozenset()
+    read_lids: frozenset[int] = frozenset()
     absent: bool = False
     drop_0xac: bool = False
     reject_bitmap_bank0: bool = False
     disabled_lids: set[int] = field(default_factory=set)
+    disabled_ws_lids: set[int] = field(default_factory=set)
+    disabled_read_lids: set[int] = field(default_factory=set)
     omit_dids: set[int] = field(default_factory=set)
     dtcs: list[tuple[int, int]] = field(default_factory=list)
     clear_reject_pdus: dict[bytes, int] = field(default_factory=dict)
@@ -248,6 +256,8 @@ class VirtualKlineChassisModule:
         self.drop_0xac = False
         self.reject_bitmap_bank0 = False
         self.disabled_lids.clear()
+        self.disabled_ws_lids.clear()
+        self.disabled_read_lids.clear()
         self.omit_dids.clear()
         self.dtcs.clear()
         self.clear_reject_pdus.clear()
@@ -267,7 +277,16 @@ class VirtualKlineChassisModule:
             return self._handle_sidac(pdu)
         if sid == 0x21 and len(pdu) >= 2 and pdu[1] == 0x81:
             return self._handle_sid21_81()
+        if sid == 0x21 and len(pdu) == 2 and pdu[1] in (0x00, 0x20, 0x40, 0x60) and self.read_lids:
+            return self._handle_sid21_bitmap(pdu[1])
         return self._handle_diag_pdu(sid, pdu, on_clear)
+
+    def _handle_sid21_bitmap(self, base: int) -> bytes:
+        if self.reject_bitmap_bank0 and base == 0x00:
+            return b"\x7f\x21\x11"
+        lids = set(self.read_lids) - set(self.disabled_read_lids)
+        has_next = any(item > base + 31 for item in lids)
+        return bytes((0x61, base)) + encode_support_bitmap_bank(base, lids, has_next=has_next)
 
     def _handle_diag_pdu(self, sid: int, pdu: bytes, on_clear: Callable[[], None]) -> bytes:
         resp: bytes | None = None
@@ -291,6 +310,8 @@ class VirtualKlineChassisModule:
             resp = self._handle_sid22(pdu)
         elif sid == 0x30 and len(pdu) >= 2:
             resp = self._handle_sid30(pdu)
+        elif sid == 0x3B and len(pdu) >= 2 and self.write_lids:
+            resp = self._handle_sid3b(pdu)
         return bytes((0x7F, sid, 0x11)) if resp is None else resp
 
     def _active_dids(self) -> dict[int, bytes]:
@@ -350,9 +371,21 @@ class VirtualKlineChassisModule:
             return b"\x7f\x30\x31"
         return b"\x70" + pdu[1:]
 
+    def _handle_sid3b(self, pdu: bytes) -> bytes:
+        lids = set(self.write_lids) - set(self.disabled_ws_lids)
+        if len(pdu) == 2 and pdu[1] in (0x00, 0x20, 0x40, 0x60):
+            if self.reject_bitmap_bank0 and pdu[1] == 0x00:
+                return b"\x7f\x3b\x11"
+            base = pdu[1]
+            has_next = any(item > base + 31 for item in lids)
+            return bytes((0x7B, base)) + encode_support_bitmap_bank(base, lids, has_next=has_next)
+        if pdu[1] not in lids:
+            return b"\x7f\x3b\x31"
+        return b"\x7b" + pdu[1:]
+
 
 def build_kline_chassis_modules() -> dict[str, VirtualKlineChassisModule]:
-    """Create default K-Line AWD (``0x22``) and ABS (``0x28``) virtual modules."""
+    """Create default K-Line AWD (``0x22``), ABS (``0x28``), and HLL (``0x71``) modules."""
     return {
         "awd_kline": VirtualKlineChassisModule(
             name="awd_kline",
@@ -369,6 +402,16 @@ def build_kline_chassis_modules() -> dict[str, VirtualKlineChassisModule]:
             bitmap_banks=(0x1100, 0x1120, 0x1200, 0x1300, 0x1600),
             did_table=dict(_ABS_COMMON_DID_VALUES),
             io_lids=frozenset({0x16, 0x1C, 0x1D, 0x1E}),
+        ),
+        "headlamp_levelizer": VirtualKlineChassisModule(
+            name="headlamp_levelizer",
+            target_addr=HEADLAMP_LEVELIZER_KLINE_TARGET_ADDR,
+            part_number=b"53820JK00A",
+            bitmap_banks=(0x1100,),
+            did_table=dict(HLL_KLINE_DIDS),
+            io_lids=frozenset({0x01}),
+            write_lids=frozenset({0x01}),
+            read_lids=frozenset({0x03}),
         ),
     }
 

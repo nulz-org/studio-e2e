@@ -9,6 +9,11 @@ from typing import TYPE_CHECKING, Any
 
 from lab.virtual_ecu.isotp import IsoTpEcuLink
 
+from .virtual_hitachi_body import (
+    BODY_EXTRA_DIAG_MODULES,
+    BODY_MODULE_ALIASES,
+    handle_can_body_and_bcm_ipdm,
+)
 from .virtual_hitachi_ramtune import crc16_ccitt_false
 
 if TYPE_CHECKING:
@@ -60,6 +65,7 @@ EXTRA_DIAG_MODULES: dict[str, tuple[int, int, bytes]] = {
     "4was_main": (0x753, 0x773, b"47940JK00A"),
     "4was_front": (0x701, 0x721, b"47945JK00A"),
     "eps": (0x742, 0x762, b"28500JK00A"),
+    **BODY_EXTRA_DIAG_MODULES,
 }
 
 _SELECTOR_TO_GEAR: dict[int, int] = {
@@ -100,6 +106,7 @@ MODULE_ALIASES: dict[str, str] = {
     "nissan.vq.tcm_can": "tcm_can",
     "tcm_kline": "tcm_kline",
     "nissan.vq.tcm_kline": "tcm_kline",
+    **BODY_MODULE_ALIASES,
 }
 _FLOAT_FIELDS: frozenset[str] = frozenset(
     {
@@ -581,12 +588,23 @@ class VirtualDiagModule:
     part_number: bytes
     session: int = 0x81
     absent: bool = False
+    uds_only: bool = False
     reject_bitmap_bank0: bool = False
     eps_spec_mode: str = "spec_b"
+    spec_mode: str = "spec_b"
+    bcm_ipdm_profile: str = ""
+    stop_dialect: str = "spec_b"
+    reject_stop_trailer: bool = False
+    s3_nrc80_once: bool = False
+    enforce_c0_nrc80: bool = False
+    force_bitmap_continuation: bool = False
+    ecu_id_2183: bytes = b""
     disabled_lids: set[int] = field(default_factory=set)
     disabled_rids: set[int] = field(default_factory=set)
+    disabled_ws_lids: set[int] = field(default_factory=set)
     omit_dids: set[int] = field(default_factory=set)
     active_routines: set[int] = field(default_factory=set)
+    active_uds_routines: set[int] = field(default_factory=set)
     dtcs: list[tuple[int, int]] = field(default_factory=list)
     freeze_frame: dict[int, bytes] = field(default_factory=dict)
     clear_reject_pdus: dict[bytes, int] = field(default_factory=dict)
@@ -597,12 +615,23 @@ class VirtualDiagModule:
     def reset(self) -> None:
         self.session = 0x81
         self.absent = False
+        self.uds_only = False
         self.reject_bitmap_bank0 = False
         self.eps_spec_mode = "spec_b"
+        self.spec_mode = "spec_b"
+        self.bcm_ipdm_profile = ""
+        self.stop_dialect = "spec_b"
+        self.reject_stop_trailer = False
+        self.s3_nrc80_once = False
+        self.enforce_c0_nrc80 = False
+        self.force_bitmap_continuation = False
+        self.ecu_id_2183 = b""
         self.disabled_lids.clear()
         self.disabled_rids.clear()
+        self.disabled_ws_lids.clear()
         self.omit_dids.clear()
         self.active_routines.clear()
+        self.active_uds_routines.clear()
         self.dtcs.clear()
         self.freeze_frame.clear()
         self.clear_reject_pdus.clear()
@@ -618,22 +647,33 @@ class VirtualDiagModule:
         self.pdu_log.append(pdu.hex().upper())
         sid = pdu[0]
         resp: bytes | None = None
-        if sid == 0x10 and len(pdu) == 2 and pdu[1] in (0x81, 0xC0, 0xFB):
-            self.session = pdu[1]
-            resp = bytes((0x50, pdu[1]))
+        if sid == 0x10 and len(pdu) == 2:
+            sub = pdu[1]
+            if self.uds_only:
+                if sub in (0x01, 0x03):
+                    self.session = sub
+                    resp = bytes((0x50, sub))
+                else:
+                    resp = b"\x7f\x10\x12"
+            elif sub in (0x81, 0xC0, 0xFB, 0x01, 0x03):
+                self.session = sub
+                resp = bytes((0x50, sub))
         elif sid == 0x3E:
-            return (
-                None
-                if len(pdu) >= 2 and pdu[1] == 0x02
-                else bytes((0x7E, pdu[1] if len(pdu) >= 2 else 0x01))
-            )
+            if len(pdu) >= 2 and pdu[1] in (0x02, 0x80):
+                return None
+            return bytes((0x7E, pdu[1] if len(pdu) >= 2 else 0x01))
         elif sid == 0x21 and pdu == b"\x21\x10":
-            resp = b"\x61\x10" + self.part_number
+            resp = b"\x7f\x21\x12" if self.name == "meter_early" else b"\x61\x10" + self.part_number
         elif sid in (0x17, 0x18) and (len(pdu) == 3 if sid == 0x17 else len(pdu) >= 4):
             buf = bytearray((len(self.dtcs) & 0xFF,))
             for code, status in self.dtcs:
                 buf.extend(((code >> 8) & 0xFF, code & 0xFF, status & 0xFF))
             resp = bytes((sid + 0x40,)) + bytes(buf)
+        elif sid == 0x19 and len(pdu) >= 3 and pdu[1] == 0x02:
+            buf = bytearray((0x59, 0x02, 0xFF))
+            for code, status in self.dtcs:
+                buf.extend(((code >> 8) & 0xFF, code & 0xFF, 0x00, status & 0xFF))
+            resp = bytes(buf)
         elif sid == 0x12 and len(pdu) >= 3:
             ff_no, pid = pdu[1], pdu[2]
             data = self.freeze_frame.get(pid)
@@ -652,6 +692,8 @@ class VirtualDiagModule:
                 resp = b"\x54" + pdu[1:]
         else:
             resp = handle_can_chassis_extension(self, pdu)
+            if resp is None:
+                resp = handle_can_body_and_bcm_ipdm(self, pdu)
         return bytes((0x7F, sid, 0x11)) if resp is None else resp
 
 

@@ -193,6 +193,7 @@ def registry_checks(entry: PluginManifestEntry) -> tuple[tuple[str, tuple[str, .
         ("diagnostic_targets", entry.expected_diagnostic_targets),
         ("rom_image_resolvers", entry.expected_rom_image_resolvers),
         ("rom_overlay_providers", entry.expected_rom_overlay_providers),
+        ("rom_builders", entry.expected_rom_builders),
         ("mcp_extensions", entry.expected_mcp_extensions),
     )
 

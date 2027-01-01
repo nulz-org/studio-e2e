@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from lab.virtual_ecu.client import VirtualEcuControlClient
+from plugin_suites.vq import assert_vq_version_at_least
 from plugin_suites.vq.test_vq_stock_can_diag_and_mcp_deep import (
     _connect_live_virtual_can,
     _parse_mcp_json,
@@ -143,8 +144,7 @@ def test_vq_v132_strict_base_can_id_bounds_and_wire_invariants(
     assert vq_record is not None, f"Missing {_VQ_PLUGIN_ID} in plugin host info: {host_info!r}"
     assert vq_record.get("state") == "loaded"
     assert vq_record.get("ui_loaded") is True
-    ver_parts = tuple(int(p) for p in str(vq_record.get("version") or "0.0.0").split(".")[:3])
-    assert ver_parts >= (1, 13, 2)
+    assert_vq_version_at_least(vq_record.get("version"), (1, 13, 2))
     registries = host_info.get("registries") or {}
     assert _VQ_TELEMETRY_PROTOCOL_ID in (registries.get("protocols") or ())
     assert _VQ_CAN_DECODER_ID in (registries.get("can_decoders") or ())
@@ -158,8 +158,7 @@ def test_vq_v132_strict_base_can_id_bounds_and_wire_invariants(
             [str(vq_root)],
             timeout=60.0,
         )
-        probe_ver = tuple(int(p) for p in str(probe["plugin_version"]).split(".")[:3])
-        assert probe_ver >= (1, 13, 2)
+        assert_vq_version_at_least(probe["plugin_version"], (1, 13, 2))
         assert math.isclose(float(probe["decoded_load"]), 37.5, abs_tol=0.1)
         assert probe["default_can_id"] == 0x6F0
         assert probe["control_offset"] == 0x0F
@@ -242,7 +241,9 @@ def test_vq_v132_calibrated_axes_across_34_shards_and_live_jk08a_overlay(
     assert decel_gain_shards >= 34
     assert hr_cvtc_blend_shards >= 14
     assert decel_channel_by_rom["JK08A"] == "normalized_load"
-    assert decel_channel_by_rom["1EK7A"] is None
+    assert decel_channel_by_rom["1EK7A"] == "normalized_load"
+    assert decel_channel_by_rom["6GG0C"] is None
+    assert sum(1 for v in decel_channel_by_rom.values() if v == "normalized_load") >= 23
 
     # Live JK08A ROM + VirtualHitachiServer with stock CAN + VQ telemetry v3 stream (0x6F0).
     jk08a_path = tmp_path / "jk08a_v132_axes.bin"
