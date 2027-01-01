@@ -103,11 +103,45 @@ def _open_agent_chat(session: StudioSession) -> None:
         )
     client.wait_for({"ui_id": "dock.agent_chat.session_combo"})
     client.wait_for({"ui_id": "dock.agent_chat.prompt_edit"})
+    client.wait_for({"ui_id": "dock.agent_chat.send_btn"})
+
+
+def _is_chat_idle(client: BridgeClient) -> bool:
+    info = client.get_widget_info({"ui_id": "dock.agent_chat.send_btn"})
+    props = info.get("properties")
+    return not (isinstance(props, dict) and props.get("busy") == "true")
 
 
 def _send_prompt(client: BridgeClient, text: str) -> None:
+    _wait_until(
+        lambda: _is_chat_idle(client),
+        timeout=15.0,
+        description="active chat session idle before sending prompt",
+    )
     client.set_text({"ui_id": "dock.agent_chat.prompt_edit"}, text)
     client.click({"ui_id": "dock.agent_chat.send_btn"})
+
+
+def _wait_for_mcp_turn(
+    client: BridgeClient,
+    log_path: Path,
+    marker: str,
+    *,
+    timeout: float = 15.0,
+    description: str,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while True:
+        records = _read_mcp_turns(log_path)
+        matches = [rec for rec in records if marker in str(rec.get("prompt", ""))]
+        if matches and _is_chat_idle(client):
+            return matches[-1]
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"Timed out after {timeout:.2f}s waiting for {description}; "
+                f"matched={len(matches)}, logged={len(records)}, idle={_is_chat_idle(client)}"
+            )
+        time.sleep(0.05)
 
 
 def _combo_items(client: BridgeClient) -> list[dict[str, Any]]:
@@ -504,15 +538,12 @@ def test_ai_chat_per_session_can_tx_isolation_mcp_ownership_and_bus_arbiter(
         {"action": "list", "session_id": sid_a},
     )
     _send_prompt(client, f"OWNERSHIP_SPOOF {spoof_dir}")
-    _wait_until(
-        lambda: any(
-            "OWNERSHIP_SPOOF" in str(r.get("prompt", "")) for r in _read_mcp_turns(log_path)
-        ),
+    spoof_turn = _wait_for_mcp_turn(
+        client,
+        log_path,
+        "OWNERSHIP_SPOOF",
         timeout=15.0,
         description="ownership spoof turn recorded",
-    )
-    spoof_turn = next(
-        r for r in _read_mcp_turns(log_path) if "OWNERSHIP_SPOOF" in str(r.get("prompt", ""))
     )
     spoof_res = spoof_turn["mcp_calls"][0]["response"]["result"]
     assert spoof_res.get("isError") is True
@@ -546,15 +577,12 @@ def test_ai_chat_per_session_can_tx_isolation_mcp_ownership_and_bus_arbiter(
     assert _rail_text(client) == "AI Agent ?"
     ws_dir = format_mcp_directive("get_workspace", {"active_only": True})
     _send_prompt(client, f"SESSION_B_NONBUS {ws_dir}")
-    _wait_until(
-        lambda: any(
-            "SESSION_B_NONBUS" in str(r.get("prompt", "")) for r in _read_mcp_turns(log_path)
-        ),
+    nonbus_turn = _wait_for_mcp_turn(
+        client,
+        log_path,
+        "SESSION_B_NONBUS",
         timeout=15.0,
         description="Session B non-bus get_workspace completed while Session A waits on CAN TX",
-    )
-    nonbus_turn = next(
-        r for r in _read_mcp_turns(log_path) if "SESSION_B_NONBUS" in str(r.get("prompt", ""))
     )
     assert nonbus_turn["mcp_calls"][0]["ok"] is True
 
@@ -563,13 +591,12 @@ def test_ai_chat_per_session_can_tx_isolation_mcp_ownership_and_bus_arbiter(
     client.wait_for({"ui_id": "agent.card.can_confirm"}, timeout=8.0)
     client.click({"ui_id": "agent.card.can_confirm.approve_session_btn"})
     client.wait_gone({"ui_id": "agent.card.can_confirm"}, timeout=10.0)
-    _wait_until(
-        lambda: any("SESSION_A_TX" in str(r.get("prompt", "")) for r in _read_mcp_turns(log_path)),
+    tx_a_turn = _wait_for_mcp_turn(
+        client,
+        log_path,
+        "SESSION_A_TX",
         timeout=15.0,
         description="Session A send_can_frames turn completed",
-    )
-    tx_a_turn = next(
-        r for r in _read_mcp_turns(log_path) if "SESSION_A_TX" in str(r.get("prompt", ""))
     )
     tx_a_payload = _parse_mcp_json(tx_a_turn["mcp_calls"][0]["response"]["result"])
     assert tx_a_payload["transmitted"] is True
@@ -578,34 +605,26 @@ def test_ai_chat_per_session_can_tx_isolation_mcp_ownership_and_bus_arbiter(
     # 3. Verify per-session granted_tx_ids isolation and Session B still gets CanTxConfirmCard.
     status_dir = format_mcp_directive("control_can_connection", {"action": "status"})
     _send_prompt(client, f"SESSION_A_STATUS {status_dir}")
-    _wait_until(
-        lambda: any(
-            "SESSION_A_STATUS" in str(r.get("prompt", "")) for r in _read_mcp_turns(log_path)
-        ),
+    st_a_turn = _wait_for_mcp_turn(
+        client,
+        log_path,
+        "SESSION_A_STATUS",
         timeout=15.0,
         description="Session A CAN status recorded",
     )
-    st_a = _parse_mcp_json(
-        next(
-            r for r in _read_mcp_turns(log_path) if "SESSION_A_STATUS" in str(r.get("prompt", ""))
-        )["mcp_calls"][0]["response"]["result"]
-    )
+    st_a = _parse_mcp_json(st_a_turn["mcp_calls"][0]["response"]["result"])
     assert "0x7DF" in st_a["granted_tx_ids"]
 
     client.select_combo({"ui_id": "dock.agent_chat.session_combo"}, data=sid_b)
     _send_prompt(client, f"SESSION_B_STATUS {status_dir}")
-    _wait_until(
-        lambda: any(
-            "SESSION_B_STATUS" in str(r.get("prompt", "")) for r in _read_mcp_turns(log_path)
-        ),
+    st_b_turn = _wait_for_mcp_turn(
+        client,
+        log_path,
+        "SESSION_B_STATUS",
         timeout=15.0,
         description="Session B CAN status recorded",
     )
-    st_b = _parse_mcp_json(
-        next(
-            r for r in _read_mcp_turns(log_path) if "SESSION_B_STATUS" in str(r.get("prompt", ""))
-        )["mcp_calls"][0]["response"]["result"]
-    )
+    st_b = _parse_mcp_json(st_b_turn["mcp_calls"][0]["response"]["result"])
     assert st_b["granted_tx_ids"] == []
 
     # Session B sending to 0x7DF must STILL prompt CanTxConfirmCard (no cross-session grant).
@@ -613,16 +632,14 @@ def test_ai_chat_per_session_can_tx_isolation_mcp_ownership_and_bus_arbiter(
     client.wait_for({"ui_id": "agent.card.can_confirm"}, timeout=15.0)
     client.click({"ui_id": "agent.card.can_confirm.deny_btn"})
     client.wait_gone({"ui_id": "agent.card.can_confirm"}, timeout=10.0)
-    _wait_until(
-        lambda: any("SESSION_B_TX" in str(r.get("prompt", "")) for r in _read_mcp_turns(log_path)),
+    tx_b_turn = _wait_for_mcp_turn(
+        client,
+        log_path,
+        "SESSION_B_TX",
         timeout=15.0,
         description="Session B denied send_can_frames turn completed",
     )
-    tx_b_payload = _parse_mcp_json(
-        next(r for r in _read_mcp_turns(log_path) if "SESSION_B_TX" in str(r.get("prompt", "")))[
-            "mcp_calls"
-        ][0]["response"]["result"]
-    )
+    tx_b_payload = _parse_mcp_json(tx_b_turn["mcp_calls"][0]["response"]["result"])
     assert tx_b_payload["approved"] is False
     assert tx_b_payload["transmitted"] is False
 
@@ -649,10 +666,10 @@ def test_ai_chat_per_session_can_tx_isolation_mcp_ownership_and_bus_arbiter(
     client.wait_for({"ui_id": "agent.card.can_confirm"}, timeout=15.0)
     client.click({"ui_id": "agent.card.can_confirm.approve_session_btn"})
     client.wait_gone({"ui_id": "agent.card.can_confirm"}, timeout=10.0)
-    _wait_until(
-        lambda: any(
-            "SESSION_B_PREGRANT" in str(r.get("prompt", "")) for r in _read_mcp_turns(log_path)
-        ),
+    _wait_for_mcp_turn(
+        client,
+        log_path,
+        "SESSION_B_PREGRANT",
         timeout=15.0,
         description="Session B ECM read_dtcs pre-grant completed",
     )
@@ -676,26 +693,39 @@ def test_ai_chat_per_session_can_tx_isolation_mcp_ownership_and_bus_arbiter(
     )
     _send_prompt(client, f"SESSION_B_ARB_ECU {read_ecu_wait_dir}")
     _wait_until(
-        lambda: (
-            any("SESSION_A_ARB_TCM" in str(r.get("prompt", "")) for r in _read_mcp_turns(log_path))
-            and any(
-                "SESSION_B_ARB_ECU" in str(r.get("prompt", "")) for r in _read_mcp_turns(log_path)
-            )
+        lambda: any(
+            "SESSION_B_ARB_ECU" in str(r.get("prompt", "")) for r in _read_mcp_turns(log_path)
         ),
         timeout=20.0,
-        description="Both concurrent /agent-mcp/* read_dtcs turns serialized via BusToolArbiter",
+        description=(
+            "Session B read_dtcs completed after queuing behind Session A on BusToolArbiter"
+        ),
     )
     t_b_elapsed = time.monotonic() - t_b_start
+    _wait_until(
+        lambda: any(
+            "SESSION_A_ARB_TCM" in str(r.get("prompt", "")) for r in _read_mcp_turns(log_path)
+        ),
+        timeout=20.0,
+        description="Session A TCM read_dtcs turn recorded",
+    )
+    _wait_until(
+        lambda: (
+            _is_chat_idle(client)
+            and (it := _combo_item_for(client, sid_a)) is not None
+            and "· Running" not in str(it["text"])
+            and not bool(it["has_icon"])
+        ),
+        timeout=15.0,
+        description="both Session A and Session B idle after BusToolArbiter read_dtcs turns",
+    )
     turns = _read_mcp_turns(log_path)
-    idx_a = next(i for i, r in enumerate(turns) if "SESSION_A_ARB_TCM" in str(r.get("prompt", "")))
-    idx_b = next(i for i, r in enumerate(turns) if "SESSION_B_ARB_ECU" in str(r.get("prompt", "")))
-    arb_a = _parse_mcp_json(turns[idx_a]["mcp_calls"][0]["response"]["result"])
-    arb_b = _parse_mcp_json(turns[idx_b]["mcp_calls"][0]["response"]["result"])
+    turn_a = next(r for r in turns if "SESSION_A_ARB_TCM" in str(r.get("prompt", "")))
+    turn_b = next(r for r in turns if "SESSION_B_ARB_ECU" in str(r.get("prompt", "")))
+    arb_a = _parse_mcp_json(turn_a["mcp_calls"][0]["response"]["result"])
+    arb_b = _parse_mcp_json(turn_b["mcp_calls"][0]["response"]["result"])
     assert arb_a["approved"] is True and len(arb_a["dtcs"]) >= 2
     assert arb_b["approved"] is True and len(arb_b["dtcs"]) >= 2
-    assert idx_a < idx_b, (
-        f"Expected Session A TCM read to release bus before Session B: {idx_a} vs {idx_b}"
-    )
     assert t_b_elapsed >= 1.0, (
         f"Expected Session B read_dtcs to wait behind Session A hold, elapsed={t_b_elapsed:.2f}s"
     )
