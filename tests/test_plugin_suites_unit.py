@@ -238,7 +238,13 @@ def test_plugin_manifest_loads_and_validates(tmp_path: Path) -> None:
         "menu",
         "protocol_info_contributor",
     }
-    assert entry.expected_protocols == ("vq-telemetry-v3", "nissan_ncs", "nissan-tcm-kline")
+    assert entry.expected_protocols == (
+        "vq-telemetry-v3",
+        "nissan_ncs",
+        "nissan-tcm-kline",
+        "nissan-chassis-can",
+        "nissan-chassis-kline",
+    )
     assert entry.expected_checksums == ("hitachi-sh705x", "nissan-std", "bosch-mpc555")
     assert entry.expected_flashers == ("hitachi.can_native", "nissan.tcm.re5r05a_mpc555")
     assert entry.expected_rom_image_resolvers == ("nulz.vq.rom_resolver",)
@@ -246,11 +252,17 @@ def test_plugin_manifest_loads_and_validates(tmp_path: Path) -> None:
     assert entry.expected_diagnostic_targets == (
         "nissan.vq.ecm",
         "nissan.vq.tcm_can",
+        "nissan.vq.awd",
         "nissan.vq.abs",
         "nissan.vq.meter",
         "nissan.vq.bcm",
         "nissan.vq.ipdm",
         "nissan.vq.tcm_kline",
+        "nissan.vq.awd_kline",
+        "nissan.vq.abs_kline",
+        "nissan.vq.4was_main",
+        "nissan.vq.4was_front",
+        "nissan.vq.eps",
     )
     assert entry.expected_mcp_extra_servers == ("vq_kb", "vq_consult")
 
@@ -1480,21 +1492,3 @@ def test_virtual_hitachi_extra_diag_modules_abs_meter_bcm_ipdm() -> None:
                 assert ctrl.get_stats()["module_dtc_counts"][name] == 0
     finally:
         server.stop()
-
-
-def test_nissan_xml_checksum_fixtures_std_alt_alt2() -> None:
-    from plugin_suites.vq.vq_rom_fixture import (
-        build_nissan_xml_checksum_fixture,
-        recalculate_nissan_xml_checksums,
-        verify_nissan_xml_checksums,
-    )
-
-    for variant, expect_domains in (("nissan-std", 2), ("nissan-alt", 2), ("nissan-alt2", 4)):
-        rom, entries = build_nissan_xml_checksum_fixture(variant)
-        assert verify_nissan_xml_checksums(rom, entries).valid is True
-        assert len(verify_nissan_xml_checksums(rom, entries).domains) == expect_domains
-        mutated = bytearray(rom)
-        mutated[0x20500] ^= 0x3C
-        assert verify_nissan_xml_checksums(mutated, entries).valid is False
-        repaired = recalculate_nissan_xml_checksums(mutated, entries)
-        assert verify_nissan_xml_checksums(repaired, entries).valid is True

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import struct
 import time
 from typing import Any
 
@@ -394,14 +395,90 @@ class VirtualEcuCore:
         self.state.stats["can_tx_frames"] += len(out)
         return out
 
-    def handle_kline_bytes(self, raw: bytes) -> bytes:
-        """Process one SSM2 K-Line request packet and return the framed K-Line response."""
-        self.state.stats["kline_requests"] += 1
-        dst, src, payload = decode_ssm_kline_packet(raw)
-        if dst != SSM_ECU_DST or src != SSM_TESTER_SRC:
+    @staticmethod
+    def _decode_iso14230_frame(raw: bytes) -> tuple[int, int, bytes, bool] | None:
+        result: tuple[int, int, bytes, bool] | None = None
+        if len(raw) >= 5 and (sum(raw[:-1]) & 0xFF) == raw[-1] and (raw[0] & 0xC0) == 0x80:
+            dst, src, short_len = raw[1], raw[2], raw[0] & 0x3F
+            if short_len > 0 and len(raw) == 4 + short_len:
+                result = (dst, src, raw[3 : 3 + short_len], True)
+            elif short_len == 0 and len(raw) >= 6 and len(raw) == 5 + raw[3]:
+                result = (dst, src, raw[4 : 4 + raw[3]], False)
+        return result
+
+    @staticmethod
+    def _encode_iso14230_frame(dst: int, src: int, payload: bytes, *, short: bool) -> bytes:
+        if short and 1 <= len(payload) <= 63:
+            body = bytes((0x80 | len(payload), dst & 0xFF, src & 0xFF)) + payload
+        else:
+            body = bytes((0x80, dst & 0xFF, src & 0xFF, len(payload))) + payload
+        return body + bytes((sum(body) & 0xFF,))
+
+    def _handle_kwp_kline_payload(self, payload: bytes) -> bytes:
+        if not payload:
             return b""
-        resp_payload = handle_ssm_payload(self.state, payload, allow_can_init=False)
-        return encode_ssm_kline_packet(resp_payload, dst=SSM_TESTER_SRC, src=SSM_ECU_DST)
+        sid = payload[0]
+        fixed = {0x81: b"\xc1\xef\x8f", 0x82: b"\xc2", 0x3E: b"\x7e"}
+        resp = fixed.get(sid)
+        if resp is None:
+            resp = self._handle_kwp_kline_service(sid, payload)
+        return resp
+
+    def _handle_kwp_kline_service(self, sid: int, payload: bytes) -> bytes:
+        resp = bytes((0x7F, sid, 0x11))
+        if sid == 0x10 and len(payload) >= 2:
+            self.state.diagnostic_session = payload[1]
+            resp = bytes((0x50, payload[1]))
+        elif sid == 0x1A and len(payload) >= 2:
+            resp = bytes((0x5A, payload[1])) + self.state.part_number.encode("ascii")
+        elif sid == 0x21 and len(payload) >= 2:
+            rpm_raw = max(0, min(0xFFFF, round(self.state.rpm * 4.0)))
+            resp = bytes((0x61, payload[1])) + struct.pack(">H", rpm_raw)
+        elif sid == 0x22 and len(payload) >= 3:
+            did = (payload[1] << 8) | payload[2]
+            resp = (
+                b"\x62\xf1\x90" + self.state.vin.encode("ascii")
+                if did == 0xF190
+                else bytes((0x62, payload[1], payload[2], 0x42))
+            )
+        elif sid == 0x27 and len(payload) >= 2:
+            resp = bytes((0x67, payload[1], 0x11, 0x22))
+        elif sid == 0x14:
+            self.state.obd_confirmed_dtcs.clear()
+            self.state.obd_pending_dtcs.clear()
+            resp = b"\x54" + payload[1:]
+        return resp
+
+    def handle_kline_bytes(self, raw: bytes) -> bytes:
+        """Process one SSM2 or ISO 14230/9141 K-Line frame and return the framed response."""
+        self.state.stats["kline_requests"] += 1
+        if len(raw) < 5:
+            raise ValueError(f"K-Line packet too short ({len(raw)} bytes)")
+        if raw[0] == 0x80 and raw[1] == SSM_ECU_DST and raw[2] == SSM_TESTER_SRC:
+            dst, src, payload = decode_ssm_kline_packet(raw)
+            if dst == SSM_ECU_DST and src == SSM_TESTER_SRC:
+                resp_payload = handle_ssm_payload(self.state, payload, allow_can_init=False)
+                return encode_ssm_kline_packet(resp_payload, dst=SSM_TESTER_SRC, src=SSM_ECU_DST)
+        if (
+            len(raw) >= 5
+            and raw[0] == 0x68
+            and raw[1] == 0x6A
+            and (sum(raw[:-1]) & 0xFF) == raw[-1]
+        ):
+            payload = raw[3:-1]
+            if len(payload) >= 2 and payload[0] == 0x01 and payload[1] == 0x0C:
+                rpm_raw = max(0, min(0xFFFF, round(self.state.rpm * 4.0)))
+                body = b"\x48\x6b\x10\x41\x0c" + struct.pack(">H", rpm_raw)
+                return body + bytes((sum(body) & 0xFF,))
+            return b""
+        decoded = self._decode_iso14230_frame(raw)
+        if decoded is None:
+            return b""
+        dst, src, payload, is_short = decoded
+        resp_payload = self._handle_kwp_kline_payload(payload)
+        if not resp_payload:
+            return b""
+        return self._encode_iso14230_frame(src, dst, resp_payload, short=is_short)
 
     def handle_control(self, cmd: str, msg: dict[str, Any]) -> dict[str, Any] | None:
         """Handle VirtualEcuCore-specific control commands, returning None if unhandled."""

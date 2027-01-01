@@ -66,13 +66,9 @@ def _wait_until(
 
 
 def _dismiss_active_modal_if_any(session: StudioSession) -> None:
-    for _ in range(5):
-        state = session.client.get_state()
-        if state.get("active_modal") is None:
-            return
-        session.client.dialog_action("reject")
-        session.client.process_events(rounds=3)
-    session.client.wait_for_no_modal()
+    if session.process.poll() is not None:
+        return
+    session.client.dismiss_all_dialogs()
 
 
 def _build_modified_rom_image(*, rev_limit: int = 7200) -> bytes:
@@ -313,7 +309,7 @@ def test_ecu_tools_dialog_readonly_ltv_mode(
 
     try:
         client.trigger_action(ui_id="menu.tools.ecu_tools", async_dispatch=True)
-        client.wait_for_modal(ui_id="dialog.ecu_tools")
+        client.wait_for_dialog(ui_id="dialog.ecu_tools", modal=False)
 
         client.select_combo(
             {"ui_id": "dialog.ecu_tools.session"},
@@ -359,8 +355,8 @@ def test_ecu_tools_dialog_readonly_ltv_mode(
             or "no learned trim values in telemetry" in lowered
         ), f"Unexpected LTV status text: {updated_status!r}"
 
-        client.dialog_action("reject")
-        client.wait_for_no_modal()
+        client.dialog_action("reject", locator={"ui_id": "dialog.ecu_tools"})
+        client.wait_for_dialog_closed(ui_id="dialog.ecu_tools")
     finally:
         _dismiss_active_modal_if_any(session)
 
@@ -420,7 +416,7 @@ def test_ltv_diagnostics_replay_gui_and_virtual_ecu_protocols(
         client.process_events(rounds=4)
 
         client.trigger_action(ui_id="menu.tools.ecu_tools", async_dispatch=True)
-        client.wait_for_modal(ui_id="dialog.ecu_tools")
+        client.wait_for_dialog(ui_id="dialog.ecu_tools", modal=False)
         client.click_tab({"ui_id": "dialog.ecu_tools.tabs"}, text="Learning Table Values")
         client.click({"ui_id": "dialog.ecu_tools.ltv_btn"})
         _wait_until(
@@ -434,8 +430,8 @@ def test_ltv_diagnostics_replay_gui_and_virtual_ecu_protocols(
             client.get_widget_info({"ui_id": "dialog.ecu_tools.status"}).get("text", "")
         )
         assert "read from active live/replay telemetry model" in status_text.lower()
-        client.dialog_action("reject")
-        client.wait_for_no_modal()
+        client.dialog_action("reject", locator={"ui_id": "dialog.ecu_tools"})
+        client.wait_for_dialog_closed(ui_id="dialog.ecu_tools")
     finally:
         _dismiss_active_modal_if_any(session)
     session.stop(graceful=True, force=True)

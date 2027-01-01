@@ -141,12 +141,41 @@ def handle_scroll_widget(win: QWidget, params: dict[str, Any]) -> dict[str, Any]
     return _scroll_state(vbar, hbar)
 
 
+_SCROLL_PHASE_MAP: dict[str, Qt.ScrollPhase] = {
+    "no_scroll": Qt.ScrollPhase.NoScrollPhase,
+    "begin": Qt.ScrollPhase.ScrollBegin,
+    "update": Qt.ScrollPhase.ScrollUpdate,
+    "end": Qt.ScrollPhase.ScrollEnd,
+    "momentum": Qt.ScrollPhase.ScrollMomentum,
+}
+
+
+def _parse_scroll_phase(raw_phase: object) -> tuple[str, Qt.ScrollPhase]:
+    if raw_phase is None:
+        return "no_scroll", Qt.ScrollPhase.NoScrollPhase
+    if not isinstance(raw_phase, str):
+        raise BridgeError("BAD_REQUEST", f"wheel 'phase' must be a string, got {raw_phase!r}")
+    key = raw_phase.strip().lower()
+    phase = _SCROLL_PHASE_MAP.get(key)
+    if phase is None:
+        raise BridgeError(
+            "BAD_REQUEST",
+            f"unknown wheel phase {raw_phase!r}; expected one of {sorted(_SCROLL_PHASE_MAP)}",
+        )
+    return key, phase
+
+
 def handle_wheel(win: QWidget, params: dict[str, Any]) -> dict[str, Any]:
     widget = resolve_widget(win, extract_locator(params))
     raw_dy = _require_opt_int(params, "angle_delta_y", "wheel")
     raw_dx = _require_opt_int(params, "angle_delta_x", "wheel")
+    raw_px = _require_opt_int(params, "pixel_delta_x", "wheel")
+    raw_py = _require_opt_int(params, "pixel_delta_y", "wheel")
     angle_delta_y = -120 if raw_dy is None else raw_dy
     angle_delta_x = 0 if raw_dx is None else raw_dx
+    pixel_delta_x = 0 if raw_px is None else raw_px
+    pixel_delta_y = 0 if raw_py is None else raw_py
+    phase_name, scroll_phase = _parse_scroll_phase(params.get("phase"))
     x_opt = _require_opt_int(params, "x", "wheel")
     y_opt = _require_opt_int(params, "y", "wheel")
     raw_mods = params.get("modifiers")
@@ -171,18 +200,28 @@ def handle_wheel(win: QWidget, params: dict[str, Any]) -> dict[str, Any]:
     pre_info = widget_info(widget)
     target_class = type(target).__name__
 
-    ev = QWheelEvent(
-        QPointF(local_pt),
-        QPointF(global_pt),
-        QPoint(0, 0),
-        QPoint(angle_delta_x, angle_delta_y),
-        Qt.MouseButton.NoButton,
-        mods,
-        Qt.ScrollPhase.NoScrollPhase,
-        False,  # noqa: FBT003 - Qt C++ constructor parameter
-    )
-    QApplication.sendEvent(target, ev)
-    accepted = bool(ev.isAccepted())
+    # Propagate ignored wheel events up the ancestor chain matching Qt's wheel delivery loop.
+    accepted = False
+    cursor: QWidget | None = target
+    while cursor is not None and _is_alive(cursor):
+        rel_pt = cursor.mapFromGlobal(global_pt)
+        ev = QWheelEvent(
+            QPointF(rel_pt),
+            QPointF(global_pt),
+            QPoint(pixel_delta_x, pixel_delta_y),
+            QPoint(angle_delta_x, angle_delta_y),
+            Qt.MouseButton.NoButton,
+            mods,
+            scroll_phase,
+            False,  # noqa: FBT003 - Qt C++ constructor parameter
+        )
+        handled = QApplication.sendEvent(cursor, ev)
+        if handled and ev.isAccepted():
+            accepted = True
+            break
+        if cursor.isWindow():
+            break
+        cursor = optional_qt(cursor.parentWidget())
     _pump_events()
 
     scroll: dict[str, int] | None = None
@@ -197,6 +236,9 @@ def handle_wheel(win: QWidget, params: dict[str, Any]) -> dict[str, Any]:
         "target_class": target_class,
         "angle_delta_x": angle_delta_x,
         "angle_delta_y": angle_delta_y,
+        "pixel_delta_x": pixel_delta_x,
+        "pixel_delta_y": pixel_delta_y,
+        "phase": phase_name,
         "widget": post_info,
         "scroll": scroll,
     }

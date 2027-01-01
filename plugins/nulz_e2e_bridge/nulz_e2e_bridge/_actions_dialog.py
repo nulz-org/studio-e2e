@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import contextlib
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtGui import QColor
@@ -57,7 +60,8 @@ def close_popup_chain(popup: QMenu | None) -> None:
             active_popup.close()
 
 
-def _close_active_popups_and_modals() -> None:
+def _close_active_popups_and_modals() -> int:
+    closed_count = 0
     for _ in range(10):
         popup = QApplication.activePopupWidget()
         modal = QApplication.activeModalWidget()
@@ -65,6 +69,7 @@ def _close_active_popups_and_modals() -> None:
         if popup is not None and _is_alive(popup):
             with contextlib.suppress(RuntimeError):
                 popup.close()
+            closed_count += 1
             closed_any = True
         if modal is not None and _is_alive(modal):
             with contextlib.suppress(RuntimeError):
@@ -72,10 +77,19 @@ def _close_active_popups_and_modals() -> None:
                     modal.reject()
                 else:
                     modal.close()
+            closed_count += 1
             closed_any = True
+        if not closed_any:
+            for top in QApplication.topLevelWidgets():
+                if isinstance(top, QDialog) and _is_alive(top) and top.isVisible():
+                    with contextlib.suppress(RuntimeError):
+                        top.reject()
+                    closed_count += 1
+                    closed_any = True
         if not closed_any:
             break
         QApplication.processEvents()
+    return closed_count
 
 
 def _force_close_target(win: QWidget, target: QWidget) -> None:
@@ -406,12 +420,35 @@ def _handle_dialog_close(dlg: QWidget, *, async_dispatch: bool) -> ActionResult:
     return {"closed": bool(dlg.close())}
 
 
+def _handle_dialog_info(dlg: QWidget) -> dict[str, Any]:
+    return {
+        "dialog": widget_info(dlg),
+        "buttons": [
+            {"text": b.text(), "ui_id": str(b.property("ui_id") or "")}
+            for b in _dialog_buttons(dlg)
+        ],
+    }
+
+
+def _handle_dialog_reject_all(*, async_dispatch: bool) -> ActionResult:
+    if async_dispatch:
+        return DeferredAction(
+            {"dispatched": True, "action": "reject_all"},
+            lambda: {"closed": _close_active_popups_and_modals()},
+        )
+    return {"action": "reject_all", "closed": _close_active_popups_and_modals()}
+
+
 def handle_dialog_action(
     win: QWidget,
     params: dict[str, Any],
     *,
     async_dispatch: bool = False,
 ) -> ActionResult:
+    action = _infer_dialog_action(params)
+    if action == "reject_all":
+        return _handle_dialog_reject_all(async_dispatch=async_dispatch)
+
     if params.get("locator") is not None:
         dlg = resolve_widget(win, params["locator"])
     else:
@@ -420,23 +457,20 @@ def handle_dialog_action(
             raise BridgeError("NOT_FOUND", "no active modal dialog")
         dlg = modal
 
-    action = _infer_dialog_action(params)
-    if action == "info":
-        return {
-            "dialog": widget_info(dlg),
-            "buttons": [
-                {"text": b.text(), "ui_id": str(b.property("ui_id") or "")}
-                for b in _dialog_buttons(dlg)
-            ],
-        }
-    if action in ("accept", "reject"):
-        return _handle_dialog_accept_reject(dlg, action, async_dispatch=async_dispatch)
-    if action == "close":
-        return _handle_dialog_close(dlg, async_dispatch=async_dispatch)
-    if action == "button":
-        return _handle_dialog_button(dlg, params, async_dispatch=async_dispatch)
-    if action == "set_file":
-        return _handle_dialog_set_file(dlg, params, async_dispatch=async_dispatch)
-    if action == "set_color":
-        return _handle_dialog_set_color(dlg, params, async_dispatch=async_dispatch)
-    raise BridgeError("BAD_REQUEST", f"unknown dialog_action: {action!r}")
+    handlers: dict[str, Callable[[], ActionResult]] = {
+        "info": lambda: _handle_dialog_info(dlg),
+        "accept": lambda: _handle_dialog_accept_reject(
+            dlg, "accept", async_dispatch=async_dispatch
+        ),
+        "reject": lambda: _handle_dialog_accept_reject(
+            dlg, "reject", async_dispatch=async_dispatch
+        ),
+        "close": lambda: _handle_dialog_close(dlg, async_dispatch=async_dispatch),
+        "button": lambda: _handle_dialog_button(dlg, params, async_dispatch=async_dispatch),
+        "set_file": lambda: _handle_dialog_set_file(dlg, params, async_dispatch=async_dispatch),
+        "set_color": lambda: _handle_dialog_set_color(dlg, params, async_dispatch=async_dispatch),
+    }
+    handler = handlers.get(action)
+    if handler is None:
+        raise BridgeError("BAD_REQUEST", f"unknown dialog_action: {action!r}")
+    return handler()

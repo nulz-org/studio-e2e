@@ -83,12 +83,9 @@ def _wait_until(
 
 
 def _dismiss_active_modal_if_any(session: StudioSession) -> None:
-    for _ in range(5):
-        if session.client.get_state().get("active_modal") is None:
-            return
-        session.client.dialog_action("reject")
-        session.client.process_events(rounds=3)
-    session.client.wait_for_no_modal()
+    if session.process.poll() is not None:
+        return
+    session.client.dismiss_all_dialogs()
 
 
 def _load_dbc_via_ui(session: StudioSession, dbc_path: Path) -> None:
@@ -750,7 +747,7 @@ def _verify_j2534_can_and_iso15765(
         try:
             dtc_client = dtc_session.client
             dtc_client.trigger_action(ui_id="menu.tools.dtc_manager", async_dispatch=True)
-            dtc_client.wait_for_modal(ui_id="dialog.dtc")
+            dtc_client.wait_for_dialog(ui_id="dialog.dtc", modal=False)
             dtc_client.click({"ui_id": "dialog.dtc.read_btn"})
             _wait_until(
                 lambda: dtc_client.get_widget_info({"ui_id": "dialog.dtc.table"})["count"] >= 2,
@@ -759,7 +756,8 @@ def _verify_j2534_can_and_iso15765(
             dtc_client.click({"ui_id": "dialog.dtc.clear_btn"}, async_dispatch=True)
             dtc_client.wait_for_modal(class_name="QMessageBox")
             dtc_client.dialog_action("button", button="Yes")
-            dtc_client.wait_for_modal(ui_id="dialog.dtc")
+            dtc_client.wait_for_no_modal()
+            dtc_client.wait_for_dialog(ui_id="dialog.dtc", modal=False)
             _wait_until(
                 lambda: (
                     ctrl.get_stats()["dtcs"]["confirmed"] == []
@@ -767,8 +765,8 @@ def _verify_j2534_can_and_iso15765(
                 ),
                 description="VirtualECU DTCs cleared via J2534 CAN",
             )
-            dtc_client.dialog_action("reject")
-            dtc_client.wait_for_no_modal()
+            dtc_client.dialog_action("reject", locator={"ui_id": "dialog.dtc"})
+            dtc_client.wait_for_dialog_closed(ui_id="dialog.dtc")
         finally:
             _dismiss_active_modal_if_any(dtc_session)
             dtc_session.stop(force=True)
@@ -965,14 +963,14 @@ def test_live_studio_subaru_plugin_checksums_and_obd2_dtcs(
 
         try:
             client.trigger_action(ui_id="menu.tools.dtc_manager", async_dispatch=True)
-            client.wait_for_modal(ui_id="dialog.dtc")
+            client.wait_for_dialog(ui_id="dialog.dtc", modal=False)
             client.click({"ui_id": "dialog.dtc.read_btn"})
             _wait_until(
                 lambda: client.get_widget_info({"ui_id": "dialog.dtc.table"})["count"] >= 2,
                 description="OBD-II DTC table populated with subaru plugin enabled",
             )
-            client.dialog_action("reject")
-            client.wait_for_no_modal()
+            client.dialog_action("reject", locator={"ui_id": "dialog.dtc"})
+            client.wait_for_dialog_closed(ui_id="dialog.dtc")
         finally:
             _dismiss_active_modal_if_any(session)
 

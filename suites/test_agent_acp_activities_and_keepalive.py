@@ -402,7 +402,7 @@ def test_acp_live_call_id_matching_and_session_allow_all_no_boilerplate(
         # Gate 1: both duplicate-label read_file steps are running live mid-turn.
         client.wait_for(
             {
-                "class": "QLabel",
+                "class_name": "WrappedTextBlock",
                 "text_contains": "echo first",
                 "within": {"ui_id": "agent.card.tool_permission"},
             },
@@ -444,7 +444,7 @@ def test_acp_live_call_id_matching_and_session_allow_all_no_boilerplate(
         client.click({"ui_id": "agent.card.tool_permission.allow_once_btn"})
         client.wait_for(
             {
-                "class": "QLabel",
+                "class_name": "WrappedTextBlock",
                 "text_contains": "echo second",
                 "within": {"ui_id": "agent.card.tool_permission"},
             },

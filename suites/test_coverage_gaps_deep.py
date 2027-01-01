@@ -70,12 +70,9 @@ def _wait_until(
 
 
 def _dismiss_active_modal_if_any(session: StudioSession) -> None:
-    for _ in range(5):
-        if session.client.get_state().get("active_modal") is None:
-            return
-        session.client.dialog_action("reject")
-        session.client.process_events(rounds=3)
-    session.client.wait_for_no_modal()
+    if session.process.poll() is not None:
+        return
+    session.client.dismiss_all_dialogs()
 
 
 def _dock_visible(state: dict[str, Any], dock_id: str) -> bool:
@@ -478,7 +475,7 @@ class _PostHogCaptureServer:
 def _trigger_ecu_tools_ltv_action(session: StudioSession) -> None:
     client = session.client
     client.trigger_action(ui_id="menu.tools.ecu_tools", async_dispatch=True)
-    client.wait_for_modal(ui_id="dialog.ecu_tools")
+    client.wait_for_dialog(ui_id="dialog.ecu_tools", modal=False)
     client.select_combo(
         {"ui_id": "dialog.ecu_tools.session"},
         text="Live / Replay Telemetry Model (read-only LTV)",
@@ -500,8 +497,8 @@ def _trigger_ecu_tools_ltv_action(session: StudioSession) -> None:
         timeout=10.0,
         description="EcuToolsDialog read-only LTV refresh completed",
     )
-    client.dialog_action("reject")
-    client.wait_for_no_modal()
+    client.dialog_action("reject", locator={"ui_id": "dialog.ecu_tools"})
+    client.wait_for_dialog_closed(ui_id="dialog.ecu_tools")
 
 
 def _clone_persisted_settings(persisted: dict[str, Any], case_dir: Path) -> dict[str, Any]:
@@ -558,11 +555,11 @@ def test_posthog_analytics_capture_scrubbing_crash_log_and_advanced_opt_out(
         try:
             _trigger_ecu_tools_ltv_action(session1)
             session1.client.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
-            session1.client.wait_for_modal(ui_id="dialog.settings")
+            session1.client.wait_for_dialog(ui_id="dialog.settings", modal=False)
             session1.client.select_list_item({"ui_id": "dialog.settings.nav"}, text="Appearance")
             session1.client.click({"ui_id": "dialog.settings.fps_check"})
             session1.client.click({"ui_id": "dialog.settings.apply_btn"})
-            session1.client.wait_for_no_modal()
+            session1.client.wait_for_dialog_closed(ui_id="dialog.settings")
         finally:
             _dismiss_active_modal_if_any(session1)
         assert session1.stop(graceful=True, force=True) == 0
@@ -636,14 +633,14 @@ def test_posthog_analytics_capture_scrubbing_crash_log_and_advanced_opt_out(
         try:
             c2 = session2.client
             c2.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
-            c2.wait_for_modal(ui_id="dialog.settings")
+            c2.wait_for_dialog(ui_id="dialog.settings", modal=False)
             c2.select_list_item({"ui_id": "dialog.settings.nav"}, text="Advanced")
             chk = {"ui_id": "dialog.settings.telemetry_check"}
             assert c2.get_widget_info(chk).get("checked") is True
             c2.click(chk)
             assert c2.get_widget_info(chk).get("checked") is False
             c2.click({"ui_id": "dialog.settings.apply_btn"})
-            c2.wait_for_no_modal()
+            c2.wait_for_dialog_closed(ui_id="dialog.settings")
 
             persisted2 = json.loads(session2.settings_path.read_text(encoding="utf-8"))
             assert persisted2.get("telemetry_enabled") is False

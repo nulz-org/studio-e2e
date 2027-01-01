@@ -79,13 +79,9 @@ def _wait_until(
 
 
 def _dismiss_active_modal_if_any(session: StudioSession) -> None:
-    for _ in range(5):
-        state = session.client.get_state()
-        if state.get("active_modal") is None:
-            return
-        session.client.dialog_action("reject")
-        session.client.process_events(rounds=3)
-    session.client.wait_for_no_modal()
+    if session.process.poll() is not None:
+        return
+    session.client.dismiss_all_dialogs()
 
 
 def _wait_for_toast(session: StudioSession, substring: str, *, timeout: float = 10.0) -> None:
@@ -729,7 +725,7 @@ def test_dtc_manager_uds_pending_permanent_scan_all_and_nrc_errors(
 
         try:
             client.trigger_action(ui_id="menu.tools.dtc_manager", async_dispatch=True)
-            client.wait_for_modal(ui_id="dialog.dtc")
+            client.wait_for_dialog(ui_id="dialog.dtc", modal=False)
 
             # OBD-II confirmed + pending (default: pending=True, permanent=False -> 3 rows).
             assert client.get_widget_info({"ui_id": "dialog.dtc.pending_check"}).get("checked")
@@ -803,7 +799,8 @@ def test_dtc_manager_uds_pending_permanent_scan_all_and_nrc_errors(
             client.click({"ui_id": "dialog.dtc.clear_btn"}, async_dispatch=True)
             client.wait_for_modal(class_name="QMessageBox")
             client.dialog_action("button", button="Yes")
-            client.wait_for_modal(ui_id="dialog.dtc")
+            client.wait_for_no_modal()
+            client.wait_for_dialog(ui_id="dialog.dtc", modal=False)
             _wait_until(
                 lambda: ctrl.get_stats()["dtcs"]["uds"] == [],
                 description="UDS DTCs cleared on VirtualECU",
@@ -823,13 +820,14 @@ def test_dtc_manager_uds_pending_permanent_scan_all_and_nrc_errors(
                 description="DtcManagerDialog clear worker finished and connection_btn enabled",
             )
 
-            # Connection button opens SettingsDialog -> Connection.
+            # Connection button opens modeless SettingsDialog -> Connection alongside DtcManager.
             client.click({"ui_id": "dialog.dtc.connection_btn"}, async_dispatch=True)
-            client.wait_for_modal(ui_id="dialog.settings")
-            client.dialog_action("reject")
-            client.wait_for_modal(ui_id="dialog.dtc")
-            client.dialog_action("reject")
-            client.wait_for_no_modal()
+            client.wait_for_dialog(ui_id="dialog.settings", modal=False)
+            client.dialog_action("reject", locator={"ui_id": "dialog.settings"})
+            client.wait_for_dialog_closed(ui_id="dialog.settings")
+            client.wait_for_dialog(ui_id="dialog.dtc", modal=False)
+            client.dialog_action("reject", locator={"ui_id": "dialog.dtc"})
+            client.wait_for_dialog_closed(ui_id="dialog.dtc")
         finally:
             _dismiss_active_modal_if_any(session)
 

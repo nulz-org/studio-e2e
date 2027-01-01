@@ -836,6 +836,15 @@ def test_vq_plugin_zip_packaging_rom_builder_and_sdk_contract(
             f"Missing bundled hitachi_flasher modules in {zip_path}: {missing_hf}"
         )
         assert "data_pack_patch.py" in names
+        for chassis_mod in (
+            "protocols_chassis_dids.py",
+            "protocols_chassis_can.py",
+            "protocols_chassis_kline.py",
+            "protocols_chassis_kline_services.py",
+            "service_actions_chassis_catalog.py",
+            "service_actions_chassis.py",
+        ):
+            assert chassis_mod in names, f"Missing chassis module {chassis_mod!r} in {zip_path}"
         assert "data/patch-pack.json" in names
         assert not any(name.startswith("data/patch-overlays/") for name in names)
 
@@ -848,7 +857,7 @@ def test_vq_plugin_zip_packaging_rom_builder_and_sdk_contract(
         assert plugin_meta["id"] == _VQ_PLUGIN_ID
         assert plugin_meta["api_version"] == "1.5"
         ver = tuple(int(part) for part in str(plugin_meta["version"]).split(".")[:3])
-        assert ver >= (1, 19, 0), f"Expected nulz.vq >= 1.19.0, got {plugin_meta['version']!r}"
+        assert ver >= (1, 20, 0), f"Expected nulz.vq >= 1.20.0, got {plugin_meta['version']!r}"
         assert "rom_image_resolver" in set(plugin_meta["capabilities"])
 
         pack_meta = tomllib.loads(zf.read("data/pack.toml").decode("utf-8"))["pack"]

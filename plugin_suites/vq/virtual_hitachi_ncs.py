@@ -150,39 +150,42 @@ def build_ecm_did_payload_full(st: Any, part: bytes, active_cal: str, did: int) 
     return table.get(did)
 
 
+def _apply_stream_toggle(st: Any, *, enabled: bool, delay_s: float) -> None:
+    if delay_s > 0.0:
+        st.vq_stream_pending_enabled = enabled
+        st.vq_stream_pending_at = time.monotonic() + delay_s
+    else:
+        st.vq_stream_enabled = enabled
+        st.vq_stream_pending_enabled = None
+
+
 def handle_stream_control_6ff(st: Any, watch: Any, data: bytes) -> bool:
     """Handle ``0x6FF`` stream control opcodes ``0x01``/``0x02``/``0x03`` with CRC-16 check."""
-    if len(data) != 8:
-        watch.record_external_error(1)
-        return False
-    want_crc = int.from_bytes(data[6:8], "big")
-    if crc16_ccitt_false(data[:6]) != want_crc:
+    if len(data) != 8 or crc16_ccitt_false(data[:6]) != int.from_bytes(data[6:8], "big"):
         watch.record_external_error(1)
         return False
     op = data[0]
     st.stream_cmd_log.append(
-        {
-            "ts": time.monotonic(),
-            "opcode": op,
-            "arg0": data[1],
-            "payload_hex": data.hex().upper(),
-        }
+        {"ts": time.monotonic(), "opcode": op, "arg0": data[1], "payload_hex": data.hex().upper()}
     )
-    if op == STREAM_OPCODE_START:
-        st.vq_stream_enabled = True
-        watch.cmd_status = 0
-        return True
-    if op == STREAM_OPCODE_STOP:
-        st.vq_stream_enabled = False
-        watch.cmd_status = 0
-        return True
-    if op == STREAM_OPCODE_AUTOSTART and data[1] in (0x00, 0x01):
-        st.vq_autostart_enabled = data[1] == 0x01
+    delay_s = float(getattr(st, "vq_stream_cmd_delay_s", 0.0) or 0.0)
+    handled = True
+    if op in (STREAM_OPCODE_START, STREAM_OPCODE_STOP):
+        _apply_stream_toggle(st, enabled=(op == STREAM_OPCODE_START), delay_s=delay_s)
+    elif op == STREAM_OPCODE_AUTOSTART and data[1] in (0x00, 0x01):
+        enabled = data[1] == 0x01
+        st.vq_autostart_enabled = enabled
         st.vq_autostart_saved = bool(st.vq_autostart_auto_save)
+        if not enabled and int(getattr(st, "vq_session_override", 1)) == 0:
+            st.vq_stream_enabled = False
+            st.vq_stream_pending_enabled = None
+    else:
+        handled = False
+    if handled:
         watch.cmd_status = 0
-        return True
-    watch.record_external_error(3)
-    return False
+    else:
+        watch.record_external_error(3)
+    return handled
 
 
 def handle_ecm_service_bitmap(st: Any, sid: int, pdu: bytes) -> bytes | None:
@@ -250,12 +253,17 @@ def apply_stream_state_patch(st: Any, msg: dict[str, Any]) -> dict[str, Any]:
     """Apply ``set_stream_state`` control message fields to ``VirtualHitachiVqState``."""
     if msg.get("vq_stream_enabled") is not None:
         st.vq_stream_enabled = bool(msg["vq_stream_enabled"])
+        st.vq_stream_pending_enabled = None
     if msg.get("vq_autostart_enabled") is not None:
         st.vq_autostart_enabled = bool(msg["vq_autostart_enabled"])
     if msg.get("vq_autostart_saved") is not None:
         st.vq_autostart_saved = bool(msg["vq_autostart_saved"])
     if msg.get("vq_autostart_auto_save") is not None:
         st.vq_autostart_auto_save = bool(msg["vq_autostart_auto_save"])
+    if msg.get("vq_session_override") is not None:
+        st.vq_session_override = int(msg["vq_session_override"])
+    if msg.get("vq_stream_cmd_delay_s") is not None:
+        st.vq_stream_cmd_delay_s = max(0.0, float(msg["vq_stream_cmd_delay_s"]))
     if msg.get("clear_stream_log"):
         st.stream_cmd_log.clear()
     return {
@@ -263,6 +271,7 @@ def apply_stream_state_patch(st: Any, msg: dict[str, Any]) -> dict[str, Any]:
         "vq_stream_enabled": st.vq_stream_enabled,
         "vq_autostart_enabled": st.vq_autostart_enabled,
         "vq_autostart_saved": st.vq_autostart_saved,
+        "vq_session_override": st.vq_session_override,
     }
 
 

@@ -69,13 +69,7 @@ def _wait_until(
 def _dismiss_active_modal_if_any(session: StudioSession) -> None:
     if session.process.poll() is not None:
         return
-    for _ in range(5):
-        state = session.client.get_state()
-        if state.get("active_modal") is None:
-            return
-        session.client.dialog_action("reject")
-        session.client.process_events(rounds=3)
-    session.client.wait_for_no_modal()
+    session.client.dismiss_all_dialogs()
 
 
 def _wait_for_toast(session: StudioSession, substring: str, *, timeout: float = 10.0) -> None:
@@ -250,14 +244,14 @@ def _wait_for_paused_replay(
 
 def _open_settings_unit_system(client: BridgeClient, target_unit: str) -> str:
     client.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
-    client.wait_for_modal(ui_id="dialog.settings")
+    client.wait_for_dialog(ui_id="dialog.settings", modal=False)
     client.select_list_item({"ui_id": "dialog.settings.nav"}, text="Appearance")
     unit_combo_loc = {"ui_id": "dialog.settings.unit_system"}
     client.wait_for(unit_combo_loc)
     before_text = str(client.get_widget_info(unit_combo_loc).get("current_text", ""))
     client.select_combo(unit_combo_loc, data=target_unit)
     client.click({"ui_id": "dialog.settings.apply_btn"})
-    client.wait_for_no_modal()
+    client.wait_for_dialog_closed(ui_id="dialog.settings")
     return before_text
 
 

@@ -49,15 +49,7 @@ def _sha256_bytes(data: bytes) -> str:
 def _dismiss_active_modal_if_any(session: StudioSession) -> None:
     if session.process.poll() is not None:
         return
-    for _ in range(5):
-        if session.process.poll() is not None:
-            return
-        if session.client.get_state().get("active_modal") is None:
-            return
-        session.client.dialog_action("reject")
-        session.client.process_events(rounds=3)
-    if session.process.poll() is None:
-        session.client.wait_for_no_modal()
+    session.client.dismiss_all_dialogs()
 
 
 def _launch_with_services(
@@ -79,7 +71,7 @@ def _launch_with_services(
 
 def _open_update_dialog(session: StudioSession) -> None:
     session.client.trigger_action(ui_id="menu.app.check_updates", async_dispatch=True)
-    session.client.wait_for_modal(ui_id="dialog.update")
+    session.client.wait_for_dialog(ui_id="dialog.update", modal=False)
 
 
 def _dialog_label_texts(session: StudioSession) -> list[str]:
@@ -462,6 +454,10 @@ def test_update_channel_switching_and_preferences_persistence(
         studio_launcher,
         case_dir=case_dir,
         config_path=config_path,
+        settings_overrides={
+            "update_channel": "stable",
+            "update_channel_explicit": True,
+        },
     )
     client = session.client
     settings_path = session.config_dir / "settings.json"
@@ -503,8 +499,11 @@ def test_update_channel_switching_and_preferences_persistence(
 
         _wait_for_settings(
             settings_path,
-            lambda doc: doc.get("update_channel") == "prerelease",
-            description="update_channel=prerelease persisted",
+            lambda doc: (
+                doc.get("update_channel") == "prerelease"
+                and doc.get("update_channel_explicit") is True
+            ),
+            description="update_channel=prerelease and explicit=True persisted",
         )
 
         # Toggle auto-check checkbox and confirm persistence in settings.json.
@@ -805,8 +804,8 @@ def test_safety_banner_cancel_downloads_and_unified_edge_cases(
             ),
             description="safety banner displayed during recording",
         )
-        safety_session.client.dialog_action("reject")
-        safety_session.client.wait_for_no_modal()
+        safety_session.client.dialog_action("reject", locator={"ui_id": "dialog.update"})
+        safety_session.client.wait_for_dialog_closed(ui_id="dialog.update")
         safety_session.client.trigger_action(action_key="rec.toggle")
         _open_update_dialog(safety_session)
         _wait_for_enabled(
@@ -845,7 +844,8 @@ def test_safety_banner_cancel_downloads_and_unified_edge_cases(
         cancel_session.client.click(
             {"ui_id": "dialog.plugins.open_updates_btn"}, async_dispatch=True
         )
-        cancel_session.client.wait_for_modal(ui_id="dialog.update")
+        cancel_session.client.wait_for_no_modal()
+        cancel_session.client.wait_for_dialog(ui_id="dialog.update", modal=False)
 
         _wait_for_enabled(
             cancel_session,
@@ -865,8 +865,8 @@ def test_safety_banner_cancel_downloads_and_unified_edge_cases(
             description="app download cancelled confirmation",
         )
         assert not popen_cancel_log.exists()
-        cancel_session.client.dialog_action("reject")
-        cancel_session.client.wait_for_no_modal()
+        cancel_session.client.dialog_action("reject", locator={"ui_id": "dialog.update"})
+        cancel_session.client.wait_for_dialog_closed(ui_id="dialog.update")
 
         # Cancel catalog plugin download via dialog.plugins.cancel_btn.
         cancel_session.client.trigger_action(ui_id="menu.tools.plugins", async_dispatch=True)
@@ -944,6 +944,10 @@ def test_unified_app_skip_plugin_failure_blocks_update_all_and_url_validation(
         studio_launcher,
         case_dir=case_dir,
         config_path=config_path,
+        settings_overrides={
+            "update_channel": "stable",
+            "update_channel_explicit": True,
+        },
     )
     client = session.client
     try:
@@ -989,8 +993,8 @@ def test_unified_app_skip_plugin_failure_blocks_update_all_and_url_validation(
             lambda doc: doc.get("skipped_version") == "2.0.0",
             description="skipped_version=2.0.0 persisted",
         )
-        active = client.get_state().get("active_modal")
-        assert isinstance(active, dict) and active.get("ui_id") == "dialog.update"
+        open_dlgs = client.get_state().get("open_dialogs", [])
+        assert any(isinstance(d, dict) and d.get("ui_id") == "dialog.update" for d in open_dlgs)
         assert int(client.query({"ui_id": "dialog.update.table"}).get("count", 0)) == 1
 
         # Untrusted/non-HTTPS html_url hides open_page_btn cleanly.
@@ -1054,6 +1058,6 @@ def test_startup_persistent_update_toast(
         assert any(toast.get("toast_key") == "app.update" for toast in state["toasts"])
 
         client.click({"ui_id": "toast.action", "text": "Update"}, async_dispatch=True)
-        client.wait_for_modal(ui_id="dialog.update")
+        client.wait_for_dialog(ui_id="dialog.update", modal=False)
     finally:
         _dismiss_active_modal_if_any(session)

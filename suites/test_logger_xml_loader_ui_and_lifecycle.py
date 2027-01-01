@@ -207,7 +207,7 @@ def _settings_footer_error_text(client: BridgeClient) -> str:
         {
             "class_name": "QLabel",
             "properties": {"role": "error"},
-            "scope": "modal",
+            "within": {"ui_id": "dialog.settings"},
             "visible_only": True,
         }
     )["matches"]
@@ -254,7 +254,7 @@ def test_logger_xml_settings_telemetry_ui_persistence_autoload_and_clear(
         assert "ssm:P8" not in _ssm_channels_by_key(mcp1)
 
         client1.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
-        client1.wait_for_modal(ui_id="dialog.settings")
+        client1.wait_for_dialog(ui_id="dialog.settings", modal=False)
         dlg_geom = client1.get_widget_info({"ui_id": "dialog.settings"})["geometry"]
         assert int(dlg_geom["h"]) >= _SETTINGS_MIN_HEIGHT
 
@@ -284,7 +284,9 @@ def test_logger_xml_settings_telemetry_ui_persistence_autoload_and_clear(
         assert missing_status["properties"].get("role") == "error"
         client1.click({"ui_id": "dialog.settings.apply_btn"})
         client1.process_events(rounds=3)
-        assert (client1.get_state().get("active_modal") or {}).get("ui_id") == "dialog.settings"
+        assert any(
+            d.get("ui_id") == "dialog.settings" for d in client1.get_state().get("open_dialogs", [])
+        )
         assert "romraider logger.xml file not found" in _settings_footer_error_text(client1).lower()
 
         # Corrupt XML fails inline validation on Apply without closing SettingsDialog.
@@ -292,7 +294,9 @@ def test_logger_xml_settings_telemetry_ui_persistence_autoload_and_clear(
         client1.process_events(rounds=2)
         client1.click({"ui_id": "dialog.settings.apply_btn"})
         client1.process_events(rounds=3)
-        assert (client1.get_state().get("active_modal") or {}).get("ui_id") == "dialog.settings"
+        assert any(
+            d.get("ui_id") == "dialog.settings" for d in client1.get_state().get("open_dialogs", [])
+        )
         assert "invalid" in _settings_footer_error_text(client1).lower()
 
         # Browse... selects valid logger.xml through non-native QFileDialog.
@@ -300,7 +304,8 @@ def test_logger_xml_settings_telemetry_ui_persistence_autoload_and_clear(
         client1.click(browse_loc, async_dispatch=True)
         client1.wait_for_modal(class_name="QFileDialog")
         client1.dialog_action("set_file", file_path=valid_xml, accept=True)
-        client1.wait_for_modal(ui_id="dialog.settings")
+        client1.wait_for_no_modal()
+        client1.wait_for_dialog(ui_id="dialog.settings", modal=False)
 
         staged_path = client1.get_widget_info(path_loc)
         assert staged_path["text"] == str(valid_xml)
@@ -314,7 +319,7 @@ def test_logger_xml_settings_telemetry_ui_persistence_autoload_and_clear(
         client1.select_combo({"ui_id": "dialog.settings.unit_system"}, data="imperial")
         client1.select_list_item({"ui_id": "dialog.settings.nav"}, text="Telemetry")
         client1.click({"ui_id": "dialog.settings.apply_btn"})
-        client1.wait_for_no_modal()
+        client1.wait_for_dialog_closed(ui_id="dialog.settings")
 
         toast = _wait_for_toast(client1, valid_xml.name)
         assert "4 params, 2 extended, 1 switch, 1 DTC" in toast
@@ -364,7 +369,7 @@ def test_logger_xml_settings_telemetry_ui_persistence_autoload_and_clear(
         assert channels2["ssm:P29"].get("unit") == "mpg"
 
         client2.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
-        client2.wait_for_modal(ui_id="dialog.settings")
+        client2.wait_for_dialog(ui_id="dialog.settings", modal=False)
         client2.select_list_item({"ui_id": "dialog.settings.nav"}, text="Telemetry")
         path_loc = {"ui_id": "dialog.settings.logger_xml_path"}
         clear_loc = {"ui_id": "dialog.settings.clear_logger_xml_btn"}
@@ -385,7 +390,7 @@ def test_logger_xml_settings_telemetry_ui_persistence_autoload_and_clear(
         assert "cleared on apply" in str(clear_status["text"]).lower()
 
         client2.click({"ui_id": "dialog.settings.apply_btn"})
-        client2.wait_for_no_modal()
+        client2.wait_for_dialog_closed(ui_id="dialog.settings")
         _wait_for_toast(client2, "Cleared RomRaider logger.xml")
         assert _ssm_channels_by_key(mcp2) == {}
 
@@ -412,7 +417,7 @@ def test_logger_xml_settings_telemetry_ui_persistence_autoload_and_clear(
     client3 = session3.client
     try:
         client3.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
-        client3.wait_for_modal(ui_id="dialog.settings")
+        client3.wait_for_dialog(ui_id="dialog.settings", modal=False)
         client3.select_list_item({"ui_id": "dialog.settings.nav"}, text="Telemetry")
         err_status = client3.get_widget_info({"ui_id": "dialog.settings.logger_xml_status"})
         assert err_status["properties"].get("role") == "error"
@@ -421,7 +426,7 @@ def test_logger_xml_settings_telemetry_ui_persistence_autoload_and_clear(
         client3.select_list_item({"ui_id": "dialog.settings.nav"}, text="Appearance")
         client3.click({"ui_id": "dialog.settings.day_radio"})
         client3.click({"ui_id": "dialog.settings.apply_btn"})
-        client3.wait_for_no_modal()
+        client3.wait_for_dialog_closed(ui_id="dialog.settings")
         client3.wait_for_state(
             lambda s: s.get("theme") == "day",
             description="theme switched to day despite unchanged missing logger_xml_path",
@@ -496,11 +501,11 @@ def test_tools_menu_load_logger_xml_error_preservation_and_unit_reprojection(
 
         # Switching unit_system in Settings -> Appearance re-projects offline logger.xml units.
         client.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
-        client.wait_for_modal(ui_id="dialog.settings")
+        client.wait_for_dialog(ui_id="dialog.settings", modal=False)
         client.select_list_item({"ui_id": "dialog.settings.nav"}, text="Appearance")
         client.select_combo({"ui_id": "dialog.settings.unit_system"}, data="imperial")
         client.click({"ui_id": "dialog.settings.apply_btn"})
-        client.wait_for_no_modal()
+        client.wait_for_dialog_closed(ui_id="dialog.settings")
 
         _wait_until(
             lambda: (
@@ -608,11 +613,11 @@ def test_ssm_live_vs_offline_logger_xml_filtering_and_hot_reload(
 
             # 4. Clear logger.xml from Settings -> Telemetry while live SSM2 session is active.
             client.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
-            client.wait_for_modal(ui_id="dialog.settings")
+            client.wait_for_dialog(ui_id="dialog.settings", modal=False)
             client.select_list_item({"ui_id": "dialog.settings.nav"}, text="Telemetry")
             client.click({"ui_id": "dialog.settings.clear_logger_xml_btn"})
             client.click({"ui_id": "dialog.settings.apply_btn"})
-            client.wait_for_no_modal()
+            client.wait_for_dialog_closed(ui_id="dialog.settings")
             _wait_for_toast(client, "Cleared RomRaider logger.xml")
 
             _wait_until(

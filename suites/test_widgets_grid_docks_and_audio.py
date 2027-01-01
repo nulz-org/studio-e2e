@@ -61,13 +61,7 @@ def _wait_until(
 def _dismiss_active_modal_if_any(session: StudioSession) -> None:
     if session.process.poll() is not None:
         return
-    for _ in range(6):
-        state = session.client.get_state()
-        if state.get("active_modal") is None:
-            return
-        session.client.dialog_action("reject")
-        session.client.process_events(rounds=3)
-    session.client.wait_for_no_modal()
+    session.client.dismiss_all_dialogs()
 
 
 def _wait_for_toast(client: BridgeClient, substring: str, *, timeout: float = 10.0) -> str:
@@ -1187,7 +1181,7 @@ def test_docks_footer_replay_bar_and_audio_notifier(
 
         # Save custom sound_scheme and sound_overrides in SettingsDialog.
         client.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
-        client.wait_for_modal(ui_id="dialog.settings")
+        client.wait_for_dialog(ui_id="dialog.settings", modal=False)
         client.select_list_item({"ui_id": "dialog.settings.nav"}, text="Appearance")
         client.select_combo({"ui_id": "dialog.settings.sound_scheme"}, data="synth")
         client.click({"ui_id": "dialog.settings.configure_sounds_btn"}, async_dispatch=True)
@@ -1195,9 +1189,10 @@ def test_docks_footer_replay_bar_and_audio_notifier(
         client.select_combo({"class_name": "QComboBox", "scope": "modal", "index": 0}, data="off")
         client.select_combo({"class_name": "QComboBox", "scope": "modal", "index": 6}, data="synth")
         client.dialog_action("button", button="OK")
-        client.wait_for_modal(ui_id="dialog.settings")
-        client.click({"ui_id": "dialog.settings.apply_btn"})
         client.wait_for_no_modal()
+        client.wait_for_dialog(ui_id="dialog.settings", modal=False)
+        client.click({"ui_id": "dialog.settings.apply_btn"})
+        client.wait_for_dialog_closed(ui_id="dialog.settings")
 
         # ReplayTransportBar: empty state, replay.open, replay.events, scrubber pin click.
         client.trigger_action(ui_id="menu.rec.replay")
@@ -1272,7 +1267,7 @@ def test_docks_footer_replay_bar_and_audio_notifier(
         assert reopened["sound_scheme"] == "synth"
         assert reopened["sound_overrides"] == {"connect": "off", "marker": "synth"}
         session2.client.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
-        session2.client.wait_for_modal(ui_id="dialog.settings")
+        session2.client.wait_for_dialog(ui_id="dialog.settings", modal=False)
         session2.client.select_list_item({"ui_id": "dialog.settings.nav"}, text="Appearance")
         assert (
             session2.client.get_widget_info({"ui_id": "dialog.settings.sound_scheme"})[
@@ -1298,8 +1293,9 @@ def test_docks_footer_replay_bar_and_audio_notifier(
             == "Synthesized tone"
         )
         session2.client.dialog_action("reject")
-        session2.client.wait_for_modal(ui_id="dialog.settings")
-        session2.client.dialog_action("reject")
         session2.client.wait_for_no_modal()
+        session2.client.wait_for_dialog(ui_id="dialog.settings", modal=False)
+        session2.client.dialog_action("reject", locator={"ui_id": "dialog.settings"})
+        session2.client.wait_for_dialog_closed(ui_id="dialog.settings")
     finally:
         _dismiss_active_modal_if_any(session2)

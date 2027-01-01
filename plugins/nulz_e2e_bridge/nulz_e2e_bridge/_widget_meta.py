@@ -4,17 +4,20 @@ from __future__ import annotations
 
 from typing import Any, TypeVar
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QRect, Qt
 from PySide6.QtWidgets import (
     QAbstractScrollArea,
     QAbstractSlider,
     QAbstractSpinBox,
+    QApplication,
     QComboBox,
+    QDialog,
     QListWidget,
     QProgressBar,
     QTabBar,
     QTableWidget,
     QTabWidget,
+    QToolButton,
     QTreeWidget,
     QWidget,
 )
@@ -129,3 +132,77 @@ def widget_table_info(widget: QWidget) -> dict[str, Any]:
         "column_headers": col_headers,
         "viewport_width": int(vp.width()) if vp is not None else 0,
     }
+
+
+def widget_tabbar_info(widget: QWidget) -> dict[str, Any]:
+    if not isinstance(widget, QTabBar):
+        return {}
+    bar_rect = widget.rect()
+    visible_scroll_btns = [
+        btn for btn in widget.findChildren(QToolButton) if btn.isVisible() and btn.width() > 0
+    ]
+    limit_x = min(
+        (int(btn.geometry().left()) for btn in visible_scroll_btns),
+        default=int(bar_rect.width()),
+    )
+    visible_area = QRect(0, 0, max(0, limit_x), int(bar_rect.height()))
+    tab_texts: list[str] = []
+    tab_rects: list[dict[str, int]] = []
+    tab_visible: list[bool] = []
+    for idx in range(widget.count()):
+        tab_texts.append(widget.tabText(idx))
+        rect = widget.tabRect(idx)
+        tab_rects.append(
+            {
+                "x": int(rect.x()),
+                "y": int(rect.y()),
+                "w": int(rect.width()),
+                "h": int(rect.height()),
+            }
+        )
+        tab_visible.append(bool(visible_area.intersects(rect) and rect.width() > 0))
+    return {
+        "tab_texts": tab_texts,
+        "tab_rects": tab_rects,
+        "tab_visible": tab_visible,
+        "scroll_buttons_visible": bool(visible_scroll_btns),
+    }
+
+
+def widget_window_info(widget: QWidget) -> dict[str, Any]:
+    if not widget.isWindow():
+        return {}
+    fg = widget.frameGeometry()
+    info: dict[str, Any] = {
+        "frame_geometry": {
+            "x": int(fg.x()),
+            "y": int(fg.y()),
+            "w": int(fg.width()),
+            "h": int(fg.height()),
+        },
+        "minimum_width": int(widget.minimumWidth()),
+        "minimum_height": int(widget.minimumHeight()),
+    }
+    screen = optional_qt(widget.screen()) or optional_qt(QApplication.primaryScreen())
+    if screen is not None:
+        ag = screen.availableGeometry()
+        info["screen_available_geometry"] = {
+            "x": int(ag.x()),
+            "y": int(ag.y()),
+            "w": int(ag.width()),
+            "h": int(ag.height()),
+        }
+    if isinstance(widget, QDialog):
+        info["modal"] = bool(widget.isModal())
+    return info
+
+
+def widget_button_elision_info(widget: QWidget) -> dict[str, Any]:
+    displayed_fn = getattr(widget, "displayed_text", None)
+    elided_fn = getattr(widget, "is_elided", None)
+    if callable(displayed_fn) and callable(elided_fn):
+        displayed = displayed_fn()
+        elided = elided_fn()
+        if isinstance(displayed, str) and isinstance(elided, bool):
+            return {"displayed_text": displayed, "is_elided": elided}
+    return {}

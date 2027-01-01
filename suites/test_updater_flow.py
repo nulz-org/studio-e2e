@@ -52,12 +52,9 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def _dismiss_active_modal_if_any(session: StudioSession) -> None:
-    for _ in range(5):
-        if session.client.get_state().get("active_modal") is None:
-            return
-        session.client.dialog_action("reject")
-        session.client.process_events(rounds=3)
-    session.client.wait_for_no_modal()
+    if session.process.poll() is not None:
+        return
+    session.client.dismiss_all_dialogs()
 
 
 def _launch_with_updater(
@@ -177,7 +174,7 @@ def _resolve_downloaded_asset_from_cmd(cmd: list[str], asset_name: str) -> Path:
 
 def _open_update_dialog(session: StudioSession) -> None:
     session.client.trigger_action(ui_id="menu.app.check_updates", async_dispatch=True)
-    session.client.wait_for_modal(ui_id="dialog.update")
+    session.client.wait_for_dialog(ui_id="dialog.update", modal=False)
 
 
 def test_updater_check_download_verify_and_install_via_di_popen(
@@ -296,7 +293,7 @@ def test_updater_rejects_bad_sha256_then_retries_and_supports_skip_version(
             description="skip version button enabled",
         )
         skip_session.client.click({"ui_id": "dialog.update.skip_btn"})
-        skip_session.client.wait_for_no_modal()
+        skip_session.client.wait_for_dialog_closed(ui_id="dialog.update")
 
         settings_file = skip_session.config_dir / "settings.json"
         deadline = time.monotonic() + 10.0

@@ -393,15 +393,7 @@ def _wait_until(
 def _dismiss_active_modal_if_any(session: StudioSession) -> None:
     if session.process.poll() is not None:
         return
-    for _ in range(5):
-        if session.process.poll() is not None:
-            return
-        if session.client.get_state().get("active_modal") is None:
-            return
-        session.client.dialog_action("reject")
-        session.client.process_events(rounds=3)
-    if session.process.poll() is None:
-        session.client.wait_for_no_modal()
+    session.client.dismiss_all_dialogs()
 
 
 def _parse_mcp_payload(result: dict[str, Any]) -> dict[str, Any]:
@@ -902,7 +894,7 @@ def test_ui_plugin_context_can_rx_live_only_audio_cue_and_lifecycle(
             _disconnect_virtual_can(mcp)
 
             client.trigger_action(ui_id="menu.tools.ecu_tools", async_dispatch=True)
-            client.wait_for_modal(ui_id="dialog.ecu_tools")
+            client.wait_for_dialog(ui_id="dialog.ecu_tools", modal=False)
             client.select_combo({"ui_id": "dialog.ecu_tools.session"}, text="E2E Virtual ECU (UDS)")
             client.click_tab({"ui_id": "dialog.ecu_tools.tabs"}, text="Reset")
             _wait_enabled(
@@ -913,7 +905,8 @@ def test_ui_plugin_context_can_rx_live_only_audio_cue_and_lifecycle(
             client.click({"ui_id": "dialog.ecu_tools.reset_btn"}, async_dispatch=True)
             client.wait_for_modal(class_name="QMessageBox")
             client.dialog_action("button", button="Yes")
-            client.wait_for_modal(ui_id="dialog.ecu_tools")
+            client.wait_for_no_modal()
+            client.wait_for_dialog(ui_id="dialog.ecu_tools", modal=False)
             _wait_until(
                 lambda: any(
                     e.get("event") == "bus_lifecycle" and e.get("lifecycle_event") == "ecu_reset"
@@ -922,8 +915,8 @@ def test_ui_plugin_context_can_rx_live_only_audio_cue_and_lifecycle(
                 timeout=12.0,
                 description="ecu_reset bus_lifecycle event marshaled onto GUI thread",
             )
-            client.dialog_action("reject")
-            client.wait_for_no_modal()
+            client.dialog_action("reject", locator={"ui_id": "dialog.ecu_tools"})
+            client.wait_for_dialog_closed(ui_id="dialog.ecu_tools")
 
             lc_events = [e for e in _read_audit(audit_path) if e.get("event") == "bus_lifecycle"]
             assert all(

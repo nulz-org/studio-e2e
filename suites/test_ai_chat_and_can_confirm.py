@@ -520,6 +520,7 @@ def test_can_tx_confirm_card_layout_theme_warning_and_system_prompt(
         client.wait_for(warn_loc, timeout=5.0)
 
         def _assert_button_layout() -> None:
+            card_geo = client.get_widget_info(card_loc)["global_geometry"]
             d_geo = client.get_widget_info({"ui_id": "agent.card.can_confirm.deny_btn"})[
                 "global_geometry"
             ]
@@ -529,20 +530,27 @@ def test_can_tx_confirm_card_layout_theme_warning_and_system_prompt(
             s_geo = client.get_widget_info({"ui_id": "agent.card.can_confirm.approve_session_btn"})[
                 "global_geometry"
             ]
+            # AdaptiveActionLayout places Row 1 = [Deny | Approve Once] and Row 2 = full-width
+            # [Allow TX IDs (Session)] underneath (or stacked vertically on very narrow docks).
             d_cy = d_geo["y"] + d_geo["h"] / 2.0
             o_cy = o_geo["y"] + o_geo["h"] / 2.0
-            s_cy = s_geo["y"] + s_geo["h"] / 2.0
             assert abs(d_cy - o_cy) <= 2.0, f"Deny and Approve Once misaligned: {d_geo} vs {o_geo}"
-            assert abs(o_cy - s_cy) <= 2.0, f"Approval buttons misaligned: {o_geo} vs {s_geo}"
             deny_right = d_geo["x"] + d_geo["w"]
-            once_right = o_geo["x"] + o_geo["w"]
-            stretch_gap = o_geo["x"] - deny_right
-            approval_gap = s_geo["x"] - once_right
-            assert approval_gap > 0, f"Expected Allow TX IDs right of Approve Once: {o_geo}/{s_geo}"
-            assert stretch_gap >= 12, f"Expected stretch gap separating Deny: {stretch_gap}px"
-            assert stretch_gap > approval_gap, (
-                f"Expected Deny stretch gap ({stretch_gap}px) > approval spacing ({approval_gap}px)"
+            row1_gap = o_geo["x"] - deny_right
+            assert row1_gap >= 4, f"Expected positive gap between Deny and Approve Once: {row1_gap}"
+            assert s_geo["y"] >= max(d_geo["y"] + d_geo["h"], o_geo["y"] + o_geo["h"]) + 4, (
+                f"Expected Allow TX IDs on Row 2 below Row 1: row1={d_geo}/{o_geo}, row2={s_geo}"
             )
+            row1_span = (o_geo["x"] + o_geo["w"]) - d_geo["x"]
+            assert abs(s_geo["x"] - d_geo["x"]) <= 2, f"Row 2 left misaligned: {s_geo} vs {d_geo}"
+            assert abs(s_geo["w"] - row1_span) <= 4, (
+                f"Expected Row 2 full-width ({s_geo['w']}px) ~= Row 1 span ({row1_span}px)"
+            )
+            card_right = card_geo["x"] + card_geo["w"]
+            for btn_name, geo in (("deny", d_geo), ("once", o_geo), ("session", s_geo)):
+                assert geo["x"] >= card_geo["x"] and geo["x"] + geo["w"] <= card_right + 1, (
+                    f"{btn_name} overflows card horizontally: {geo} vs {card_geo}"
+                )
 
         _assert_button_layout()
         dark_warn_luma = _screenshot_mean_luma(session, warn_loc)

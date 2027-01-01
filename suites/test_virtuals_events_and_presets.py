@@ -55,13 +55,7 @@ def _wait_until(
 
 
 def _dismiss_active_modal_if_any(client: BridgeClient) -> None:
-    for _ in range(5):
-        state = client.get_state()
-        if state.get("active_modal") is None:
-            return
-        client.dialog_action("reject")
-        client.process_events(rounds=3)
-    client.wait_for_no_modal()
+    client.dismiss_all_dialogs()
 
 
 def _wait_for_paused_replay(
@@ -655,10 +649,9 @@ def test_toasts_action_close_and_sound_overrides(
         client.wait_for({"ui_id": "toast.close"})
         assert client.get_state().get("toasts"), "Expected active connection error toast"
 
-        # Clicking toast.action opens SettingsDialog; ToastStack removes the toast
-        # in the action handler's finally block once the modal dialog returns.
+        # Clicking toast.action opens modeless SettingsDialog and dismisses the toast.
         client.click({"ui_id": "toast.action"}, async_dispatch=True)
-        client.wait_for_modal(ui_id="dialog.settings")
+        client.wait_for_dialog(ui_id="dialog.settings", modal=False)
 
         client.select_list_item({"ui_id": "dialog.settings.nav"}, text="Appearance")
         client.wait_for({"ui_id": "dialog.settings.sound_check"})
@@ -700,9 +693,10 @@ def test_toasts_action_close_and_sound_overrides(
         )
 
         client.dialog_action("accept")
-        client.wait_for_modal(ui_id="dialog.settings")
-        client.click({"ui_id": "dialog.settings.apply_btn"})
         client.wait_for_no_modal()
+        client.wait_for_dialog(ui_id="dialog.settings", modal=False)
+        client.click({"ui_id": "dialog.settings.apply_btn"})
+        client.wait_for_dialog_closed(ui_id="dialog.settings")
         client.wait_gone({"ui_id": "toast.item"})
 
         # Trigger toast again and dismiss it explicitly via toast.close.
