@@ -655,15 +655,42 @@ def test_menubar_shortcuts_and_sync_transitions(
         _wait_for_section(mcp, "replay", lambda r: r.get("loop_out_s") is not None, "O sets OUT")
 
         client.trigger_action(ui_id="menu.app.about", async_dispatch=True)
-        # QMessageBox.about() is non-modal on macOS and modal on Linux/Windows.
-        about_loc = {"class_name": "QMessageBox", "visible_only": True}
-        client.wait_for(about_loc)
+        # Support both the themed modal AboutDialog (dialog.about) and legacy QMessageBox.about().
+        about_dialog_loc: dict[str, Any] = {"ui_id": "dialog.about", "visible_only": True}
+        legacy_about_loc: dict[str, Any] = {"class_name": "QMessageBox", "visible_only": True}
+        about_loc: dict[str, Any] = {}
+
+        def _find_about_dialog() -> bool:
+            nonlocal about_loc
+            for candidate in (about_dialog_loc, legacy_about_loc):
+                if client.query(candidate, limit=1).get("matches"):
+                    about_loc = candidate
+                    return True
+            return False
+
+        _wait_until(_find_about_dialog, description="About dialog visible")
         about_labels = client.query({"class_name": "QLabel", "within": about_loc}).get(
             "matches", []
         )
         about_text = " ".join(str(m.get("text", "") or "") for m in about_labels)
         assert "nulz studio" in about_text.lower(), about_text
-        if client.get_state().get("active_modal") is not None:
+        if about_loc == about_dialog_loc:
+            assert str(
+                client.get_widget_info({"ui_id": "dialog.about.version"}).get("text", "")
+            ).startswith("v")
+            for btn_id in (
+                "dialog.about.donate_btn",
+                "dialog.about.check_updates_btn",
+                "dialog.about.copy_info_btn",
+                "dialog.about.close_btn",
+            ):
+                assert client.get_widget_info({"ui_id": btn_id})["visible"] is True, btn_id
+            client.click({"ui_id": "dialog.about.close_btn"})
+            client.wait_for_no_modal()
+            assert not client.query({"ui_id": "dialog.update"}, limit=1).get("matches")
+            for help_act_id in ("menu.help.docs", "menu.help.github", "menu.help.donate"):
+                assert _get_action_state(client, help_act_id)["enabled"] is True, help_act_id
+        elif client.get_state().get("active_modal") is not None:
             client.dialog_action("accept")
             client.wait_for_no_modal()
         else:
