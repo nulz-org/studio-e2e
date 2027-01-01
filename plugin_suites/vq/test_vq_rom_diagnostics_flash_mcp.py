@@ -71,11 +71,17 @@ _EXPECTED_QH0_AXIS_RULES: tuple[str, ...] = (
 _EXPECTED_DIAG_TARGETS: tuple[str, ...] = (
     "nissan.vq.ecm",
     "nissan.vq.tcm_can",
+    "nissan.vq.awd",
     "nissan.vq.abs",
     "nissan.vq.meter",
     "nissan.vq.bcm",
     "nissan.vq.ipdm",
     "nissan.vq.tcm_kline",
+    "nissan.vq.awd_kline",
+    "nissan.vq.abs_kline",
+    "nissan.vq.4was_main",
+    "nissan.vq.4was_front",
+    "nissan.vq.eps",
 )
 _EXPECTED_KB_TOOLS: frozenset[str] = frozenset(
     {
@@ -1149,7 +1155,7 @@ def test_vq_tcm_kline_ddl2_polling_freeze_frame_and_service_actions(
     }
     assert probe["target_supports_freeze_frame"] is True
     assert probe["target_supports_live_polling"] is True
-    assert probe["total_service_actions"] == 20
+    assert probe["total_service_actions"] == 34
     assert probe["tcm_action_ids"] == [
         "nissan.vq.tcm.ws.adaptation_reset",
         "nissan.vq.tcm.ws.factory_init",

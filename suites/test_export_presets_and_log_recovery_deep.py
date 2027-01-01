@@ -271,10 +271,10 @@ def test_events_presets_virtuals_and_protocol_info_deep(
         client.trigger_action(ui_id="menu.tools.protocol", async_dispatch=True)
         client.wait_for_modal(ui_id="dialog.protocol_info")
         client.click({"ui_id": "dialog.protocol_info.settings_btn"}, async_dispatch=True)
-        client.wait_for_modal(ui_id="dialog.settings")
+        client.wait_for_dialog(ui_id="dialog.settings", modal=False)
         client.wait_for({"ui_id": "dialog.settings.provider", "visible_only": True})
-        client.dialog_action("reject")
-        client.wait_for_no_modal()
+        client.dialog_action("reject", locator={"ui_id": "dialog.settings"})
+        client.wait_for_dialog_closed(ui_id="dialog.settings")
 
         # EventsDialog in live mode without replay: seek_btn disabled.
         client.trigger_action(ui_id="menu.rec.events", async_dispatch=True)

@@ -192,7 +192,11 @@ def test_settings_dialog_appearance_recording_updates_advanced_and_restart(
 ) -> None:
     blocker_file = tmp_path / "not_a_directory.txt"
     blocker_file.write_text("file blocking mkdir", encoding="utf-8")
-    err_lbl_loc = {"class_name": "QLabel", "properties": {"role": "error"}, "scope": "modal"}
+    err_lbl_loc = {
+        "class_name": "QLabel",
+        "properties": {"role": "error"},
+        "within": {"ui_id": "dialog.settings"},
+    }
 
     session1 = studio_launcher(
         demo=False,
@@ -207,6 +211,7 @@ def test_settings_dialog_appearance_recording_updates_advanced_and_restart(
             "sound_overrides": {},
             "skipped_version": "9.9.9",
             "update_channel": "stable",
+            "update_channel_explicit": True,
             "auto_check_updates": True,
             "log_level": "info",
             "record_trc": False,
@@ -216,7 +221,7 @@ def test_settings_dialog_appearance_recording_updates_advanced_and_restart(
     try:
         # Live preview + Cancel rollback for theme and ui_scale.
         client1.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
-        client1.wait_for_modal(ui_id="dialog.settings")
+        client1.wait_for_dialog(ui_id="dialog.settings", modal=False)
         client1.select_list_item({"ui_id": "dialog.settings.nav"}, text="Appearance")
         assert client1.get_widget_info({"ui_id": "dialog.settings.dark_radio"})["checked"] is True
         client1.click({"ui_id": "dialog.settings.day_radio"})
@@ -224,7 +229,7 @@ def test_settings_dialog_appearance_recording_updates_advanced_and_restart(
         client1.select_combo({"ui_id": "dialog.settings.ui_scale"}, data=1.25)
         client1.process_events(rounds=3)
         client1.click({"ui_id": "dialog.settings.cancel_btn"})
-        client1.wait_for_no_modal()
+        client1.wait_for_dialog_closed(ui_id="dialog.settings")
         client1.wait_for_state(lambda s: s.get("theme") == "dark", description="Cancel rollback")
         after_cancel = _read_settings_json(session1.settings_path)
         assert after_cancel.get("theme", "dark") == "dark"
@@ -232,7 +237,7 @@ def test_settings_dialog_appearance_recording_updates_advanced_and_restart(
 
         # Edit Appearance, Recording, Updates, and Advanced pages and Apply.
         client1.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
-        client1.wait_for_modal(ui_id="dialog.settings")
+        client1.wait_for_dialog(ui_id="dialog.settings", modal=False)
         client1.select_list_item({"ui_id": "dialog.settings.nav"}, text="Appearance")
         client1.click({"ui_id": "dialog.settings.day_radio"})
         client1.select_combo({"ui_id": "dialog.settings.ui_scale"}, data=1.25)
@@ -243,7 +248,8 @@ def test_settings_dialog_appearance_recording_updates_advanced_and_restart(
         client1.wait_for_modal(ui_id="dialog.sound_overrides")
         client1.select_combo({"class_name": "QComboBox", "scope": "modal", "index": 0}, data="off")
         client1.dialog_action("button", button="OK")
-        client1.wait_for_modal(ui_id="dialog.settings")
+        client1.wait_for_no_modal()
+        client1.wait_for_dialog(ui_id="dialog.settings", modal=False)
 
         client1.select_list_item({"ui_id": "dialog.settings.nav"}, text="Recording")
         client1.wait_for({"ui_id": "dialog.settings.logs_dir"})
@@ -274,7 +280,7 @@ def test_settings_dialog_appearance_recording_updates_advanced_and_restart(
         ).strip()
         client1.select_combo({"ui_id": "dialog.settings.log_level"}, data="debug")
         client1.click({"ui_id": "dialog.settings.apply_btn"})
-        client1.wait_for_no_modal()
+        client1.wait_for_dialog_closed(ui_id="dialog.settings")
 
         client1.wait_for_state(
             lambda s: s.get("theme") == "day" and bool(s.get("dock_hover_open")) is True,
@@ -305,6 +311,7 @@ def test_settings_dialog_appearance_recording_updates_advanced_and_restart(
     assert persisted["sound_overrides"] == {"connect": "off"}
     assert persisted["log_level"] == "debug"
     assert persisted["update_channel"] == "prerelease"
+    assert persisted["update_channel_explicit"] is True
     assert persisted["auto_check_updates"] is False
     assert persisted["skipped_version"] == ""
     assert persisted["record_trc"] is True
@@ -336,7 +343,7 @@ def test_settings_dialog_appearance_recording_updates_advanced_and_restart(
         assert _get_action_state(client2, "menu.view.toolbar.icon_only")["checked"] is True
 
         client2.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
-        client2.wait_for_modal(ui_id="dialog.settings")
+        client2.wait_for_dialog(ui_id="dialog.settings", modal=False)
         client2.select_list_item({"ui_id": "dialog.settings.nav"}, text="Appearance")
         assert client2.get_widget_info({"ui_id": "dialog.settings.ui_scale"})["current_text"] == (
             "125%"
@@ -359,7 +366,8 @@ def test_settings_dialog_appearance_recording_updates_advanced_and_restart(
             == "Off (Muted)"
         )
         client2.dialog_action("reject")
-        client2.wait_for_modal(ui_id="dialog.settings")
+        client2.wait_for_no_modal()
+        client2.wait_for_dialog(ui_id="dialog.settings", modal=False)
 
         client2.select_list_item({"ui_id": "dialog.settings.nav"}, text="Updates")
         assert "Pre-releases" in str(
@@ -379,8 +387,8 @@ def test_settings_dialog_appearance_recording_updates_advanced_and_restart(
         assert "Debug" in str(
             client2.get_widget_info({"ui_id": "dialog.settings.log_level"})["current_text"]
         )
-        client2.dialog_action("reject")
-        client2.wait_for_no_modal()
+        client2.dialog_action("reject", locator={"ui_id": "dialog.settings"})
+        client2.wait_for_dialog_closed(ui_id="dialog.settings")
     finally:
         _dismiss_active_modal_if_any(session2)
 
@@ -388,7 +396,11 @@ def test_settings_dialog_appearance_recording_updates_advanced_and_restart(
 def test_settings_dialog_connection_providers_scan_and_partial_apply(
     studio_launcher: Callable[..., StudioSession],
 ) -> None:
-    err_lbl_loc = {"class_name": "QLabel", "properties": {"role": "error"}, "scope": "modal"}
+    err_lbl_loc = {
+        "class_name": "QLabel",
+        "properties": {"role": "error"},
+        "within": {"ui_id": "dialog.settings"},
+    }
     session = studio_launcher(
         demo=False,
         no_auto_connect=True,
@@ -397,7 +409,7 @@ def test_settings_dialog_connection_providers_scan_and_partial_apply(
     client = session.client
     try:
         client.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
-        client.wait_for_modal(ui_id="dialog.settings")
+        client.wait_for_dialog(ui_id="dialog.settings", modal=False)
         client.select_list_item({"ui_id": "dialog.settings.nav"}, text="Appearance")
         client.click({"ui_id": "dialog.settings.fps_check"})
 
@@ -440,7 +452,9 @@ def test_settings_dialog_connection_providers_scan_and_partial_apply(
         client.set_text({"ui_id": "dialog.settings.channel"}, "")
         client.click({"ui_id": "dialog.settings.apply_btn"})
         client.process_events(rounds=3)
-        assert client.get_state()["active_modal"]["ui_id"] == "dialog.settings"
+        assert any(
+            d.get("ui_id") == "dialog.settings" for d in client.get_state().get("open_dialogs", [])
+        )
         assert (
             "channel / dll path is required"
             in str(client.get_widget_info(err_lbl_loc).get("text", "")).lower()
@@ -459,10 +473,12 @@ def test_settings_dialog_connection_providers_scan_and_partial_apply(
         client.set_text({"ui_id": "dialog.settings.bitrate"}, "999")
         client.click({"ui_id": "dialog.settings.apply_btn"})
         client.process_events(rounds=3)
-        assert client.get_state()["active_modal"]["ui_id"] == "dialog.settings"
+        assert any(
+            d.get("ui_id") == "dialog.settings" for d in client.get_state().get("open_dialogs", [])
+        )
         assert "bitrate" in str(client.get_widget_info(err_lbl_loc).get("text", "")).lower()
         client.click({"ui_id": "dialog.settings.cancel_btn"})
-        client.wait_for_no_modal()
+        client.wait_for_dialog_closed(ui_id="dialog.settings")
     finally:
         _dismiss_active_modal_if_any(session)
 
@@ -491,11 +507,11 @@ def test_menubar_shortcuts_and_sync_transitions(
 
         # conn.ack hidden on serial-kline (live_can_mode_selected=False).
         client.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
-        client.wait_for_modal(ui_id="dialog.settings")
+        client.wait_for_dialog(ui_id="dialog.settings", modal=False)
         client.select_combo({"ui_id": "dialog.settings.provider"}, data="serial-kline")
         client.set_text({"ui_id": "dialog.settings.channel"}, "COM99")
         client.click({"ui_id": "dialog.settings.apply_btn"})
-        client.wait_for_no_modal()
+        client.wait_for_dialog_closed(ui_id="dialog.settings")
         _wait_until(
             lambda: _get_action_state(client, "menu.conn.ack")["visible"] is False,
             description="conn.ack hidden on serial-kline",
@@ -503,11 +519,11 @@ def test_menubar_shortcuts_and_sync_transitions(
 
         # Back to python-can -> conn.ack visible and toggleable.
         client.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
-        client.wait_for_modal(ui_id="dialog.settings")
+        client.wait_for_dialog(ui_id="dialog.settings", modal=False)
         client.select_combo({"ui_id": "dialog.settings.provider"}, data="python-can")
         client.set_text({"ui_id": "dialog.settings.channel"}, "PCAN_USBBUS1")
         client.click({"ui_id": "dialog.settings.apply_btn"})
-        client.wait_for_no_modal()
+        client.wait_for_dialog_closed(ui_id="dialog.settings")
         _wait_until(
             lambda: _get_action_state(client, "menu.conn.ack")["visible"] is True,
             description="conn.ack visible on python-can",
@@ -576,9 +592,9 @@ def test_menubar_shortcuts_and_sync_transitions(
         )
 
         client.key_press("comma", modifiers=("Ctrl",), locator=canvas_loc, async_dispatch=True)
-        client.wait_for_modal(ui_id="dialog.settings")
-        client.dialog_action("reject")
-        client.wait_for_no_modal()
+        client.wait_for_dialog(ui_id="dialog.settings", modal=False)
+        client.dialog_action("reject", locator={"ui_id": "dialog.settings"})
+        client.wait_for_dialog_closed(ui_id="dialog.settings")
 
         client.key_press("A", modifiers=("Alt",), locator=canvas_loc, async_dispatch=True)
         client.wait_for_modal(ui_id="dialog.widget_editor")

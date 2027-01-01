@@ -98,12 +98,9 @@ def _wait_until(
 
 
 def _dismiss_active_modal_if_any(session: StudioSession) -> None:
-    for _ in range(5):
-        if session.client.get_state().get("active_modal") is None:
-            return
-        session.client.dialog_action("reject")
-        session.client.process_events(rounds=3)
-    session.client.wait_for_no_modal()
+    if session.process.poll() is not None:
+        return
+    session.client.dismiss_all_dialogs()
 
 
 def _wait_for_toast(session: StudioSession, substring: str, *, timeout: float = 10.0) -> None:
@@ -310,7 +307,8 @@ def _click_with_confirm_modal(
         )
         identities.append(_qmessagebox_id(state["active_modal"]))
         client.dialog_action("button", button=next_btn)
-    client.wait_for_modal(ui_id=return_modal_id)
+    client.wait_for_no_modal()
+    client.wait_for_dialog(ui_id=return_modal_id)
     return ["\n".join(p for p in pair if p) for pair in identities]
 
 
@@ -460,7 +458,7 @@ def test_service_functions_dialog_unconfigured_adapter_fails_closed(
     client = session.client
     try:
         client.trigger_action(ui_id="menu.tools.service_functions", async_dispatch=True)
-        client.wait_for_modal(ui_id="dialog.service_functions")
+        client.wait_for_dialog(ui_id="dialog.service_functions", modal=False)
 
         action_count = client.get_widget_info({"ui_id": "dialog.service_functions.action_list"})[
             "count"
@@ -480,7 +478,7 @@ def test_service_functions_dialog_unconfigured_adapter_fails_closed(
         assert not _svc_btn_enabled(client, "stop_btn")
 
         client.click(_SVC_CLOSE_BTN_LOC)
-        client.wait_for_no_modal()
+        client.wait_for_dialog_closed(ui_id="dialog.service_functions")
     finally:
         _dismiss_active_modal_if_any(session)
 
@@ -523,7 +521,7 @@ def test_service_functions_dialog_full_lifecycle_safety_and_cleanup(
 
             # 1. Open dialog while live CAN stream is active -> Live Bus Busy decline & accept.
             client.trigger_action(ui_id="menu.tools.service_functions", async_dispatch=True)
-            client.wait_for_modal(ui_id="dialog.service_functions")
+            client.wait_for_dialog(ui_id="dialog.service_functions", modal=False)
             _select_svc_action(client, "Idle RPM Trim Override")
 
             _click_with_confirm_modal(client, "dialog.service_functions.check_btn", button="Cancel")
@@ -553,7 +551,7 @@ def test_service_functions_dialog_full_lifecycle_safety_and_cleanup(
 
             # 2. Recover ECU telemetry to valid precondition bounds (RPM <= 3000, Coolant >= 60).
             client.click(_SVC_CLOSE_BTN_LOC)
-            client.wait_for_no_modal()
+            client.wait_for_dialog_closed(ui_id="dialog.service_functions")
 
             ctrl.set_telemetry(rpm=2200.0, coolant_c=85.0)
             client.click({"ui_id": "shell.btn.connect"})
@@ -566,7 +564,7 @@ def test_service_functions_dialog_full_lifecycle_safety_and_cleanup(
 
             # 3. Reopen dialog -> preconditions PASS -> start safe parametrized action.
             client.trigger_action(ui_id="menu.tools.service_functions", async_dispatch=True)
-            client.wait_for_modal(ui_id="dialog.service_functions")
+            client.wait_for_dialog(ui_id="dialog.service_functions", modal=False)
             _select_svc_action(client, "Idle RPM Trim Override")
 
             client.click({"ui_id": "dialog.service_functions.check_btn"})
@@ -638,16 +636,14 @@ def test_service_functions_dialog_full_lifecycle_safety_and_cleanup(
             connect_info = client.get_widget_info({"ui_id": "shell.btn.connect", "scope": "window"})
             assert connect_info.get("enabled") is False
 
-            # 5. Competing action blocked while bus_exclusive_active is held by Idle RPM Trim.
+            # 5. Competing action blocked by bus_exclusive_active without live-stream prompt.
             _select_svc_action(client, "Throttle Body Relearn")
-            # Confirm action modal ("Yes"), then cancel the Live Bus Busy warning ("Cancel").
-            modal_texts = _click_with_confirm_modal(
-                client, "dialog.service_functions.start_btn", button=("Yes", "Cancel")
+            _click_with_confirm_modal(client, "dialog.service_functions.start_btn", button="Yes")
+            _wait_until(
+                lambda: "exclusive bus operation" in _svc_status_text(client).lower(),
+                timeout=8.0,
+                description="bus_exclusive_active status surfaced for competing service action",
             )
-            assert any(
-                "live bus busy" in m.lower() or "disconnect live stream" in m.lower()
-                for m in modal_texts
-            ), modal_texts
             assert not _svc_btn_enabled(client, "stop_btn")
             assert _count_audit(audit_path, "start", _SVC_ACTION_RELEARN) == 0
 
@@ -697,13 +693,13 @@ def test_service_functions_dialog_full_lifecycle_safety_and_cleanup(
             _wait_svc_idle(client)
             relearn_stops_before = _count_audit(audit_path, "stop", _SVC_ACTION_RELEARN)
             client.click(_SVC_CLOSE_BTN_LOC)
-            client.wait_for_no_modal(timeout=15.0)
+            client.wait_for_dialog_closed(ui_id="dialog.service_functions", timeout=15.0)
             assert _count_audit(audit_path, "stop", _SVC_ACTION_RELEARN) == relearn_stops_before + 1
             _wait_bus_not_busy(mcp)
 
             # 7. Reopen dialog and exercise error-path action + guaranteed stop_action cleanup.
             client.trigger_action(ui_id="menu.tools.service_functions", async_dispatch=True)
-            client.wait_for_modal(ui_id="dialog.service_functions")
+            client.wait_for_dialog(ui_id="dialog.service_functions", modal=False)
             _select_svc_action(client, "Fault Injection Routine")
 
             fault_stops_0 = _count_audit(audit_path, "stop", _SVC_ACTION_FAULT)
@@ -724,7 +720,7 @@ def test_service_functions_dialog_full_lifecycle_safety_and_cleanup(
             assert not _svc_btn_enabled(client, "stop_btn")
 
             client.click(_SVC_CLOSE_BTN_LOC)
-            client.wait_for_no_modal()
+            client.wait_for_dialog_closed(ui_id="dialog.service_functions")
             assert ctrl.get_stats()["stats"]["uds_requests"] >= 6
         finally:
             _dismiss_active_modal_if_any(session)
@@ -1154,7 +1150,7 @@ def test_target_scoped_dtc_manager_scan_all_freeze_frame_clear_nrc23_and_mcp(
         try:
             # 1. Open DTC Manager -> Scan All across multiple targets + target-scoped descriptions.
             client.trigger_action(ui_id="menu.tools.dtc_manager", async_dispatch=True)
-            client.wait_for_modal(ui_id="dialog.dtc")
+            client.wait_for_dialog(ui_id="dialog.dtc", modal=False)
 
             combo_info = client.get_widget_info({"ui_id": "dialog.dtc.session"})
             assert "All Compatible Modules" in str(combo_info.get("current_text", ""))
@@ -1251,8 +1247,8 @@ def test_target_scoped_dtc_manager_scan_all_freeze_frame_clear_nrc23_and_mcp(
                 description="DTC Manager clear worker completed",
             )
 
-            client.dialog_action("reject")
-            client.wait_for_no_modal()
+            client.dialog_action("reject", locator={"ui_id": "dialog.dtc"})
+            client.wait_for_dialog_closed(ui_id="dialog.dtc")
 
             # 4. MCP diagnostics tools with target_id and supports_clear=False guard.
             ctrl.reset()
@@ -1323,7 +1319,7 @@ def test_dtc_manager_scan_all_cancel_mid_scan(
         client = session.client
         try:
             client.trigger_action(ui_id="menu.tools.dtc_manager", async_dispatch=True)
-            client.wait_for_modal(ui_id="dialog.dtc")
+            client.wait_for_dialog(ui_id="dialog.dtc", modal=False)
             assert "All Compatible Modules" in str(
                 client.get_widget_info({"ui_id": "dialog.dtc.session"}).get("current_text", "")
             )
@@ -1345,8 +1341,8 @@ def test_dtc_manager_scan_all_cancel_mid_scan(
                 description="Scan All cancelled cleanly before finishing remaining modules",
             )
 
-            client.dialog_action("reject")
-            client.wait_for_no_modal()
+            client.dialog_action("reject", locator={"ui_id": "dialog.dtc"})
+            client.wait_for_dialog_closed(ui_id="dialog.dtc")
         finally:
             _dismiss_active_modal_if_any(session)
 

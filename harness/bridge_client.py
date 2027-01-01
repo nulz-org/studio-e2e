@@ -4,38 +4,27 @@ from __future__ import annotations
 
 import base64
 import json
-import os
-import socket
 import threading
 import time
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from ._bridge_wire import (
+    BridgeError,
+    dialog_matches,
+    format_dialog_desc,
+    resolve_client_path,
+    send_rpc_call,
+    state_dialogs,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from pathlib import Path
+
+__all__ = ["DEFAULT_TAB_BAR_LOCATOR", "BridgeClient", "BridgeError"]
 
 DEFAULT_TAB_BAR_LOCATOR: dict[str, str] = {"ui_id": "tabs.qtabbar"}
 _UNSET: Any = object()
-
-
-def _resolve_client_path(path: Path | str) -> Path:
-    """Resolve relative paths against the client cwd while preserving symlinks."""
-    return Path(os.path.abspath(Path(path).expanduser()))  # noqa: PTH100
-
-
-class BridgeError(RuntimeError):
-    """Structured error returned by the nulz.e2e.bridge TCP server."""
-
-    def __init__(
-        self,
-        code: str,
-        message: str,
-        details: dict[str, Any] | None = None,
-    ) -> None:
-        self.code = str(code)
-        self.message = str(message)
-        self.details: dict[str, Any] = dict(details) if isinstance(details, dict) else {}
-        super().__init__(f"[{self.code}] {self.message}")
 
 
 class BridgeClient:
@@ -70,79 +59,16 @@ class BridgeClient:
         timeout: float | None = None,
     ) -> dict[str, Any]:
         """Send one JSON-RPC request over a fresh loopback TCP connection."""
-        req_id = self._next_id()
-        effective_timeout = self.timeout if timeout is None else float(timeout)
-        payload = {
-            "id": req_id,
-            "token": self.token,
-            "method": method,
-            "params": {} if params is None else dict(params),
-            "async_dispatch": bool(async_dispatch),
-            "timeout_s": effective_timeout,
-        }
-        wire = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
-            "utf-8"
+        return send_rpc_call(
+            self.host,
+            self.port,
+            self.token,
+            req_id=self._next_id(),
+            method=method,
+            params=params,
+            async_dispatch=async_dispatch,
+            timeout=self.timeout if timeout is None else float(timeout),
         )
-
-        with socket.create_connection((self.host, self.port), timeout=effective_timeout) as sock:
-            sock.settimeout(effective_timeout + 1.0)
-            sock.sendall(wire)
-            raw_line = self._recv_line(sock)
-
-        if not raw_line:
-            raise BridgeError(
-                "connection_closed",
-                f"Bridge closed connection before replying to {method!r}",
-            )
-        try:
-            response = json.loads(raw_line.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise BridgeError(
-                "invalid_response",
-                f"Invalid JSON response for {method!r}: {exc}",
-            ) from exc
-
-        if not isinstance(response, dict):
-            raise BridgeError(
-                "invalid_response",
-                f"Expected JSON object response for {method!r}, got {type(response).__name__}",
-            )
-        resp_id = response.get("id")
-        if resp_id is not None and resp_id != req_id:
-            raise BridgeError(
-                "mismatched_id",
-                f"Expected response id {req_id} for {method!r}, got {resp_id!r}",
-            )
-        if not response.get("ok"):
-            err = response.get("error")
-            if isinstance(err, dict):
-                raise BridgeError(
-                    str(err.get("code", "bridge_error")),
-                    str(err.get("message", f"Request {method!r} failed")),
-                    err.get("details") if isinstance(err.get("details"), dict) else None,
-                )
-            raise BridgeError("bridge_error", f"Request {method!r} failed: {response!r}")
-
-        result = response.get("result")
-        if result is None:
-            return {}
-        if isinstance(result, dict):
-            return result
-        return {"value": result}
-
-    @staticmethod
-    def _recv_line(sock: socket.socket) -> bytes:
-        chunks: list[bytes] = []
-        while True:
-            chunk = sock.recv(65536)
-            if not chunk:
-                break
-            nl_index = chunk.find(b"\n")
-            if nl_index != -1:
-                chunks.append(chunk[:nl_index])
-                break
-            chunks.append(chunk)
-        return b"".join(chunks).strip()
 
     @staticmethod
     def _matches_from_query(result: dict[str, Any]) -> list[dict[str, Any]]:
@@ -293,6 +219,59 @@ class BridgeClient:
             timeout=timeout,
             description="no active modal",
         )
+
+    def wait_for_dialog(
+        self,
+        *,
+        ui_id: str | None = None,
+        class_name: str | None = None,
+        modal: bool | None = None,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        matched: dict[str, Any] | None = None
+
+        def _check(state: dict[str, Any]) -> bool:
+            nonlocal matched
+            for dlg in state_dialogs(state):
+                if dialog_matches(dlg, ui_id=ui_id, class_name=class_name, modal=modal):
+                    matched = dict(dlg)
+                    return True
+            return False
+
+        desc = format_dialog_desc("open dialog", ui_id=ui_id, class_name=class_name, modal=modal)
+        self.wait_for_state(_check, timeout=timeout, description=desc)
+        if matched is None:
+            raise RuntimeError(f"Matched dialog unexpectedly missing for {desc}")
+        return matched
+
+    def wait_for_dialog_closed(
+        self,
+        *,
+        ui_id: str | None = None,
+        class_name: str | None = None,
+        timeout: float = 10.0,
+    ) -> None:
+        def _closed(state: dict[str, Any]) -> bool:
+            dialogs = state_dialogs(state)
+            if ui_id is None and class_name is None:
+                return not dialogs and state.get("active_modal") is None
+            return not any(
+                dialog_matches(dlg, ui_id=ui_id, class_name=class_name) for dlg in dialogs
+            )
+
+        desc = format_dialog_desc("dialog closed", ui_id=ui_id, class_name=class_name)
+        self.wait_for_state(_closed, timeout=timeout, description=desc)
+
+    def dismiss_all_dialogs(self, *, timeout: float = 10.0) -> None:
+        """Best-effort teardown helper: reject all open modal and modeless dialogs."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = self.get_state()
+            if state.get("active_modal") is None and not state_dialogs(state):
+                return
+            self.dialog_action("reject_all")
+            self.process_events(rounds=2, delay_ms=20)
+        self.wait_for_dialog_closed(timeout=0.5)
 
     # ------------------------------------------------------------------
     # Input & UI actions
@@ -586,6 +565,9 @@ class BridgeClient:
         *,
         angle_delta_y: int = -120,
         angle_delta_x: int = 0,
+        pixel_delta_x: int = 0,
+        pixel_delta_y: int = 0,
+        phase: str | None = None,
         x: int | None = None,
         y: int | None = None,
         modifiers: Sequence[str] = (),
@@ -598,6 +580,12 @@ class BridgeClient:
             "modifiers": list(modifiers),
             "use_viewport": bool(use_viewport),
         }
+        if pixel_delta_x != 0:
+            params["pixel_delta_x"] = int(pixel_delta_x)
+        if pixel_delta_y != 0:
+            params["pixel_delta_y"] = int(pixel_delta_y)
+        if phase is not None:
+            params["phase"] = str(phase)
         if x is not None:
             params["x"] = int(x)
         if y is not None:
@@ -652,7 +640,7 @@ class BridgeClient:
             params["locator"] = dict(locator)
         target_path: Path | None = None
         if output_path is not None:
-            target_path = _resolve_client_path(output_path)
+            target_path = resolve_client_path(output_path)
             target_path.parent.mkdir(parents=True, exist_ok=True)
             params["output_path"] = str(target_path)
         result = self.call("screenshot", params)
@@ -677,7 +665,7 @@ class BridgeClient:
         if button is not None:
             params["button"] = button
         if file_path is not None:
-            params["file_path"] = str(_resolve_client_path(file_path))
+            params["file_path"] = str(resolve_client_path(file_path))
         if color is not None:
             params["color"] = color
         if accept is not None:

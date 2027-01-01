@@ -15,13 +15,9 @@ pytestmark = pytest.mark.e2e
 
 
 def _dismiss_active_modal_if_any(studio_session: StudioSession) -> None:
-    for _ in range(5):
-        state = studio_session.client.get_state()
-        if state.get("active_modal") is None:
-            return
-        studio_session.client.dialog_action("reject")
-        studio_session.client.process_events(rounds=3)
-    studio_session.client.wait_for_no_modal()
+    if studio_session.process.poll() is not None:
+        return
+    studio_session.client.dismiss_all_dialogs()
 
 
 def test_settings_dialog_navigation_apply_and_cancel(
@@ -32,21 +28,21 @@ def test_settings_dialog_navigation_apply_and_cancel(
 
     try:
         client.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
-        client.wait_for_modal(ui_id="dialog.settings")
+        client.wait_for_dialog(ui_id="dialog.settings", modal=False)
         client.wait_for({"ui_id": "dialog.settings.nav"})
         client.wait_for({"ui_id": "dialog.settings.pages"})
 
         client.click({"ui_id": "dialog.settings.cancel_btn"})
-        client.wait_for_no_modal()
+        client.wait_for_dialog_closed(ui_id="dialog.settings")
         assert bool(client.get_state()["fps_overlay_visible"]) is initial_fps
 
         client.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
-        client.wait_for_modal(ui_id="dialog.settings")
+        client.wait_for_dialog(ui_id="dialog.settings", modal=False)
         client.select_list_item({"ui_id": "dialog.settings.nav"}, text="Appearance")
         client.wait_for({"ui_id": "dialog.settings.fps_check"})
         client.click({"ui_id": "dialog.settings.fps_check"})
         client.click({"ui_id": "dialog.settings.apply_btn"})
-        client.wait_for_no_modal()
+        client.wait_for_dialog_closed(ui_id="dialog.settings")
 
         updated_state = client.wait_for_state(
             lambda s: bool(s.get("fps_overlay_visible")) is (not initial_fps),

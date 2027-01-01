@@ -35,7 +35,13 @@ expected_capabilities = [
     "menu",
     "protocol_info_contributor",
 ]
-expected_protocols = ["vq-telemetry-v3", "nissan_ncs", "nissan-tcm-kline"]
+expected_protocols = [
+    "vq-telemetry-v3",
+    "nissan_ncs",
+    "nissan-tcm-kline",
+    "nissan-chassis-can",
+    "nissan-chassis-kline",
+]
 expected_can_decoders = ["nulz.vq.can_v3"]
 expected_demo_sources = ["nulz.vq.can_v3_demo"]
 expected_checksums = ["hitachi-sh705x", "nissan-std", "bosch-mpc555"]
@@ -47,11 +53,17 @@ expected_event_rules = ["nulz.vq.events"]
 expected_diagnostic_targets = [
     "nissan.vq.ecm",
     "nissan.vq.tcm_can",
+    "nissan.vq.awd",
     "nissan.vq.abs",
     "nissan.vq.meter",
     "nissan.vq.bcm",
     "nissan.vq.ipdm",
     "nissan.vq.tcm_kline",
+    "nissan.vq.awd_kline",
+    "nissan.vq.abs_kline",
+    "nissan.vq.4was_main",
+    "nissan.vq.4was_front",
+    "nissan.vq.eps",
 ]
 expected_mcp_extensions = ["nulz.vq.mcp"]
 expected_rom_image_resolvers = ["nulz.vq.rom_resolver"]

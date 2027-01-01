@@ -1097,10 +1097,13 @@ def test_rom_tree_advanced_multi_rom_pin_and_mirror_resync(
             description="one ROM closed via close_rom_btn",
         )
 
-        # Switch back to default ECU pack definition for mirror parity test.
+        # Plugin-managed ECU pack definition is now dynamically attached as read-only;
+        # removing user row 0 restores the plugin default definition for the mirror parity test.
         client.trigger_action(ui_id="menu.rom.def_manager", async_dispatch=True)
         client.wait_for_modal(ui_id="dialog.rom_defs")
-        client.click({"ui_id": "dialog.rom_defs.add_default_btn"})
+        assert (
+            client.get_widget_info({"ui_id": "dialog.rom_defs.add_default_btn"})["enabled"] is False
+        )
         client.select_list_item({"ui_id": "dialog.rom_defs.table"}, row=0, click=True)
         client.click({"ui_id": "dialog.rom_defs.remove_btn"})
         client.dialog_action("accept")

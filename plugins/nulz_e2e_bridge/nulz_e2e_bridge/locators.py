@@ -24,11 +24,14 @@ from PySide6.QtWidgets import (
 
 from ._widget_meta import (
     optional_qt,  # noqa: F401
+    widget_button_elision_info,
     widget_combo_info,
     widget_scroll_info,
     widget_selection_info,
+    widget_tabbar_info,
     widget_table_info,
     widget_value,
+    widget_window_info,
 )
 
 VALID_SCOPES = frozenset({"auto", "popup", "modal", "window", "all"})
@@ -207,6 +210,9 @@ def widget_info(widget: QWidget) -> dict[str, Any]:
         **widget_combo_info(widget),
         **widget_scroll_info(widget),
         **widget_table_info(widget),
+        **widget_tabbar_info(widget),
+        **widget_window_info(widget),
+        **widget_button_elision_info(widget),
     }
 
 

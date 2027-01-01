@@ -101,7 +101,8 @@ def test_workspace_tab_lifecycle_new_switch_and_delete(
         )
         assert after_delete.get("active_popup") is None
         assert all(tab["id"] != new_tab["id"] for tab in after_delete["tabs"])
-        assert after_delete["active_tab_id"] == original_active_id
+        # Deleting the last active tab activates its left neighbor (last remaining tab).
+        assert after_delete["active_tab_id"] == initial_tabs[-1]["id"]
     finally:
         _dismiss_active_modal_if_any(studio_session)
 

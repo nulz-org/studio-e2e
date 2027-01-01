@@ -496,7 +496,7 @@ class VirtualKlineTransportProvider(TransportProvider):
     provider_id = VIRTUAL_KLINE_PROVIDER_ID
     display_name = "E2E Virtual ECU (K-Line)"
     kind = "kline"
-    capabilities = TransportCapabilities(kline_bytes=True)
+    capabilities = TransportCapabilities(kline_bytes=True, listen_only=True)
 
     def supported_interfaces(self) -> tuple[str, ...]:
         return ("kline", "ssm")

@@ -52,10 +52,14 @@ VQ_STOCK_CAN_IDS: tuple[int, ...] = (
 _WHEEL_SPEED_FACTOR = 0.00512
 
 EXTRA_DIAG_MODULES: dict[str, tuple[int, int, bytes]] = {
+    "awd": (0x748, 0x768, b"41650JK00A"),
     "abs": (0x740, 0x760, b"47660JK00A"),
     "meter": (0x743, 0x763, b"24810JK00A"),
     "bcm": (0x745, 0x765, b"284B1JK00A"),
     "ipdm": (0x74D, 0x76D, b"284B7JK00A"),
+    "4was_main": (0x753, 0x773, b"47940JK00A"),
+    "4was_front": (0x701, 0x721, b"47945JK00A"),
+    "eps": (0x742, 0x762, b"28500JK00A"),
 }
 
 _SELECTOR_TO_GEAR: dict[int, int] = {
@@ -70,6 +74,8 @@ _SELECTOR_TO_GEAR: dict[int, int] = {
     20: 5,
 }
 MODULE_ALIASES: dict[str, str] = {
+    "awd": "awd",
+    "nissan.vq.awd": "awd",
     "abs": "abs",
     "nissan.vq.abs": "abs",
     "meter": "meter",
@@ -78,6 +84,16 @@ MODULE_ALIASES: dict[str, str] = {
     "nissan.vq.bcm": "bcm",
     "ipdm": "ipdm",
     "nissan.vq.ipdm": "ipdm",
+    "4was_main": "4was_main",
+    "nissan.vq.4was_main": "4was_main",
+    "4was_front": "4was_front",
+    "nissan.vq.4was_front": "4was_front",
+    "eps": "eps",
+    "nissan.vq.eps": "eps",
+    "awd_kline": "awd_kline",
+    "nissan.vq.awd_kline": "awd_kline",
+    "abs_kline": "abs_kline",
+    "nissan.vq.abs_kline": "abs_kline",
     "ecm": "ecm",
     "nissan.vq.ecm": "ecm",
     "tcm_can": "tcm_can",
@@ -557,30 +573,49 @@ class VirtualNcsDynamicLid:
 
 @dataclass
 class VirtualDiagModule:
-    """ISO-TP KWP2000 diagnostic module for ABS, Meter, BCM, or IPDM."""
+    """ISO-TP KWP2000 diagnostic module for CAN chassis and body ECUs."""
 
     name: str
     tx_id: int
     rx_id: int
     part_number: bytes
     session: int = 0x81
+    absent: bool = False
+    reject_bitmap_bank0: bool = False
+    eps_spec_mode: str = "spec_b"
+    disabled_lids: set[int] = field(default_factory=set)
+    disabled_rids: set[int] = field(default_factory=set)
+    omit_dids: set[int] = field(default_factory=set)
+    active_routines: set[int] = field(default_factory=set)
     dtcs: list[tuple[int, int]] = field(default_factory=list)
     freeze_frame: dict[int, bytes] = field(default_factory=dict)
     clear_reject_pdus: dict[bytes, int] = field(default_factory=dict)
     clear_pdu_log: list[str] = field(default_factory=list)
+    pdu_log: list[str] = field(default_factory=list)
     link: IsoTpEcuLink = field(default_factory=IsoTpEcuLink)
 
     def reset(self) -> None:
         self.session = 0x81
+        self.absent = False
+        self.reject_bitmap_bank0 = False
+        self.eps_spec_mode = "spec_b"
+        self.disabled_lids.clear()
+        self.disabled_rids.clear()
+        self.omit_dids.clear()
+        self.active_routines.clear()
         self.dtcs.clear()
         self.freeze_frame.clear()
         self.clear_reject_pdus.clear()
         self.clear_pdu_log.clear()
+        self.pdu_log.clear()
         self.link.reset()
 
     def handle_pdu(self, pdu: bytes, on_clear: Callable[[], None]) -> bytes | None:
-        if not pdu:
+        from .virtual_hitachi_chassis import handle_can_chassis_extension
+
+        if self.absent or not pdu:
             return None
+        self.pdu_log.append(pdu.hex().upper())
         sid = pdu[0]
         resp: bytes | None = None
         if sid == 0x10 and len(pdu) == 2 and pdu[1] in (0x81, 0xC0, 0xFB):
@@ -615,6 +650,8 @@ class VirtualDiagModule:
                 self.freeze_frame.clear()
                 on_clear()
                 resp = b"\x54" + pdu[1:]
+        else:
+            resp = handle_can_chassis_extension(self, pdu)
         return bytes((0x7F, sid, 0x11)) if resp is None else resp
 
 

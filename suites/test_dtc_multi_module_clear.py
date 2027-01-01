@@ -60,12 +60,9 @@ def _wait_until(
 
 
 def _dismiss_active_modal_if_any(session: StudioSession) -> None:
-    for _ in range(6):
-        if session.client.get_state().get("active_modal") is None:
-            return
-        session.client.dialog_action("reject")
-        session.client.process_events(rounds=3)
-    session.client.wait_for_no_modal()
+    if session.process.poll() is not None:
+        return
+    session.client.dismiss_all_dialogs()
 
 
 def _read_table_rows(
@@ -126,7 +123,7 @@ def test_dtc_all_compatible_modules_confirm_dialog_partial_clear_and_summary(
         client = session.client
         try:
             client.trigger_action(ui_id="menu.tools.dtc_manager", async_dispatch=True)
-            client.wait_for_modal(ui_id="dialog.dtc")
+            client.wait_for_dialog(ui_id="dialog.dtc", modal=False)
 
             combo_info = client.get_widget_info({"ui_id": "dialog.dtc.session"})
             assert "All Compatible Modules" in str(combo_info.get("current_text", ""))
@@ -161,7 +158,8 @@ def test_dtc_all_compatible_modules_confirm_dialog_partial_clear_and_summary(
             assert confirm_pre["text"] == "Clear Selected (3)"
 
             client.click({"ui_id": "dialog.dtc_clear_all.cancel_btn"})
-            client.wait_for_modal(ui_id="dialog.dtc")
+            client.wait_for_no_modal()
+            client.wait_for_dialog(ui_id="dialog.dtc", modal=False)
 
             # 2. Scan All populates ECM (2), TCM (2 confirmed + 1 permanent), BCM (1) = 6 rows.
             client.click({"ui_id": "dialog.dtc.read_btn"})
@@ -251,7 +249,8 @@ def test_dtc_all_compatible_modules_confirm_dialog_partial_clear_and_summary(
 
             # 4. Execute partial clear: TCM clears, BCM fails (NRC 0x22), ECM & ABS skipped.
             client.click({"ui_id": "dialog.dtc_clear_all.confirm_btn"})
-            client.wait_for_modal(ui_id="dialog.dtc")
+            client.wait_for_no_modal()
+            client.wait_for_dialog(ui_id="dialog.dtc", modal=False)
             _wait_until(
                 lambda: _is_visible(client, "dialog.dtc.clear_summary"),
                 timeout=12.0,
@@ -291,8 +290,8 @@ def test_dtc_all_compatible_modules_confirm_dialog_partial_clear_and_summary(
                 lambda: not _is_visible(client, "dialog.dtc.clear_summary"),
                 description="Clear DTC Summary hidden after clicking Hide",
             )
-            client.dialog_action("reject")
-            client.wait_for_no_modal()
+            client.dialog_action("reject", locator={"ui_id": "dialog.dtc"})
+            client.wait_for_dialog_closed(ui_id="dialog.dtc")
         finally:
             _dismiss_active_modal_if_any(session)
 
@@ -319,7 +318,7 @@ def test_dtc_clear_all_day_theme_full_clear_and_zero_clearable_hint(
         client = session.client
         try:
             client.trigger_action(ui_id="menu.tools.dtc_manager", async_dispatch=True)
-            client.wait_for_modal(ui_id="dialog.dtc")
+            client.wait_for_dialog(ui_id="dialog.dtc", modal=False)
 
             client.click({"ui_id": "dialog.dtc.read_btn"})
             _wait_until(
@@ -335,7 +334,8 @@ def test_dtc_clear_all_day_theme_full_clear_and_zero_clearable_hint(
             assert day_confirm_luma > 165.0
 
             client.click({"ui_id": "dialog.dtc_clear_all.confirm_btn"})
-            client.wait_for_modal(ui_id="dialog.dtc")
+            client.wait_for_no_modal()
+            client.wait_for_dialog(ui_id="dialog.dtc", modal=False)
             _wait_until(
                 lambda: _is_visible(client, "dialog.dtc.clear_summary"),
                 timeout=12.0,
@@ -372,8 +372,9 @@ def test_dtc_clear_all_day_theme_full_clear_and_zero_clearable_hint(
             )
 
             client.click({"ui_id": "dialog.dtc_clear_all.cancel_btn"})
-            client.wait_for_modal(ui_id="dialog.dtc")
-            client.dialog_action("reject")
             client.wait_for_no_modal()
+            client.wait_for_dialog(ui_id="dialog.dtc", modal=False)
+            client.dialog_action("reject", locator={"ui_id": "dialog.dtc"})
+            client.wait_for_dialog_closed(ui_id="dialog.dtc")
         finally:
             _dismiss_active_modal_if_any(session)

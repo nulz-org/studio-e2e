@@ -11,11 +11,26 @@ from __future__ import annotations
 
 import hashlib
 import struct
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
 from lab.virtual_ecu.isotp import IsoTpEcuLink
 
+from .virtual_hitachi_chassis import (
+    ABS_KLINE_TARGET_ADDR,
+    AWD_KLINE_TARGET_ADDR,
+    AWD_RX_CAN_ID,
+    AWD_TX_CAN_ID,
+    EPS_RX_CAN_ID,
+    EPS_TX_CAN_ID,
+    FOUR_WAS_FRONT_RX_CAN_ID,
+    FOUR_WAS_FRONT_TX_CAN_ID,
+    FOUR_WAS_MAIN_RX_CAN_ID,
+    FOUR_WAS_MAIN_TX_CAN_ID,
+    build_kline_chassis_modules,
+    handle_can_chassis_extension,
+)
 from .virtual_hitachi_eep import (
     RAM_KERNEL_MAX_SIZE,
     VirtualEepKernel,
@@ -158,6 +173,10 @@ class VirtualHitachiVqState:
     vq_autostart_enabled: bool = False
     vq_autostart_saved: bool = False
     vq_autostart_auto_save: bool = True
+    vq_session_override: int = 1
+    vq_stream_cmd_delay_s: float = 0.0
+    vq_stream_pending_enabled: bool | None = None
+    vq_stream_pending_at: float = 0.0
     stream_cmd_log: list[dict[str, Any]] = field(default_factory=list)
     nats_locked: bool = False
     enforce_c0_nrc80: bool = False
@@ -338,6 +357,14 @@ class VirtualHitachiVqCore:
         self._eep_kernel_active = False
         self.modules = _new_modules()
         self._modules_by_tx = {mod.tx_id: mod for mod in self.modules.values()}
+        self.tcm_can_module = VirtualDiagModule(
+            name="tcm_can",
+            tx_id=TCM_TX_CAN_ID,
+            rx_id=TCM_RX_CAN_ID,
+            part_number=_DEFAULT_TCM_PART,
+        )
+        self.kline_chassis = build_kline_chassis_modules()
+        self._kline_chassis_by_addr = {mod.target_addr: mod for mod in self.kline_chassis.values()}
 
     @property
     def vbat_v(self) -> float:
@@ -365,6 +392,9 @@ class VirtualHitachiVqCore:
         self._eep_kernel_active = False
         for mod in self.modules.values():
             mod.reset()
+        self.tcm_can_module.reset()
+        for kmod in self.kline_chassis.values():
+            kmod.reset()
 
     def _power_on_reset(self, *, clear_ram_mem: bool = False) -> None:
         st = self.state
@@ -392,9 +422,13 @@ class VirtualHitachiVqCore:
 
     def broadcast_frames(self) -> list[tuple[int, bytes]]:
         """Return VQ CAN v3 (``0x6F0..0x6F9``) and all 23 stock Nissan CAN frames."""
-        self.state.stats["broadcast_ticks"] += 1
+        st = self.state
+        if st.vq_stream_pending_enabled is not None and time.monotonic() >= st.vq_stream_pending_at:
+            st.vq_stream_enabled = st.vq_stream_pending_enabled
+            st.vq_stream_pending_enabled = None
+        st.stats["broadcast_ticks"] += 1
         return encode_vq_v3_frames(
-            self.state,
+            st,
             self.watch,
             base_can_id=VQ_TELEMETRY_BASE_CAN_ID,
             protocol_version=VQ_TELEMETRY_PROTOCOL_VERSION,
@@ -459,18 +493,19 @@ class VirtualHitachiVqCore:
                 self._power_on_reset()
         elif can_id in self._modules_by_tx:
             mod = self._modules_by_tx[can_id]
-            emit_now, completed = mod.link.feed_can_frame(data)
-            out.extend((mod.rx_id, frame) for frame in emit_now)
-            if completed is not None:
-                resp = mod.handle_pdu(completed, lambda: self._inc_stat("dtc_clears"))
-                if resp is not None:
-                    out.extend((mod.rx_id, frame) for frame in mod.link.start_response(resp))
+            if not mod.absent:
+                emit_now, completed = mod.link.feed_can_frame(data)
+                out.extend((mod.rx_id, frame) for frame in emit_now)
+                if completed is not None:
+                    resp = mod.handle_pdu(completed, lambda: self._inc_stat("dtc_clears"))
+                    if resp is not None:
+                        out.extend((mod.rx_id, frame) for frame in mod.link.start_response(resp))
         else:
             route = {
                 ECM_TX_CAN_ID: (self._ecm_isotp, ECM_RX_CAN_ID, self._dispatch_ecm_pdu),
                 TCM_TX_CAN_ID: (self._tcm_isotp, TCM_RX_CAN_ID, self._dispatch_tcm_can_pdu),
             }.get(can_id)
-            if route is not None:
+            if route is not None and not (can_id == TCM_TX_CAN_ID and self.tcm_can_module.absent):
                 link, resp_id, dispatcher = route
                 emit_now, completed = link.feed_can_frame(data)
                 out.extend((resp_id, frame) for frame in emit_now)
@@ -657,8 +692,9 @@ class VirtualHitachiVqCore:
         return self._nrc(0x3B, 0x12)
 
     def _dispatch_tcm_can_pdu(self, pdu: bytes) -> bytes | None:
-        if not pdu:
+        if self.tcm_can_module.absent or not pdu:
             return None
+        self.tcm_can_module.pdu_log.append(pdu.hex().upper())
         sid, st = pdu[0], self.state
         resp: bytes | None = None
         if sid == 0x10 and len(pdu) == 2 and pdu[1] in (0x81, 0xC0, 0xFB):
@@ -671,7 +707,10 @@ class VirtualHitachiVqCore:
         elif sid in (0x17, 0x18):
             resp = self._read_dtcs(st.tcm_can_dtcs, pdu, 3 if sid == 0x17 else 4)
         elif sid == 0x14:
+            self.tcm_can_module.clear_pdu_log.append(pdu.hex().upper())
             resp = self._clear_dtcs(st.tcm_can_dtcs, pdu)
+        else:
+            resp = handle_can_chassis_extension(self.tcm_can_module, pdu)
         return self._nrc(sid, 0x11) if resp is None else resp
 
     def handle_kline_set_baudrate(self, baudrate: int) -> None:
@@ -679,13 +718,24 @@ class VirtualHitachiVqCore:
         self.state.tcm_bl.host_baudrate = int(baudrate)
 
     def handle_kline_bytes(self, raw: bytes) -> bytes:
-        """Decode one KWP2000 K-Line request for TCM ``0x18`` and return an encoded reply."""
+        """Decode one KWP2000 K-Line request for TCM ``0x18``, AWD ``0x22``, or ABS ``0x28``."""
         self.state.stats["kline_requests"] += 1
         parsed = decode_kwp_frame(bytes(raw))
-        if parsed is None or (parsed[0] is not None and parsed[0] != TCM_KLINE_TARGET_ADDR):
+        if parsed is None:
             return b""
-        reply_dst = TCM_KLINE_SOURCE_ADDR if parsed[1] is None else parsed[1]
-        resp_pdu = self._dispatch_tcm_kline_pdu(parsed[2])
+        dst_addr, src_addr, pdu = parsed
+        reply_dst = TCM_KLINE_SOURCE_ADDR if src_addr is None else src_addr
+        if dst_addr in self._kline_chassis_by_addr:
+            kmod = self._kline_chassis_by_addr[dst_addr]
+            resp_pdu = kmod.handle_pdu(pdu, lambda: self._inc_stat("dtc_clears"))
+            return (
+                b""
+                if resp_pdu is None
+                else encode_kwp_frame(resp_pdu, target=reply_dst, source=kmod.target_addr)
+            )
+        if dst_addr is not None and dst_addr != TCM_KLINE_TARGET_ADDR:
+            return b""
+        resp_pdu = self._dispatch_tcm_kline_pdu(pdu)
         return (
             b""
             if resp_pdu is None
@@ -707,6 +757,7 @@ class VirtualHitachiVqCore:
             "set_vbat": self._cmd_set_vbat,
             "set_dtcs": self._cmd_set_dtcs,
             "set_module_dtcs": self._cmd_set_module_dtcs,
+            "set_chassis_state": self._cmd_set_chassis_state,
             "set_fault": self._cmd_set_fault,
             "set_10fa_enabled": self._cmd_set_10fa_enabled,
             "set_ram_bytes": self._cmd_set_ram_bytes,
@@ -774,6 +825,16 @@ class VirtualHitachiVqCore:
             self.state.ecm_dtcs = dtcs
         elif name in ("tcm_can", "tcm_kline"):
             setattr(self.state, f"{name}_dtcs", dtcs)
+        elif name in self.kline_chassis:
+            kl_mod = self.kline_chassis[name]
+            kl_mod.dtcs = dtcs
+            if isinstance(msg.get("clear_reject_pdus"), dict):
+                kl_mod.clear_reject_pdus = {
+                    bytes.fromhex(str(k)): int(v, 0) if isinstance(v, str) else int(v)
+                    for k, v in msg["clear_reject_pdus"].items()
+                }
+            if msg.get("clear_logs"):
+                kl_mod.clear_pdu_log.clear()
         else:
             mod = self.modules[name]
             mod.dtcs = dtcs
@@ -790,6 +851,43 @@ class VirtualHitachiVqCore:
             if msg.get("clear_logs"):
                 mod.clear_pdu_log.clear()
         return {"ok": True, "module": name, "dtc_count": len(dtcs)}
+
+    def _cmd_set_chassis_state(self, msg: dict[str, Any]) -> dict[str, Any]:
+        raw_name = str(msg["module"]).strip().lower()
+        name = MODULE_ALIASES.get(raw_name)
+        if name is None:
+            raise ValueError(f"unknown chassis module {raw_name!r}")
+        target: Any = (
+            self.tcm_can_module
+            if name == "tcm_can"
+            else self.kline_chassis.get(name, self.modules.get(name))
+        )
+        if target is None:
+            raise ValueError(f"module {raw_name!r} does not support set_chassis_state")
+        if msg.get("absent") is not None:
+            target.absent = bool(msg["absent"])
+        if msg.get("reject_bitmap_bank0") is not None:
+            target.reject_bitmap_bank0 = bool(msg["reject_bitmap_bank0"])
+        if msg.get("disabled_lids") is not None:
+            target.disabled_lids = {int(v) for v in msg["disabled_lids"]}
+        if msg.get("disabled_rids") is not None and hasattr(target, "disabled_rids"):
+            target.disabled_rids = {int(v) for v in msg["disabled_rids"]}
+        if msg.get("omit_dids") is not None:
+            target.omit_dids = {int(v) for v in msg["omit_dids"]}
+        if msg.get("eps_spec_mode") is not None and hasattr(target, "eps_spec_mode"):
+            target.eps_spec_mode = str(msg["eps_spec_mode"])
+        if msg.get("drop_0xac") is not None and hasattr(target, "drop_0xac"):
+            target.drop_0xac = bool(msg["drop_0xac"])
+        if msg.get("dtcs") is not None:
+            dtcs = normalize_dtcs(msg["dtcs"])
+            if name == "tcm_can":
+                self.state.tcm_can_dtcs = dtcs
+            else:
+                target.dtcs = dtcs
+        if msg.get("clear_logs"):
+            target.pdu_log.clear()
+            target.clear_pdu_log.clear()
+        return {"ok": True, "module": name, "absent": bool(target.absent)}
 
     def _cmd_set_fault(self, msg: dict[str, Any]) -> dict[str, Any]:
         for flag in _FAULT_FLAGS:
@@ -942,7 +1040,17 @@ class VirtualHitachiVqCore:
             "tcm_boot_sha256": hashlib.sha256(st.tcm_rom[:MPC555_BOOT_END]).hexdigest(),
             "module_dtc_counts": {name: len(mod.dtcs) for name, mod in self.modules.items()},
             "module_clear_pdu_logs": {
-                name: list(mod.clear_pdu_log) for name, mod in self.modules.items()
+                "tcm_can": list(self.tcm_can_module.clear_pdu_log),
+                **{name: list(mod.clear_pdu_log) for name, mod in self.modules.items()},
+                **{name: list(mod.clear_pdu_log) for name, mod in self.kline_chassis.items()},
+            },
+            "chassis_pdu_logs": {
+                "tcm_can": list(self.tcm_can_module.pdu_log),
+                **{name: list(mod.pdu_log) for name, mod in self.modules.items()},
+                **{name: list(mod.pdu_log) for name, mod in self.kline_chassis.items()},
+            },
+            "kline_chassis_dtc_counts": {
+                name: len(mod.dtcs) for name, mod in self.kline_chassis.items()
             },
             "active_tests_count": len(st.active_tests),
             "work_support_count": len(st.work_support),
@@ -951,12 +1059,22 @@ class VirtualHitachiVqCore:
 
 
 __all__ = [
+    "ABS_KLINE_TARGET_ADDR",
     "ABS_RX_CAN_ID",
     "ABS_TX_CAN_ID",
+    "AWD_KLINE_TARGET_ADDR",
+    "AWD_RX_CAN_ID",
+    "AWD_TX_CAN_ID",
     "BCM_RX_CAN_ID",
     "BCM_TX_CAN_ID",
     "ECM_RX_CAN_ID",
     "ECM_TX_CAN_ID",
+    "EPS_RX_CAN_ID",
+    "EPS_TX_CAN_ID",
+    "FOUR_WAS_FRONT_RX_CAN_ID",
+    "FOUR_WAS_FRONT_TX_CAN_ID",
+    "FOUR_WAS_MAIN_RX_CAN_ID",
+    "FOUR_WAS_MAIN_TX_CAN_ID",
     "IPDM_RX_CAN_ID",
     "IPDM_TX_CAN_ID",
     "METER_RX_CAN_ID",

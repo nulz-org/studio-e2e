@@ -60,13 +60,9 @@ def _wait_until(
 
 
 def _dismiss_active_modal_if_any(session: StudioSession) -> None:
-    for _ in range(5):
-        state = session.client.get_state()
-        if state.get("active_modal") is None:
-            return
-        session.client.dialog_action("reject")
-        session.client.process_events(rounds=3)
-    session.client.wait_for_no_modal()
+    if session.process.poll() is not None:
+        return
+    session.client.dismiss_all_dialogs()
 
 
 def _virtual_can_settings(addr: str, *, listen_only: bool) -> dict[str, Any]:
@@ -241,7 +237,7 @@ def test_dtc_manager_read_freeze_frame_and_clear_against_virtual_ecu(
 
         try:
             client.trigger_action(ui_id="menu.tools.dtc_manager", async_dispatch=True)
-            client.wait_for_modal(ui_id="dialog.dtc")
+            client.wait_for_dialog(ui_id="dialog.dtc", modal=False)
             combo_info = client.get_widget_info({"ui_id": "dialog.dtc.session"})
             assert combo_info["count"] >= 2
             assert "OBD-II" in str(combo_info.get("current_text", ""))
@@ -268,7 +264,8 @@ def test_dtc_manager_read_freeze_frame_and_clear_against_virtual_ecu(
             client.click({"ui_id": "dialog.dtc.clear_btn"}, async_dispatch=True)
             client.wait_for_modal(class_name="QMessageBox")
             client.dialog_action("button", button="Yes")
-            client.wait_for_modal(ui_id="dialog.dtc")
+            client.wait_for_no_modal()
+            client.wait_for_dialog(ui_id="dialog.dtc", modal=False)
 
             _wait_until(
                 lambda: (
@@ -301,7 +298,7 @@ def test_dtc_manager_read_freeze_frame_and_clear_against_virtual_ecu(
             )
             assert client.get_widget_info({"ui_id": "dialog.dtc.table"})["count"] == 0
 
-            client.dialog_action("reject")
-            client.wait_for_no_modal()
+            client.dialog_action("reject", locator={"ui_id": "dialog.dtc"})
+            client.wait_for_dialog_closed(ui_id="dialog.dtc")
         finally:
             _dismiss_active_modal_if_any(session)

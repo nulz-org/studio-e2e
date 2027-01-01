@@ -513,8 +513,11 @@ print(json.dumps({{
             f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
         )
         data = json.loads(proc.stdout.strip())
-        assert data["sdk_version"] == "1.5.0"
-        assert data["api_version"] == "1.5"
+        sdk_ver = tuple(int(part) for part in str(data["sdk_version"]).split(".")[:3])
+        assert sdk_ver >= (1, 5, 1), data["sdk_version"]
+        assert data["api_version"] == ".".join(str(data["sdk_version"]).split(".", 2)[:2])
+        api_ver = tuple(int(part) for part in str(data["api_version"]).split(".")[:2])
+        assert api_ver >= (1, 5), data["api_version"]
         assert data["compat_15"] is True
         assert data["max_zip_members"] == 4096
         assert data["for_none_len"] == 0

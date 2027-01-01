@@ -56,6 +56,7 @@ class _VirtualKlineSerial:
         self._rx = bytearray()
         self.baudrate = int(baudrate)
         self.timeout = float(timeout)
+        self.parity = "N"
 
     def write(self, data: bytes) -> int:
         raw = bytes(data)

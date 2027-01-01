@@ -70,15 +70,7 @@ def _skip_case(reason: str) -> NoReturn:
 def _dismiss_active_modal_if_any(session: StudioSession) -> None:
     if session.process.poll() is not None:
         return
-    for _ in range(5):
-        if session.process.poll() is not None:
-            return
-        if session.client.get_state().get("active_modal") is None:
-            return
-        session.client.dialog_action("reject")
-        session.client.process_events(rounds=3)
-    if session.process.poll() is None:
-        session.client.wait_for_no_modal()
+    session.client.dismiss_all_dialogs()
 
 
 def _launch_with_mock_services(
@@ -98,7 +90,7 @@ def _launch_with_mock_services(
 
 def _open_update_dialog(session: StudioSession) -> None:
     session.client.trigger_action(ui_id="menu.app.check_updates", async_dispatch=True)
-    session.client.wait_for_modal(ui_id="dialog.update")
+    session.client.wait_for_dialog(ui_id="dialog.update", modal=False)
 
 
 def _wait_for_widget_enabled(

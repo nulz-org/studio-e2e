@@ -420,7 +420,7 @@ def _capture_extended_1x_scenes(
     # 1. SettingsDialog (Appearance and Telemetry pages; minHeight >= 560 with Logger Definitions).
     client.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
     try:
-        client.wait_for_modal(ui_id="dialog.settings")
+        client.wait_for_dialog(ui_id="dialog.settings", modal=False)
         client.select_list_item({"ui_id": "dialog.settings.nav"}, text="Appearance")
         client.wait_for({"ui_id": "dialog.settings.dark_radio", "visible_only": True})
         client.clear_focus()
@@ -434,10 +434,10 @@ def _capture_extended_1x_scenes(
         client.process_events(rounds=4, delay_ms=300)
         _eval("settings_dialog_telemetry", _SETTINGS_DIALOG_LOCATOR, collect_masks=False)
     finally:
-        modal = client.get_state().get("active_modal")
-        if isinstance(modal, dict) and modal.get("ui_id") == "dialog.settings":
+        open_dlgs = client.get_state().get("open_dialogs", [])
+        if any(isinstance(d, dict) and d.get("ui_id") == "dialog.settings" for d in open_dlgs):
             client.click({"ui_id": "dialog.settings.cancel_btn"})
-            client.wait_for_no_modal()
+            client.wait_for_dialog_closed(ui_id="dialog.settings")
         client.clear_focus()
         client.process_events(rounds=3, delay_ms=200)
 

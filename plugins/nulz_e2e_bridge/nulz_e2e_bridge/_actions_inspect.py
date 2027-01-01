@@ -8,13 +8,15 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QBuffer, QIODevice
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QDialog, QWidget
 
 from ._actions_common import collect_toasts, extract_locator, window_dpr
 from .locators import (
     BridgeError,
+    _is_alive,
     dump_tree,
     find_widgets,
+    qt_identity,
     rect_to_dict,
     resolve_widget,
     widget_info,
@@ -77,6 +79,25 @@ def _plugin_state(win: QWidget) -> dict[str, Any]:
     }
 
 
+def _open_dialogs() -> list[dict[str, Any]]:
+    dialogs: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    candidates: list[QWidget | None] = [
+        QApplication.activeModalWidget(),
+        QApplication.activeWindow(),
+        *QApplication.topLevelWidgets(),
+    ]
+    for widget in candidates:
+        if not isinstance(widget, QDialog) or not _is_alive(widget) or not widget.isVisible():
+            continue
+        wid = qt_identity(widget)
+        if wid in seen:
+            continue
+        seen.add(wid)
+        dialogs.append(widget_info(widget))
+    return dialogs
+
+
 def handle_get_state(win: QWidget, params: dict[str, Any]) -> dict[str, Any]:
     del params
     geom = win.geometry()
@@ -107,6 +128,7 @@ def handle_get_state(win: QWidget, params: dict[str, Any]) -> dict[str, Any]:
         "theme": theme_name,
         "active_modal": widget_info(modal) if modal is not None else None,
         "active_popup": widget_info(popup) if popup is not None else None,
+        "open_dialogs": _open_dialogs(),
         "active_tab_id": active_tab_id,
         "tabs": tabs,
         "widget_ids": widget_ids,

@@ -853,13 +853,23 @@ def test_vq_ecm_ncs_live_polling_s3_recovery_ltv_vin_crc_and_capabilities(
         server.stop()
 
     t_live = data["targets_live_polling"]
-    assert t_live["nissan.vq.ecm"] is True
+    for live_tid in (
+        "nissan.vq.ecm",
+        "nissan.vq.awd",
+        "nissan.vq.abs",
+        "nissan.vq.tcm_kline",
+        "nissan.vq.awd_kline",
+        "nissan.vq.abs_kline",
+    ):
+        assert t_live[live_tid] is True, f"Expected supports_live_polling=True on {live_tid}"
     for non_poll_tid in (
         "nissan.vq.tcm_can",
-        "nissan.vq.abs",
         "nissan.vq.meter",
         "nissan.vq.bcm",
         "nissan.vq.ipdm",
+        "nissan.vq.4was_main",
+        "nissan.vq.4was_front",
+        "nissan.vq.eps",
     ):
         assert t_live[non_poll_tid] is False, (
             f"Expected supports_live_polling=False on {non_poll_tid}"
