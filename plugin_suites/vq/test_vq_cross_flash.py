@@ -7,6 +7,10 @@ from pathlib import Path
 import pytest
 
 from harness.app_launcher import REPO_ROOT
+from plugin_suites.vq.test_vq_rom_builder import (
+    _resolve_vq_rom_images_dir,
+    _stock_rom_path,
+)
 from plugin_suites.vq.test_vq_rom_diagnostics_flash_mcp import _run_studio_python_json
 from plugin_suites.vq.virtual_hitachi_ecu import VirtualHitachiVqCore
 from plugin_suites.vq.virtual_hitachi_server import VirtualHitachiServer
@@ -517,7 +521,7 @@ from nulz.flashing.types import FlashPolicy
 from nulz.plugins.builtins import create_plugin_host
 from nulz.plugins.host_discovery import load_dir_plugin
 from nulz.rom.defs import load_definition_pack
-from nulz_studio_sdk import TransportConfig
+from nulz_studio_sdk import RomBuilderRequest, TransportConfig
 from nulz_studio_sdk.protocols import IsoTpRequestClient
 from lab.virtual_ecu.client import VirtualEcuControlClient
 
@@ -545,11 +549,11 @@ assert ecu_rec.state == "loaded", f"ecu pack failed: {ecu_rec.state} {ecu_rec.er
 pack = load_definition_pack(host.bundled_rom_definition_paths()[0])
 can_prov = host.transports.get("e2e-virtual-can")
 hitachi = host.flash_providers.get("hitachi.can_native")
+builder = host.rom_builders.get("nulz.vq.rom_builder")
+assert builder is not None, "nulz.vq.rom_builder provider not registered"
 cs_prov = next(p for p in host.checksums.providers() if p.provider_id == "hitachi-sh705x")
 flash_mod = importlib.import_module(type(hitachi).__module__)
 hf_mod = importlib.import_module(f"{flash_mod.__package__}.hitachi_flasher")
-vqbh = importlib.import_module(f"{flash_mod.__package__}.vq_rom_builder.vqbh")
-alloc = importlib.import_module(f"{flash_mod.__package__}.vq_rom_builder.allocator")
 
 
 class _DirectPduTransport:
@@ -568,32 +572,24 @@ stock_raw = stock_path.read_bytes()
 jk78_def = pack.match_image(stock_raw)
 assert jk78_def is not None and jk78_def.rom_id.xmlid == "JK78C"
 
-anchor = 0x0FF400
 
-
-def _make_pair(flash_window: tuple[int, int, str]) -> tuple[bytes, bytes]:
-    base = bytearray(stock_raw)
-    blob = vqbh.encode_vqbh(
-        vqbh.VqBuildHeader(
-            code_layout_id="jk78c",
-            checksum_layout_id="sh7058_jk78c",
-            features_mask=vqbh.mask_from_features(["map_switching"]),
-            flash_windows=(alloc.AddressInterval(*flash_window),),
-            anchor_addr=anchor,
-        )
-    )
-    base[anchor : anchor + len(blob)] = blob
-    base_bytes = cs_prov.recalculate(bytes(base), jk78_def)
+def _build_pair(features: tuple[str, ...]) -> tuple[bytes, bytes, int]:
+    built = builder.build(stock_raw, RomBuilderRequest(selected_features=features))
+    base_bytes = bytes(built.rom_bytes)
     tuned = bytearray(base_bytes)
     tuned[0x08500] ^= 0x3D
     tuned_bytes = cs_prov.recalculate(bytes(tuned), jk78_def)
-    return base_bytes, tuned_bytes
+    return base_bytes, tuned_bytes, int(built.manifest["header_anchor_addr"])
 
 
-# 1. Lower-cal patch window [0x01CAAC..0x01E2F4) on jk78c forbids 34 81 -> auto-escalates 34 82.
-cal_win_base, cal_win_tuned = _make_pair((0x0001CAAC, 0x0001E2F4, "lower_cal"))
-# 2. Upper-code-only patch window [0x0F0000..0x0F2000) permits fast 34 81 cal-only write.
-upper_base, upper_tuned = _make_pair((0x000F0000, 0x000F2000, "upper_code"))
+# 1. Lower-cal patch window on jk78c (map_switching) forbids 34 81 -> auto-escalates 34 82.
+cal_win_base, cal_win_tuned, anchor = _build_pair(("map_switching",))
+# 2. Upper-code-only patch window on jk78c (can_telemetry) permits fast 34 81 cal-only write.
+upper_base, upper_tuned, _ = _build_pair(("can_telemetry",))
+# 3. Foreign low-ROM carrying a jk78c VQBH header must fail closed in Layer-0 preflight.
+foreign_low_buf = bytearray(cal_win_tuned)
+foreign_low_buf[0x001000] ^= 0xFF
+foreign_low_vqbh = cs_prov.recalculate(bytes(foreign_low_buf), jk78_def)
 
 can_cfg = TransportConfig(
     provider_id="e2e-virtual-can",
@@ -694,6 +690,24 @@ with VirtualEcuControlClient.from_addr(addr) as ctrl, can_prov.open(can_cfg) as 
     read_upper = hitachi.read_rom(conn)
     assert read_upper == upper_base
     upper_fast = hitachi.write_blocks(conn, upper_tuned, [8], confirmed=True)
+    cur_ecu[0x008200:0x020000] = upper_tuned[0x008200:0x020000]
+
+    # E) Layer-0 verify_rom_image preflight rejects foreign low-ROM VQBH fail-closed.
+    _stage_ecu_rom(cal_win_base)
+    assert hitachi.read_rom(conn) == cal_win_base
+    foreign_reject = machine.write_rom(
+        hitachi,
+        conn,
+        foreign_low_vqbh,
+        rom_definition=jk78_def,
+        policy=policy,
+        confirmed=True,
+        mode="full",
+        reference_image=cal_win_base,
+    )
+    ecu_byte_after_foreign_reject = ctrl.command("read_flash_slice", addr=0x08500, size=1)[
+        "data_hex"
+    ]
 
 print(
     "__NULZ_VQ_E2E_JSON__:"
@@ -702,20 +716,29 @@ print(
             "fsm_blk_reject_ok": bool(fsm_blk_reject.ok),
             "fsm_blk_reject_bytes": int(fsm_blk_reject.bytes_transferred),
             "fsm_blk_reject_detail": str(fsm_blk_reject.detail),
+            "fsm_blk_reject_error": str(fsm_blk_reject.error),
             "ecu_byte_after_fsm_reject": ecu_byte_after_fsm_reject,
             "fsm_full_ok": bool(fsm_full.ok),
             "fsm_full_bytes": int(fsm_full.bytes_transferred),
             "fsm_full_detail": str(fsm_full.detail),
+            "fsm_full_error": str(fsm_full.error),
             "blk_esc_ok": bool(blk_esc.ok),
             "blk_esc_bytes": int(blk_esc.bytes_transferred),
+            "blk_esc_detail": str(blk_esc.detail),
             "explicit_cal_err": explicit_cal_err,
             "ecu_byte_after_reject": ecu_byte_after_reject,
             "expected_base_byte": f"{cal_win_base[0x08500]:02X}",
             "upper_fsm_fast_ok": bool(upper_fsm_fast.ok),
             "upper_fsm_fast_bytes": int(upper_fsm_fast.bytes_transferred),
             "upper_fsm_fast_detail": str(upper_fsm_fast.detail),
+            "upper_fsm_fast_error": str(upper_fsm_fast.error),
             "upper_fast_ok": bool(upper_fast.ok),
             "upper_fast_bytes": int(upper_fast.bytes_transferred),
+            "upper_fast_detail": str(upper_fast.detail),
+            "foreign_reject_ok": bool(foreign_reject.ok),
+            "foreign_reject_bytes": int(foreign_reject.bytes_transferred),
+            "foreign_reject_error": f"{foreign_reject.detail} {foreign_reject.error}",
+            "ecu_byte_after_foreign_reject": ecu_byte_after_foreign_reject,
         }
     )
 )
@@ -723,20 +746,20 @@ print(
 
 
 def test_vq_hitachi_flasher_jk78c_cal_only_patch_window_auto_escalation(
+    request: pytest.FixtureRequest,
     studio_dir: Path,
     studio_python: Path,
     studio_bin: Path | None,
     vq_plugin_dir: Path,
-    tmp_path: Path,
 ) -> None:
     """Verify jk78c VQBH lower-cal patch window auto-escalates 34 81 -> 34 82 and blocks 34 81."""
     if studio_bin is not None:
         reason = "VQ flasher jk78c cal_only window guard test requires source checkout"
         pytest.skip(reason)  # ty: ignore[invalid-argument-type, too-many-positional-arguments]
 
-    stock_jk78c = build_vq_synthetic_rom("JK78C", key32=_TGT_KEY32, a_6f2e=0xAAAA, c_ners=0xBBBB)
-    stock_path = tmp_path / "jk78c_stock.bin"
-    stock_path.write_bytes(stock_jk78c)
+    rom_images_dir = _resolve_vq_rom_images_dir(request)
+    stock_path = _stock_rom_path(rom_images_dir, "JK78C")
+    stock_jk78c = stock_path.read_bytes()
 
     core = VirtualHitachiVqCore(cal_id="JK78C")
     core.state.rom = bytearray(stock_jk78c)
@@ -763,16 +786,26 @@ def test_vq_hitachi_flasher_jk78c_cal_only_patch_window_auto_escalation(
     full_write_bytes = SH7058_ROM_SIZE - LOW_ROM_END
     cal_only_bytes = CAL_END - CAL_START
 
-    assert probe["fsm_blk_reject_ok"] is False
-    assert probe["fsm_blk_reject_bytes"] == 0
+    fsm_blk_reject_msg = f"{probe['fsm_blk_reject_detail']} / {probe['fsm_blk_reject_error']}"
+    assert probe["fsm_blk_reject_ok"] is False, fsm_blk_reject_msg
+    assert probe["fsm_blk_reject_bytes"] == 0, fsm_blk_reject_msg
+    assert "34 81" in fsm_blk_reject_msg and "vqbh" in fsm_blk_reject_msg.lower(), (
+        fsm_blk_reject_msg
+    )
     assert probe["ecu_byte_after_fsm_reject"] == probe["expected_base_byte"]
-    assert probe["fsm_full_ok"] is True, probe["fsm_full_detail"]
+    assert probe["fsm_full_ok"] is True, f"{probe['fsm_full_detail']} / {probe['fsm_full_error']}"
     assert probe["fsm_full_bytes"] == full_write_bytes
-    assert probe["blk_esc_ok"] is True
+    assert probe["blk_esc_ok"] is True, probe["blk_esc_detail"]
     assert probe["blk_esc_bytes"] == full_write_bytes
     assert "34 81" in probe["explicit_cal_err"] and "34 82" in probe["explicit_cal_err"]
     assert probe["ecu_byte_after_reject"] == probe["expected_base_byte"]
-    assert probe["upper_fsm_fast_ok"] is True, probe["upper_fsm_fast_detail"]
+    assert probe["upper_fsm_fast_ok"] is True, (
+        f"{probe['upper_fsm_fast_detail']} / {probe['upper_fsm_fast_error']}"
+    )
     assert probe["upper_fsm_fast_bytes"] == cal_only_bytes
-    assert probe["upper_fast_ok"] is True
+    assert probe["upper_fast_ok"] is True, probe["upper_fast_detail"]
     assert probe["upper_fast_bytes"] == cal_only_bytes
+    assert probe["foreign_reject_ok"] is False
+    assert probe["foreign_reject_bytes"] == 0
+    assert "corrupt_vq_build_header" in probe["foreign_reject_error"]
+    assert probe["ecu_byte_after_foreign_reject"] == probe["expected_base_byte"]
