@@ -476,26 +476,27 @@ from pathlib import Path
 from nulz_studio_sdk import verify_plugin_contract
 
 zip_path = Path(sys.argv[1])
+report_16 = verify_plugin_contract(zip_path, api_version="1.6")
 report_15 = verify_plugin_contract(zip_path, api_version="1.5")
-report_14 = verify_plugin_contract(zip_path, api_version="1.4")
 pyside_after_contract = any(k == "PySide6" or k.startswith("PySide6.") for k in sys.modules)
 
 print(
     "__NULZ_VQ_RESOLVER_JSON__:"
     + json.dumps(
         {
+            "v16_passed": bool(report_16.passed),
+            "v16_plugin_id": str(report_16.plugin_id),
+            "v16_errors": [f"{e.code}:{e.message}" for e in report_16.errors],
+            "v16_warnings": [f"{w.code}:{w.message}" for w in report_16.warnings],
+            "v16_rom_image_resolver": list(
+                report_16.owned_capabilities.get("rom_image_resolver", ())
+            ),
+            "v16_rom_overlay_provider": list(
+                report_16.owned_capabilities.get("rom_overlay_provider", ())
+            ),
+            "v16_rom_builder": list(report_16.owned_capabilities.get("rom_builder", ())),
             "v15_passed": bool(report_15.passed),
-            "v15_plugin_id": str(report_15.plugin_id),
-            "v15_errors": [f"{e.code}:{e.message}" for e in report_15.errors],
-            "v15_warnings": [f"{w.code}:{w.message}" for w in report_15.warnings],
-            "v15_rom_image_resolver": list(
-                report_15.owned_capabilities.get("rom_image_resolver", ())
-            ),
-            "v15_rom_overlay_provider": list(
-                report_15.owned_capabilities.get("rom_overlay_provider", ())
-            ),
-            "v14_passed": bool(report_14.passed),
-            "v14_error_codes": [str(e.code) for e in report_14.errors],
+            "v15_error_codes": [str(e.code) for e in report_15.errors],
             "pyside_after_contract": pyside_after_contract,
         }
     )
@@ -874,9 +875,9 @@ def test_vq_plugin_zip_packaging_rom_builder_and_sdk_contract(
 
         plugin_meta = tomllib.loads(zf.read("plugin.toml").decode("utf-8"))["plugin"]
         assert plugin_meta["id"] == _VQ_PLUGIN_ID
-        assert plugin_meta["api_version"] == "1.5"
-        assert_vq_version_at_least(plugin_meta["version"], (1, 20, 0))
-        assert "rom_image_resolver" in set(plugin_meta["capabilities"])
+        assert plugin_meta["api_version"] == "1.6"
+        assert_vq_version_at_least(plugin_meta["version"], (1, 25, 0))
+        assert {"rom_image_resolver", "rom_builder"} <= set(plugin_meta["capabilities"])
 
         pack_meta = tomllib.loads(zf.read("data/pack.toml").decode("utf-8"))["pack"]
         assert pack_meta["version"] == plugin_meta["version"]
@@ -972,16 +973,17 @@ def test_vq_plugin_zip_packaging_rom_builder_and_sdk_contract(
             [str(zip_path)],
             timeout=90.0,
         )
-        assert contract_probe["v15_passed"] is True, (
-            f"verify_plugin_contract(1.5) failed: {contract_probe!r}"
+        assert contract_probe["v16_passed"] is True, (
+            f"verify_plugin_contract(1.6) failed: {contract_probe!r}"
         )
-        assert contract_probe["v15_plugin_id"] == _VQ_PLUGIN_ID
-        assert contract_probe["v15_errors"] == []
-        assert contract_probe["v15_warnings"] == []
-        assert contract_probe["v15_rom_image_resolver"] == [_VQ_ROM_RESOLVER_ID]
-        assert contract_probe["v15_rom_overlay_provider"] == [_VQ_OVERLAY_PROVIDER_ID]
-        assert contract_probe["v14_passed"] is False
-        assert "api_incompatible" in contract_probe["v14_error_codes"]
+        assert contract_probe["v16_plugin_id"] == _VQ_PLUGIN_ID
+        assert contract_probe["v16_errors"] == []
+        assert contract_probe["v16_warnings"] == []
+        assert contract_probe["v16_rom_image_resolver"] == [_VQ_ROM_RESOLVER_ID]
+        assert contract_probe["v16_rom_overlay_provider"] == [_VQ_OVERLAY_PROVIDER_ID]
+        assert contract_probe["v16_rom_builder"] == ["nulz.vq.rom_builder"]
+        assert contract_probe["v15_passed"] is False
+        assert "api_incompatible" in contract_probe["v15_error_codes"]
         assert contract_probe["pyside_after_contract"] is False
 
     # Always verify stdlib-only isolated import of vq_rom_builder + hitachi_flasher.vqbh_probe.

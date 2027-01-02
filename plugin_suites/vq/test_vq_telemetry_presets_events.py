@@ -129,7 +129,7 @@ def _virtual_can_settings(addr: str, *, listen_only: bool) -> dict[str, Any]:
 
 def _assert_vq_plugin_registered(host_info: dict[str, Any]) -> None:
     manifest_entry = load_plugin_manifest().get(_VQ_PLUGIN_ID)
-    assert len(manifest_entry.expected_capabilities) == 20
+    assert len(manifest_entry.expected_capabilities) == 21
 
     plugins = host_info.get("plugins")
     assert isinstance(plugins, list)
@@ -151,6 +151,7 @@ def _assert_vq_plugin_registered(host_info: dict[str, Any]) -> None:
     assert _VQ_CAN_DECODER_ID in (registries.get("can_decoders") or ())
     assert _VQ_EVENT_RULES_ID in (registries.get("event_rules") or ())
     assert _VQ_PRESET_ID in (registries.get("presets") or ())
+    assert "nulz.vq.rom_builder" in (registries.get("rom_builders") or ())
     assert _VQ_LEGACY_PRESET_ID not in (registries.get("presets") or ())
     dyno_presets = set(registries.get("dyno_presets") or ())
     for dyno_id in _VQ_DYNO_PRESET_IDS:

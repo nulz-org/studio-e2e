@@ -631,8 +631,9 @@ with VirtualEcuControlClient.from_addr(addr) as ctrl, can_prov.open(can_cfg) as 
 
     _stage_ecu_rom(cal_win_base)
 
-    # A) FlashStateMachine mode="block" with identical >=0x020000 baseline escalates 34 81 -> 34 82.
-    fsm_esc = machine.write_rom(
+    # A) SDK 1.6 FlashStateMachine mode="block" fails closed (no silent block->full escalation)
+    #    when evaluate_write_constraints() blocks the lower-cal window; explicit mode="full" writes.
+    fsm_blk_reject = machine.write_rom(
         hitachi,
         conn,
         cal_win_tuned,
@@ -640,6 +641,17 @@ with VirtualEcuControlClient.from_addr(addr) as ctrl, can_prov.open(can_cfg) as 
         policy=policy,
         confirmed=True,
         mode="block",
+        reference_image=cal_win_base,
+    )
+    ecu_byte_after_fsm_reject = ctrl.command("read_flash_slice", addr=0x08500, size=1)["data_hex"]
+    fsm_full = machine.write_rom(
+        hitachi,
+        conn,
+        cal_win_tuned,
+        rom_definition=jk78_def,
+        policy=policy,
+        confirmed=True,
+        mode="full",
         reference_image=cal_win_base,
     )
     cur_ecu[0x008200:] = cal_win_tuned[0x008200:]
@@ -687,9 +699,13 @@ print(
     "__NULZ_VQ_E2E_JSON__:"
     + json.dumps(
         {
-            "fsm_esc_ok": bool(fsm_esc.ok),
-            "fsm_esc_bytes": int(fsm_esc.bytes_transferred),
-            "fsm_esc_detail": str(fsm_esc.detail),
+            "fsm_blk_reject_ok": bool(fsm_blk_reject.ok),
+            "fsm_blk_reject_bytes": int(fsm_blk_reject.bytes_transferred),
+            "fsm_blk_reject_detail": str(fsm_blk_reject.detail),
+            "ecu_byte_after_fsm_reject": ecu_byte_after_fsm_reject,
+            "fsm_full_ok": bool(fsm_full.ok),
+            "fsm_full_bytes": int(fsm_full.bytes_transferred),
+            "fsm_full_detail": str(fsm_full.detail),
             "blk_esc_ok": bool(blk_esc.ok),
             "blk_esc_bytes": int(blk_esc.bytes_transferred),
             "explicit_cal_err": explicit_cal_err,
@@ -747,8 +763,11 @@ def test_vq_hitachi_flasher_jk78c_cal_only_patch_window_auto_escalation(
     full_write_bytes = SH7058_ROM_SIZE - LOW_ROM_END
     cal_only_bytes = CAL_END - CAL_START
 
-    assert probe["fsm_esc_ok"] is True, probe["fsm_esc_detail"]
-    assert probe["fsm_esc_bytes"] == full_write_bytes
+    assert probe["fsm_blk_reject_ok"] is False
+    assert probe["fsm_blk_reject_bytes"] == 0
+    assert probe["ecu_byte_after_fsm_reject"] == probe["expected_base_byte"]
+    assert probe["fsm_full_ok"] is True, probe["fsm_full_detail"]
+    assert probe["fsm_full_bytes"] == full_write_bytes
     assert probe["blk_esc_ok"] is True
     assert probe["blk_esc_bytes"] == full_write_bytes
     assert "34 81" in probe["explicit_cal_err"] and "34 82" in probe["explicit_cal_err"]
