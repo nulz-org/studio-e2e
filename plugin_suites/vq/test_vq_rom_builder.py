@@ -371,6 +371,19 @@ rom_6gg0c, rom_1pn5a, rom_1pn5b, rom_1a44h = (
 
 # 1. 7mfk (JK08A) and 1me3b (1ME3B): inspect, options, precedence, build, rebuild, rollback.
 insp_7mfk, insp_1me3b = builder.inspect(jk08a), builder.inspect(me3b)
+plan_7mfk_empty = builder.plan(jk08a, _req())
+plan_7mfk_lt4k_ct = builder.plan(
+    jk08a,
+    _req(("can_telemetry", "live_tuning"), feature_options={"live_tuning": {"lt_pool_size": 4096}}),
+)
+plan_1me3b_empty = builder.plan(me3b, _req())
+lt_opt_1me3b = next(
+    o for o in insp_1me3b.feature_by_id("live_tuning").options if o.option_id == "lt_pool_size"
+)
+max_lt_1me3b = max(int(ch.value) for ch in lt_opt_1me3b.choices)
+plan_1me3b_max_lt = builder.plan(
+    me3b, _req(("live_tuning",), feature_options={"live_tuning": {"lt_pool_size": max_lt_1me3b}})
+)
 lt_opt_spec = next(
     o for o in insp_7mfk.feature_by_id("live_tuning").options if o.option_id == "lt_pool_size"
 )
@@ -629,6 +642,27 @@ _, ltcf_err = _catch(mgr.arm, LiveTuningError)
 print("__NULZ_VQ_E2E_JSON__:" + json.dumps({
     "hw_7mfk": {f.feature_id: bool(f.hardware_verified) for f in insp_7mfk.features},
     "hw_1me3b": {f.feature_id: bool(f.hardware_verified) for f in insp_1me3b.features},
+    "windows_443": {
+        "7mfk_flash_w": len(insp_7mfk.flash_windows),
+        "7mfk_ram_w": len(insp_7mfk.ram_windows),
+        "7mfk_empty_flash_total": int(plan_7mfk_empty.flash_budget.total_bytes),
+        "7mfk_empty_flash_gap": int(plan_7mfk_empty.flash_budget.largest_free_gap_bytes),
+        "7mfk_empty_ram_total": int(plan_7mfk_empty.ram_budget.total_bytes),
+        "7mfk_empty_ram_gap": int(plan_7mfk_empty.ram_budget.largest_free_gap_bytes),
+        "7mfk_lt4k_ct_valid": bool(plan_7mfk_lt4k_ct.valid),
+        "7mfk_lt4k_ct_ram_fits": bool(plan_7mfk_lt4k_ct.ram_budget.fits),
+        "7mfk_lt4k_ct_ram_frag": bool(plan_7mfk_lt4k_ct.ram_budget.fragmentation_blocked),
+        "7mfk_lt4k_ct_ram_used": int(plan_7mfk_lt4k_ct.ram_budget.used_bytes),
+        "7mfk_lt4k_ct_ram_ovf": int(plan_7mfk_lt4k_ct.ram_budget.overflow_bytes),
+        "7mfk_lt4k_ct_codes": [d.code for d in plan_7mfk_lt4k_ct.errors],
+        "1me3b_flash_w": len(insp_1me3b.flash_windows),
+        "1me3b_ram_w": len(insp_1me3b.ram_windows),
+        "1me3b_empty_flash_total": int(plan_1me3b_empty.flash_budget.total_bytes),
+        "1me3b_empty_ram_total": int(plan_1me3b_empty.ram_budget.total_bytes),
+        "1me3b_max_lt_choice": max_lt_1me3b,
+        "1me3b_max_lt_valid": bool(plan_1me3b_max_lt.valid),
+        "1me3b_auto_lt_pool": int(built_by_rom["1ME3B"].manifest["lt_pool_size"]),
+    },
     "lt_opt": {
         "kind": str(lt_opt_spec.kind), "default": lt_opt_spec.default,
         "choices": [ch.value for ch in lt_opt_spec.choices], "all_valid": lt_choices_ok,
@@ -718,6 +752,22 @@ def test_vq_rom_builder_inspect_plan_build_options_superseded_rollback_and_rejec
 
     assert {fid for fid, flag in data["hw_7mfk"].items() if flag} >= _HW_VERIFIED_7MFK
     assert {fid for fid, flag in data["hw_1me3b"].items() if flag} >= _HW_VERIFIED_1ME3B
+
+    w443 = data["windows_443"]
+    assert w443["7mfk_flash_w"] == 1 and w443["7mfk_ram_w"] == 2
+    assert w443["7mfk_empty_flash_total"] >= 180_000
+    assert 0 < w443["7mfk_empty_flash_gap"] < w443["7mfk_empty_flash_total"]
+    assert w443["7mfk_empty_ram_total"] >= 5_888
+    assert 0 < w443["7mfk_empty_ram_gap"] < w443["7mfk_empty_ram_total"]
+    assert w443["7mfk_lt4k_ct_valid"] is False and w443["7mfk_lt4k_ct_ram_fits"] is False
+    assert w443["7mfk_lt4k_ct_ram_frag"] is True and w443["7mfk_lt4k_ct_ram_ovf"] == 0
+    assert w443["7mfk_lt4k_ct_ram_used"] <= w443["7mfk_empty_ram_total"]
+    assert "budget_exceeded" in w443["7mfk_lt4k_ct_codes"]
+    assert w443["1me3b_flash_w"] == 1 and w443["1me3b_ram_w"] == 1
+    assert w443["1me3b_empty_flash_total"] >= 280_000
+    assert w443["1me3b_empty_ram_total"] >= 25_600
+    assert w443["1me3b_max_lt_choice"] >= 25_216 and w443["1me3b_max_lt_valid"] is True
+    assert w443["1me3b_auto_lt_pool"] >= 16_384
 
     opt = data["lt_opt"]
     assert opt["kind"] == "choice" and opt["default"] == 0 and len(opt["choices"]) >= 3
