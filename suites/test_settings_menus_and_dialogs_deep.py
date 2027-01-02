@@ -404,7 +404,16 @@ def test_settings_dialog_connection_providers_scan_and_partial_apply(
     session = studio_launcher(
         demo=False,
         no_auto_connect=True,
-        settings_overrides={"show_fps_overlay": False},
+        settings_overrides={
+            "show_fps_overlay": False,
+            # Seed a configured non-j2534 adapter so empty-channel validation on j2534
+            # exercises adapter validation rather than the unconfigured-adapter fast path.
+            "connection": {
+                "provider_id": "python-can",
+                "interface": "pcan",
+                "channel": "PCAN_USBBUS1",
+            },
+        },
     )
     client = session.client
     try:
