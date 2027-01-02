@@ -299,15 +299,25 @@ def test_plugin_hot_reload_defs_mcp_transport_and_dirty_rom_blockers(
         assert row0["check_state"] in ("checked", "unchecked")
         assert client.get_widget_info({"ui_id": "dialog.rom_defs.remove_btn"})["enabled"] is True
         move_down = client.get_widget_info({"ui_id": "dialog.rom_defs.move_down_btn"})
-        assert move_down["enabled"] is False
-        assert "priority over plugin-managed" in str(move_down.get("tooltip", "")).lower()
+        # Transitional studio#203 dual-compat: require enabled=True unconditionally after merge.
+        allows_plugin_reorder = bool(move_down["enabled"])
+        move_down_tip = str(move_down.get("tooltip", "")).lower()
+        if allows_plugin_reorder:
+            assert "priority over plugin-managed" not in move_down_tip
+        else:
+            assert "priority over plugin-managed" in move_down_tip
 
         row1 = client.select_list_item({"ui_id": "dialog.rom_defs.table"}, row=1, column=0)
         assert row1["check_state"] is None
         assert "managed by plugin" in str(row1.get("tooltip", "")).lower()
-        assert client.get_widget_info({"ui_id": "dialog.rom_defs.move_up_btn"})["enabled"] is False
+        row1_move_up = client.get_widget_info({"ui_id": "dialog.rom_defs.move_up_btn"})
+        assert row1_move_up["enabled"] is allows_plugin_reorder
+        if allows_plugin_reorder:
+            assert "managed by plugin" not in str(row1_move_up.get("tooltip", "")).lower()
+        expected_row1_down = allows_plugin_reorder and int(table_info["count"]) > 2
         assert (
-            client.get_widget_info({"ui_id": "dialog.rom_defs.move_down_btn"})["enabled"] is False
+            client.get_widget_info({"ui_id": "dialog.rom_defs.move_down_btn"})["enabled"]
+            is expected_row1_down
         )
         assert client.get_widget_info({"ui_id": "dialog.rom_defs.remove_btn"})["enabled"] is False
         client.dialog_action("reject")
