@@ -414,7 +414,16 @@ def test_rom_builder_roomy_build_open_in_editor_compare_dirty_and_overwrite(
         )
         assert suggested_out.name in str(info_lbl.get("text", ""))
         pill_txt = str(client.get_widget_info({"ui_id": "rom.pill.status"}).get("text", ""))
-        assert "*unsaved" in pill_txt
+        assert ROOMY_ROM_ID in pill_txt, pill_txt
+        assert "*unsaved" in pill_txt or (
+            pill_txt.endswith("\u2026") and "\u00b7 *u" in pill_txt
+        ), f"Expected unsaved indicator in rom.pill.status, got {pill_txt!r}"
+        toggle_txt = str(
+            client.get_widget_info({"ui_id": "rom.btn.toggle", "visible_only": False}).get(
+                "text", ""
+            )
+        )
+        assert toggle_txt == "ROM *", f"Expected dirty ROM dock toggle, got {toggle_txt!r}"
 
         rom_info = _parse_mcp_payload(mcp.call_tool("get_rom_info"))
         assert rom_info["loaded"] is True

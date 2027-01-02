@@ -1226,11 +1226,26 @@ def _assert_flash_dialog_fail_closed_no_checksum_def(
     provider_id: str,
 ) -> None:
     client.select_combo({"ui_id": "dialog.flash.provider"}, data=provider_id)
+    # Transitional studio#203 dual-compat: drop legacy "Checksums: no definition" after merge.
+    accepted_badges = ("Checksums: unsupported", "Checksums: no definition")
+    matched_badge: list[str] = []
+
+    def _badge_ready() -> bool:
+        for lbl in _flash_dialog_label_texts(client, "dialog.flash"):
+            if lbl in accepted_badges:
+                matched_badge[:] = [lbl]
+                return True
+        return False
+
     _wait_until(
-        lambda: "Checksums: no definition" in _flash_dialog_label_texts(client, "dialog.flash"),
+        _badge_ready,
         timeout=10.0,
-        description=f"FlashDialog badge showing 'Checksums: no definition' for {provider_id}",
+        description=(
+            f"FlashDialog badge showing unsupported/no-definition checksums for {provider_id}"
+        ),
     )
+    is_unsupported_copy = matched_badge[0] == "Checksums: unsupported"
+    expected_confirm_status = "unsupported" if is_unsupported_copy else "no definition"
     fix_btn = client.get_widget_info(
         {"ui_id": "dialog.flash.fix_checksums_btn", "visible_only": False}
     )
@@ -1250,8 +1265,16 @@ def _assert_flash_dialog_fail_closed_no_checksum_def(
             f"Expected recalc_btn hidden for {provider_id}/{trigger_ui_id}: {recalc_btn!r}"
         )
         confirm_labels = _flash_dialog_label_texts(client, "dialog.flash_confirm")
-        assert any("no definition" in txt.lower() for txt in confirm_labels), confirm_labels
-        assert any(txt.startswith("Blocked:") for txt in confirm_labels), confirm_labels
+        assert any(txt.strip().lower() == expected_confirm_status for txt in confirm_labels), (
+            confirm_labels
+        )
+        blocked_labels = [txt for txt in confirm_labels if txt.startswith("Blocked:")]
+        assert blocked_labels, confirm_labels
+        if is_unsupported_copy:
+            assert any(
+                "checksums unsupported" in txt.lower() or "no checksum provider" in txt.lower()
+                for txt in blocked_labels
+            ), blocked_labels
         client.click({"ui_id": "dialog.flash_confirm.cancel_btn"})
         client.wait_for_modal(ui_id="dialog.flash")
 

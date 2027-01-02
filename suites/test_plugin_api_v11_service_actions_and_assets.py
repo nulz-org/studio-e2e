@@ -267,7 +267,7 @@ def _click_with_confirm_modal(
     btn_ui_id: str,
     *,
     button: str | tuple[str, ...],
-    return_modal_id: str = "dialog.service_functions",
+    return_modal_id: str | None = "dialog.service_functions",
     timeout: float = 12.0,
 ) -> list[str]:
     btn_loc, steps, deadline = (
@@ -307,8 +307,9 @@ def _click_with_confirm_modal(
         )
         identities.append(_qmessagebox_id(state["active_modal"]))
         client.dialog_action("button", button=next_btn)
-    client.wait_for_no_modal()
-    client.wait_for_dialog(ui_id=return_modal_id)
+    if return_modal_id is not None:
+        client.wait_for_no_modal()
+        client.wait_for_dialog(ui_id=return_modal_id)
     return ["\n".join(p for p in pair if p) for pair in identities]
 
 
@@ -636,14 +637,21 @@ def test_service_functions_dialog_full_lifecycle_safety_and_cleanup(
             connect_info = client.get_widget_info({"ui_id": "shell.btn.connect", "scope": "window"})
             assert connect_info.get("enabled") is False
 
-            # 5. Competing action blocked by bus_exclusive_active without live-stream prompt.
+            # 5. Competing action blocked by bus_exclusive_active; retry on 200ms keepalive ticks.
             _select_svc_action(client, "Throttle Body Relearn")
-            _click_with_confirm_modal(client, "dialog.service_functions.start_btn", button="Yes")
-            _wait_until(
-                lambda: "exclusive bus operation" in _svc_status_text(client).lower(),
-                timeout=8.0,
-                description="bus_exclusive_active status surfaced for competing service action",
-            )
+            excl, status_low = "exclusive bus operation", ""
+            for _ in range(6):
+                modals = _click_with_confirm_modal(
+                    client, "dialog.service_functions.start_btn", button="Yes", return_modal_id=None
+                )
+                status_low = _svc_status_text(client).lower()
+                client.wait_for_no_modal()
+                assert all("live bus busy" not in m.lower() for m in modals), modals
+                if excl in status_low or excl in (status_low := _svc_status_text(client).lower()):
+                    break
+                assert _SVC_ACTION_IDLE in status_low or "keepalive" in status_low, status_low
+            assert excl in status_low, f"status={status_low!r}"
+            client.wait_for_dialog(ui_id="dialog.service_functions")
             assert not _svc_btn_enabled(client, "stop_btn")
             assert _count_audit(audit_path, "start", _SVC_ACTION_RELEARN) == 0
 
