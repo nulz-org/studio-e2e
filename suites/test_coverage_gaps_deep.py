@@ -12,6 +12,7 @@ import contextlib
 import gzip
 import json
 import os
+import re
 import shlex
 import shutil
 import socketserver
@@ -25,27 +26,35 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
 import pytest
 
 from harness.app_launcher import REPO_ROOT
+from lab.mock_catalog_updater import build_sample_plugin_zip
 from lab.mock_cli_agent import (
     SLOW_TURN_TRIGGER,
     create_mock_cli_wrapper,
     ensure_win32_launcher_exe,
     format_launch_file,
 )
+from lab.virtual_ecu import VirtualEcuProcess
+from lab.virtual_ecu.rom_fixture import SYNTH_ROM_ID, build_synthetic_rom_image
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
     from harness.app_launcher import StudioSession
+    from harness.bridge_client import BridgeClient
 
 pytestmark = pytest.mark.e2e
 
 _CLI_LOG_ENV = "NULZ_E2E_MOCK_CLI_LOG"
 _ANALYTICS_UNSET_ENV: tuple[str, ...] = ("CI", "PYTEST_CURRENT_TEST", "DO_NOT_TRACK")
+_ECU_PACK_DIR = REPO_ROOT / "lab" / "plugins"
+_ECU_PACK_ID = "nulz.e2e.ecu_pack"
 
 
 # ---------------------------------------------------------------------------
@@ -789,3 +798,569 @@ def test_desktop_notifications_live_dispatch_and_headless_guards(
     assert res["dispatched"] is True and res["tlen"] == 100 and res["blen"] == 220
     assert res["bnl"] is False and res["clicked"] == ["ok"]
     assert res["hidden"] is True and res["deleted"] is True
+
+
+# ---------------------------------------------------------------------------
+# 4. Analytics accuracy: ROM edits/flush/export, MCP batches, DTC, plugins, agent, locale
+# ---------------------------------------------------------------------------
+
+
+def _post_raw_mcp_json(
+    session: StudioSession,
+    payload: object,
+) -> tuple[int, object | None]:
+    runtime_doc = json.loads((session.config_dir / "mcp-runtime.json").read_text(encoding="utf-8"))
+    auth_doc = json.loads((session.config_dir / "mcp-auth.json").read_text(encoding="utf-8"))
+    base_url = str(runtime_doc["url"]).strip().rstrip("/")
+    if base_url.endswith("/mcp"):
+        base_url = base_url[:-4].rstrip("/")
+    url = f"{base_url}/mcp"
+    assert urlsplit(url).scheme in {"http", "https"}, f"Unexpected MCP URL: {url!r}"
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "MCP-Protocol-Version": "2025-06-18",
+        "Authorization": f"Bearer {str(auth_doc['token']).strip()}",
+    }
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    req = Request(url, data=body, method="POST", headers=headers)  # noqa: S310
+    with urlopen(req, timeout=10.0) as resp:  # noqa: S310
+        raw = resp.read()
+        parsed = json.loads(raw.decode("utf-8")) if raw.strip() else None
+        return int(resp.status), parsed
+
+
+_ERROR_KIND_RE = re.compile(r"^[a-z0-9][a-z0-9_]{0,47}$")
+_LOCALE_TAG_RE = re.compile(r"^[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8}){0,3}$")
+
+
+def _exercise_local_plugin_install_and_update(
+    client: BridgeClient,
+    plugin_zip_v1: Path,
+    plugin_zip_v2: Path,
+) -> None:
+    """Install a local plugin ZIP and overwrite-update it through PluginManagerDialog."""
+    client.trigger_action(ui_id="menu.tools.plugins", async_dispatch=True)
+    client.wait_for_modal(ui_id="dialog.plugins")
+    client.wait_for({"ui_id": "dialog.plugins.install_zip_btn"})
+
+    def _plugin_status_text() -> str:
+        return str(client.get_widget_info({"ui_id": "dialog.plugins.status"}).get("text", ""))
+
+    client.click({"ui_id": "dialog.plugins.install_zip_btn"}, async_dispatch=True)
+    client.wait_for_modal(class_name="QFileDialog")
+    client.dialog_action("set_file", file_path=plugin_zip_v1, accept=True)
+    client.wait_for_modal(ui_id="dialog.plugins")
+    _wait_until(
+        lambda: (
+            "installed and loaded" in _plugin_status_text().lower()
+            and "1.0.0" in _plugin_status_text()
+        ),
+        timeout=15.0,
+        description="local plugin ZIP v1 installed and loaded",
+    )
+
+    client.click({"ui_id": "dialog.plugins.install_zip_btn"}, async_dispatch=True)
+    client.wait_for_modal(class_name="QFileDialog")
+    client.dialog_action("set_file", file_path=plugin_zip_v2, accept=True)
+    client.wait_for_modal(class_name="QMessageBox")
+    client.dialog_action("button", button="Yes")
+    client.wait_for_modal(ui_id="dialog.plugins")
+    _wait_until(
+        lambda: (
+            "installed and loaded" in _plugin_status_text().lower()
+            and "2.0.0" in _plugin_status_text()
+        ),
+        timeout=15.0,
+        description="local plugin ZIP v2 overwrite-updated and loaded",
+    )
+
+    client.dialog_action("reject")
+    client.wait_for_no_modal()
+
+
+def _exercise_dtc_scan_and_single_clears(
+    client: BridgeClient,
+    ctrl: Any,
+) -> None:
+    """Run live multi-module scan, single-module scan/clear OK, and single-module clear fail."""
+    client.trigger_action(ui_id="menu.tools.dtc_manager", async_dispatch=True)
+    client.wait_for_dialog(ui_id="dialog.dtc", modal=False)
+
+    # Scan All (All Compatible Modules): ECM + TCM + BCM.
+    client.click({"ui_id": "dialog.dtc.read_btn"})
+    _wait_until(
+        lambda: (
+            bool(client.get_widget_info({"ui_id": "dialog.dtc.read_btn"}).get("enabled"))
+            and int(client.get_widget_info({"ui_id": "dialog.dtc.table"})["count"]) >= 4
+        ),
+        timeout=12.0,
+        description="DTC Scan All populated rows across compatible modules",
+    )
+
+    # Single module read + clear OK on E2E Virtual ECU (UDS).
+    client.select_combo({"ui_id": "dialog.dtc.session"}, text="E2E Virtual ECU (UDS)")
+    client.click({"ui_id": "dialog.dtc.read_btn"})
+    _wait_until(
+        lambda: (
+            bool(client.get_widget_info({"ui_id": "dialog.dtc.read_btn"}).get("enabled"))
+            and int(client.get_widget_info({"ui_id": "dialog.dtc.table"})["count"]) >= 1
+        ),
+        timeout=12.0,
+        description="single-module ECM DTC read completed",
+    )
+    client.click({"ui_id": "dialog.dtc.clear_btn"}, async_dispatch=True)
+    client.wait_for_modal(class_name="QMessageBox")
+    client.dialog_action("button", button="Yes")
+    client.wait_for_no_modal()
+    client.wait_for_dialog(ui_id="dialog.dtc", modal=False)
+    _wait_until(
+        lambda: (
+            bool(client.get_widget_info({"ui_id": "dialog.dtc.clear_btn"}).get("enabled"))
+            and ctrl.get_stats()["dtcs"]["uds"] == []
+        ),
+        timeout=12.0,
+        description="single-module ECM DTC clear succeeded",
+    )
+
+    # Single module clear failure (NRC 0x22 -> conditions_not_met) on E2E Virtual BCM (UDS).
+    client.select_combo({"ui_id": "dialog.dtc.session"}, text="E2E Virtual BCM (UDS)")
+    client.click({"ui_id": "dialog.dtc.clear_btn"}, async_dispatch=True)
+    client.wait_for_modal(class_name="QMessageBox")
+    client.dialog_action("button", button="Yes")
+    client.wait_for_no_modal()
+    client.wait_for_dialog(ui_id="dialog.dtc", modal=False)
+
+    def _dtc_status_lower() -> str:
+        return str(client.get_widget_info({"ui_id": "dialog.dtc.status"}).get("text", "")).lower()
+
+    _wait_until(
+        lambda: (
+            bool(client.get_widget_info({"ui_id": "dialog.dtc.clear_btn"}).get("enabled"))
+            and any(
+                tok in _dtc_status_lower() for tok in ("failed", "22", "precondition", "condition")
+            )
+        ),
+        timeout=12.0,
+        description="single-module BCM DTC clear failed with NRC 0x22",
+    )
+
+    client.dialog_action("reject", locator={"ui_id": "dialog.dtc"})
+    client.wait_for_dialog_closed(ui_id="dialog.dtc")
+
+
+def _exercise_missing_cli_agent_error_turn(session: StudioSession) -> None:
+    """Send a chat turn against a missing CLI binary to emit agent_turn_finished error."""
+    _toggle_agent_chat_dock(session, want_visible=True)
+    session.client.set_text({"ui_id": "dock.agent_chat.prompt_edit"}, "Check analytics error turn")
+    session.client.click({"ui_id": "dock.agent_chat.send_btn"})
+
+    def _error_bubble_visible() -> bool:
+        matches = session.client.query(
+            {
+                "object_name": "AgentMarkdownView",
+                "within": {"ui_id": "dock.agent_chat.feed_scroll"},
+            }
+        ).get("matches", [])
+        return any(
+            "not found" in str(m.get("text") or "").lower() for m in matches if isinstance(m, dict)
+        )
+
+    _wait_until(
+        lambda: _error_bubble_visible() and _is_chat_idle(session),
+        timeout=15.0,
+        description="agent chat error turn finished for missing CLI binary",
+    )
+
+
+def _assert_analytics_events_clean_and_normalized(
+    events: list[dict[str, Any]],
+    *,
+    forbidden_tokens: tuple[str, ...],
+) -> None:
+    app_started_list = [
+        ev.get("properties", {}) for ev in events if ev.get("event") == "app_started"
+    ]
+    assert len(app_started_list) == 1, f"Expected 1 app_started event: {events!r}"
+    loc = str(app_started_list[0].get("locale") or "")
+    assert loc, f"Missing locale in app_started: {app_started_list[0]!r}"
+    assert loc.lower() not in {"c", "posix", "utf-8", "utf8"}, f"Unnormalized locale: {loc!r}"
+    assert "." not in loc and "@" not in loc, f"Locale kept encoding/modifier: {loc!r}"
+    assert loc == "unknown" or _LOCALE_TAG_RE.fullmatch(loc) is not None, (
+        f"Unexpected locale format: {loc!r}"
+    )
+    if sys.platform in {"darwin", "win32"}:
+        assert loc != "unknown", f"Expected resolved OS locale on {sys.platform}, got 'unknown'"
+
+    for ev in events:
+        props = ev.get("properties")
+        assert isinstance(props, dict), f"Event missing properties dict: {ev!r}"
+        assert props.get("$geoip_disable") is True, f"GeoIP not disabled: {ev!r}"
+        if "error_kind" in props:
+            ek = props["error_kind"]
+            assert isinstance(ek, str) and _ERROR_KIND_RE.fullmatch(ek) is not None, (
+                f"Invalid non-closed error_kind={ek!r} in {ev.get('event')!r}"
+            )
+        serialized = json.dumps(ev, ensure_ascii=False)
+        for token in forbidden_tokens:
+            assert token not in serialized, f"Leaked {token!r} in {ev.get('event')!r}"
+
+
+def test_analytics_accuracy_rom_edit_flush_export_mcp_dtc_plugin_agent_and_locale(
+    studio_launcher: Callable[..., StudioSession],
+    tmp_path: Path,
+) -> None:
+    """Verify live out-of-process PostHog accuracy across ROM, MCP, plugins, DTC, agent, locale."""
+    rom_path = tmp_path / "analytics_synth.bin"
+    export_copy_path = tmp_path / "analytics_export_copy.bin"
+    rom_path.write_bytes(build_synthetic_rom_image())
+
+    plugin_zip_v1, _ = build_sample_plugin_zip(
+        tmp_path / "analytics_local_plugin_v1.zip",
+        plugin_id="e2e.sample.analytics_local",
+        name="E2E Analytics Local Plugin",
+        version="1.0.0",
+        marker_value="v1",
+    )
+    plugin_zip_v2, _ = build_sample_plugin_zip(
+        tmp_path / "analytics_local_plugin_v2.zip",
+        plugin_id="e2e.sample.analytics_local",
+        name="E2E Analytics Local Plugin",
+        version="2.0.0",
+        marker_value="v2",
+    )
+    missing_claude_bin = tmp_path / "missing_secret_claude_bin"
+
+    capture = _PostHogCaptureServer()
+    capture.start()
+    try:
+        telemetry_env = {
+            "NULZ_TELEMETRY": "1",
+            "NULZ_TELEMETRY_HOST": capture.url,
+            "NULZ_TELEMETRY_PUBLIC_API_KEY": "phc_e2e_test_key",
+        }
+        case_dir = tmp_path / "analytics_accuracy_live"
+        with VirtualEcuProcess(broadcast_hz=10.0) as ecu, ecu.control_client() as ctrl:
+            session = studio_launcher(
+                case_dir=case_dir,
+                demo=False,
+                no_auto_connect=True,
+                extra_plugin_dirs=(_ECU_PACK_DIR,),
+                extra_enabled_plugins=(_ECU_PACK_ID,),
+                unset_env=_ANALYTICS_UNSET_ENV,
+                extra_env={
+                    **telemetry_env,
+                    "NULZ_E2E_VIRTUAL_ECU_ADDR": ecu.address,
+                    "NULZ_E2E_MULTI_DIAG_TARGETS": "1",
+                    "NULZ_E2E_CLEARABLE_TCM": "1",
+                    "NULZ_E2E_CLEARABLE_BCM": "1",
+                    "NULZ_E2E_BCM_CLEAR_FAIL": "1",
+                },
+                settings_overrides={
+                    "connection": {
+                        "provider_id": "e2e-virtual-can",
+                        "interface": "virtual-can",
+                        "channel": ecu.address,
+                        "bitrate": 500_000,
+                        "listen_only": False,
+                    },
+                    "agent": {
+                        "engine": "claude",
+                        "mcp_auto_start": True,
+                        "mcp_port": 0,
+                        "cli_tool_policy": "allow_all",
+                        "desktop_notifications": False,
+                        "cli_paths": {"claude": str(missing_claude_bin)},
+                    },
+                },
+            )
+            client = session.client
+            mcp = session.mcp_http()
+            mcp.initialize()
+            try:
+                # 1. Open synthetic ROM via UI and mount Primary Fuel Map (3D table with mirror).
+                client.trigger_action(ui_id="menu.rom.open", async_dispatch=True)
+                client.wait_for_modal(class_name="QFileDialog")
+                client.dialog_action("set_file", file_path=rom_path, accept=True)
+                client.wait_for_no_modal()
+                client.wait_for_state(
+                    lambda s: any(
+                        f"Loaded ROM {SYNTH_ROM_ID}" in str(t.get("text", ""))
+                        for t in s.get("toasts", ())
+                    ),
+                    description=f"toast confirming {SYNTH_ROM_ID} loaded",
+                )
+                client.select_list_item(
+                    {"ui_id": "dock.rom_tree.tree"},
+                    text_contains="Primary Fuel Map",
+                    double_click=True,
+                    expand=True,
+                )
+                client.wait_for({"ui_id": "rom3d.table_canvas"})
+
+                # Edit 2 primary cells (table has mirror -> cells_count must remain 2, not 4).
+                info_res = mcp.call_tool("get_rom_info")
+                info_doc = json.loads(info_res["content"][0]["text"])
+                rev0 = int(info_doc["revision"])
+                edit_res = mcp.call_tool(
+                    "edit_rom_cells",
+                    {
+                        "table_id": "fuel_main",
+                        "op": "set_cells",
+                        "expected_revision": rev0,
+                        "rationale": "E2E analytics edit",
+                        "updates": [
+                            {"row": 0, "col": 0, "value": 13.5},
+                            {"row": 0, "col": 1, "value": 13.2},
+                        ],
+                    },
+                )
+                assert not edit_res.get("isError")
+
+                # Change display scaling (AFR -> Raw -> AFR); must NOT emit rom_table_edited.
+                unit_btn = {"object_name": "RomUnitBtn"}
+                assert str(client.get_widget_info(unit_btn).get("text", "")) == "AFR"
+                client.click(unit_btn, async_dispatch=True)
+                client.wait_for_state(lambda s: s.get("active_popup") is not None)
+                client.trigger_action(text="Raw (unscaled)")
+                _wait_until(
+                    lambda: str(client.get_widget_info(unit_btn).get("text", "")).lower() == "raw",
+                    description="ROM display scaling switched to Raw",
+                )
+                client.click(unit_btn, async_dispatch=True)
+                client.wait_for_state(lambda s: s.get("active_popup") is not None)
+                client.trigger_action(text="AFR")
+                _wait_until(
+                    lambda: str(client.get_widget_info(unit_btn).get("text", "")) == "AFR",
+                    description="ROM display scaling restored to AFR",
+                )
+
+                # ROM -> Export Copy (.bin)... must emit rom_saved.
+                client.trigger_action(ui_id="menu.rom.export", async_dispatch=True)
+                client.wait_for_modal(class_name="QFileDialog")
+                client.dialog_action("set_file", file_path=export_copy_path, accept=True)
+                client.wait_for_no_modal()
+                _wait_until(export_copy_path.is_file, description="Export Copy written to disk")
+
+                # 2. Live MCP checks: built-in tool, notification (no id), batch + error_kind.
+                st_ok, resp_ok = _post_raw_mcp_json(
+                    session,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 901,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "get_dashboard_state",
+                            "arguments": {"section": "connection"},
+                        },
+                    },
+                )
+                assert st_ok == HTTPStatus.OK and isinstance(resp_ok, dict)
+
+                st_notif, resp_notif = _post_raw_mcp_json(
+                    session,
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "tools/call",
+                        "params": {
+                            "name": "get_dashboard_state",
+                            "arguments": {"section": "summary"},
+                        },
+                    },
+                )
+                assert st_notif == HTTPStatus.ACCEPTED and resp_notif is None
+
+                st_batch, resp_batch = _post_raw_mcp_json(
+                    session,
+                    [
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 902,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "get_dashboard_state",
+                                "arguments": {"section": "rom"},
+                            },
+                        },
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "tools/call",
+                            "params": {
+                                "name": "get_dashboard_state",
+                                "arguments": {"section": "health"},
+                            },
+                        },
+                        {"jsonrpc": "2.0", "id": 903, "method": "ping", "params": {}},
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 904,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "read_rom_table",
+                                "arguments": {"table_id": "nonexistent_table_xyz"},
+                            },
+                        },
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 905,
+                            "method": "tools/call",
+                            "params": {"name": "e2e_unknown_tool", "arguments": {}},
+                        },
+                    ],
+                )
+                assert st_batch == HTTPStatus.OK and isinstance(resp_batch, list)
+                assert len(resp_batch) == 4
+
+                # 3. Live local plugin install + overwrite update via PluginManagerDialog.
+                _exercise_local_plugin_install_and_update(client, plugin_zip_v1, plugin_zip_v2)
+
+                # 4. Live DTC scan (all + single) and single-module clear (ok + NRC 0x22 fail).
+                _exercise_dtc_scan_and_single_clears(client, ctrl)
+
+                # 5. Live agent turn error with missing CLI binary.
+                _exercise_missing_cli_agent_error_turn(session)
+            finally:
+                _dismiss_active_modal_if_any(session)
+            assert session.stop(graceful=True, force=True) == 0
+
+        _wait_until(
+            lambda: any(ev.get("event") == "app_closed" for ev in capture.snapshot_events()),
+            timeout=10.0,
+            description="live analytics accuracy session flushed through app_closed",
+        )
+        events = capture.snapshot_events()
+
+        # ROM table edit coalescing + pre-close flush order.
+        rom_edit_indices = [
+            idx for idx, ev in enumerate(events) if ev.get("event") == "rom_table_edited"
+        ]
+        app_closed_indices = [
+            idx for idx, ev in enumerate(events) if ev.get("event") == "app_closed"
+        ]
+        assert len(app_closed_indices) == 1
+        assert len(rom_edit_indices) == 1, f"Expected 1 rom_table_edited event: {events!r}"
+        assert rom_edit_indices[0] < app_closed_indices[0], (
+            f"rom_table_edited ({rom_edit_indices[0]}) was not flushed before "
+            f"app_closed ({app_closed_indices[0]})"
+        )
+        edit_props = events[rom_edit_indices[0]].get("properties", {})
+        assert edit_props.get("widget_type") == "rom3d"
+        assert edit_props.get("op") == "cell_edit"
+        assert edit_props.get("cells_count") == 2
+
+        # Export Copy -> rom_saved.
+        rom_saved_events = [
+            ev.get("properties", {}) for ev in events if ev.get("event") == "rom_saved"
+        ]
+        assert len(rom_saved_events) == 1, f"Expected 1 rom_saved from Export Copy: {events!r}"
+        assert rom_saved_events[0].get("def_format") == "nulz-json"
+        assert rom_saved_events[0].get("checksum_recalculated") is True
+        assert rom_saved_events[0].get("tables_modified_count") == 1
+
+        # MCP built-in tracking, notification skipping, and structured error_kind.
+        mcp_events = [
+            ev.get("properties", {}) for ev in events if ev.get("event") == "mcp_tool_called"
+        ]
+        dash_state_calls = [p for p in mcp_events if p.get("tool_name") == "get_dashboard_state"]
+        assert len(dash_state_calls) == 2, (
+            f"Expected 2 get_dashboard_state events (2 notifications skipped): {mcp_events!r}"
+        )
+        assert all(p.get("outcome") == "ok" for p in dash_state_calls)
+        assert any(
+            p.get("tool_name") == "read_rom_table"
+            and p.get("outcome") == "error"
+            and p.get("error_kind") == "not_found"
+            for p in mcp_events
+        ), f"Expected read_rom_table error_kind='not_found': {mcp_events!r}"
+        assert any(
+            p.get("tool_name") == "plugin_tool"
+            and p.get("outcome") == "error"
+            and p.get("error_kind") == "unknown_tool"
+            for p in mcp_events
+        ), f"Expected unknown tool error_kind='unknown_tool': {mcp_events!r}"
+
+        # Live plugin_action: local install + local overwrite update.
+        plugin_events = [
+            ev.get("properties", {}) for ev in events if ev.get("event") == "plugin_action"
+        ]
+        assert any(
+            p.get("action") == "install"
+            and p.get("source") == "local"
+            and p.get("plugin_id") == "custom"
+            and p.get("outcome") == "ok"
+            for p in plugin_events
+        ), f"Expected local plugin install ok event: {plugin_events!r}"
+        assert any(
+            p.get("action") == "update"
+            and p.get("source") == "local"
+            and p.get("plugin_id") == "custom"
+            and p.get("outcome") == "ok"
+            for p in plugin_events
+        ), f"Expected local plugin update ok event: {plugin_events!r}"
+
+        # Live DTC scan (all + single) and single-module clear (ok + conditions_not_met).
+        dtc_scans = [
+            ev.get("properties", {}) for ev in events if ev.get("event") == "dtc_scan_completed"
+        ]
+        assert any(
+            p.get("scope") == "all"
+            and p.get("outcome") == "ok"
+            and int(p.get("dtcs_found_count", 0)) >= 4
+            for p in dtc_scans
+        ), f"Expected Scan All dtc_scan_completed ok event: {dtc_scans!r}"
+        assert any(
+            p.get("scope") == "single"
+            and p.get("outcome") == "ok"
+            and int(p.get("dtcs_found_count", 0)) >= 1
+            for p in dtc_scans
+        ), f"Expected single-module dtc_scan_completed ok event: {dtc_scans!r}"
+
+        dtc_clears = [ev.get("properties", {}) for ev in events if ev.get("event") == "dtc_cleared"]
+        assert any(p.get("scope") == "single" and p.get("outcome") == "ok" for p in dtc_clears), (
+            f"Expected single-module dtc_cleared ok event: {dtc_clears!r}"
+        )
+        assert any(
+            p.get("scope") == "single"
+            and p.get("outcome") == "failed"
+            and p.get("error_kind") == "conditions_not_met"
+            for p in dtc_clears
+        ), f"Expected single-module dtc_cleared failed conditions_not_met event: {dtc_clears!r}"
+
+        # Live agent_turn_finished on missing CLI binary error.
+        agent_sent = [
+            ev.get("properties", {}) for ev in events if ev.get("event") == "agent_turn_sent"
+        ]
+        assert any(p.get("engine") == "claude" for p in agent_sent), (
+            f"Expected agent_turn_sent for claude: {agent_sent!r}"
+        )
+        agent_finished = [
+            ev.get("properties", {}) for ev in events if ev.get("event") == "agent_turn_finished"
+        ]
+        assert any(
+            p.get("engine") == "claude"
+            and p.get("outcome") == "error"
+            and p.get("error_kind") == "binary_not_found"
+            for p in agent_finished
+        ), f"Expected agent_turn_finished error binary_not_found: {agent_finished!r}"
+
+        # Normalized locale + closed non-PII error_kind + zero PII/path leaks across ALL events.
+        forbidden = tuple(
+            dict.fromkeys(
+                [
+                    *[
+                        variant
+                        for path in (session.home_dir, case_dir, tmp_path)
+                        for raw in (str(path),)
+                        for variant in (raw, json.dumps(raw)[1:-1], path.as_posix())
+                        if variant
+                    ],
+                    "missing_secret_claude_bin",
+                    "analytics_synth.bin",
+                    "analytics_export_copy.bin",
+                    "e2e.sample.analytics_local",
+                ]
+            )
+        )
+        _assert_analytics_events_clean_and_normalized(events, forbidden_tokens=forbidden)
+    finally:
+        capture.stop()
