@@ -6,6 +6,7 @@ from typing import Any, TypeVar
 
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QAbstractScrollArea,
     QAbstractSlider,
     QAbstractSpinBox,
@@ -202,11 +203,15 @@ def widget_window_info(widget: QWidget) -> dict[str, Any]:
 
 
 def widget_button_elision_info(widget: QWidget) -> dict[str, Any]:
+    info: dict[str, Any] = {}
+    if isinstance(widget, QAbstractButton):
+        info["has_icon"] = not widget.icon().isNull()
     displayed_fn = getattr(widget, "displayed_text", None)
     elided_fn = getattr(widget, "is_elided", None)
     if callable(displayed_fn) and callable(elided_fn):
         displayed = displayed_fn()
         elided = elided_fn()
         if isinstance(displayed, str) and isinstance(elided, bool):
-            return {"displayed_text": displayed, "is_elided": elided}
-    return {}
+            info["displayed_text"] = displayed
+            info["is_elided"] = elided
+    return info

@@ -41,10 +41,20 @@ from ._builder_layouts import (
     roomy_features,
     tight_features,
 )
+from ._builder_v17_layouts import (
+    ParsedV17Options,
+    inspect_v17_image,
+    parse_v17_options,
+    plan_v17_budgets,
+)
 from .images import (
     BASE_KIND_ROOMY,
     BASE_KIND_SUPERSEDED,
     BASE_KIND_TIGHT,
+    BASE_KIND_V17,
+    BASE_KIND_V17_CALVAR,
+    BASE_KIND_V17_FALLBACK,
+    BASE_KIND_V17_SUPERSEDED,
     CAL_REGION_START,
     FEATURE_BITS,
     ROM_SIZE,
@@ -52,6 +62,12 @@ from .images import (
     ROOMY_STOCK_SHA256,
     SUPER_ROM_ID,
     TIGHT_ROM_ID,
+    V17_CALVAR_ROM_ID,
+    V17_FALLBACK_ROM_ID,
+    V17_ROM_ID,
+    V17_ROM_IDS,
+    V17_STOCK_SHA256,
+    V17_SUPER_ROM_ID,
     PatchHeader,
     apply_checksum,
     parse_patch_header,
@@ -121,7 +137,8 @@ class E2ERomBuilderProvider:
             return None
         digest = sha256_hex(data)
         rom_id = read_rom_id(data)
-        if len(data) != ROM_SIZE or rom_id not in {ROOMY_ROM_ID, TIGHT_ROM_ID, SUPER_ROM_ID}:
+        supported_ids = {ROOMY_ROM_ID, TIGHT_ROM_ID, SUPER_ROM_ID, *V17_ROM_IDS}
+        if len(data) != ROM_SIZE or rom_id not in supported_ids:
             return RomBuilderInspection(
                 provider_id=self.provider_id,
                 supported=False,
@@ -132,6 +149,19 @@ class E2ERomBuilderProvider:
                     f"ROM image {rom_id or '<unknown>'} ({len(data)} B) is not supported "
                     "by E2E Synthetic ROM Builder."
                 ),
+            )
+
+        if rom_id in V17_ROM_IDS:
+            v17_hdr = parse_patch_header(data)
+            v17_installed = (
+                frozenset(v17_hdr.enabled_features) if v17_hdr is not None else frozenset()
+            )
+            return inspect_v17_image(
+                self.provider_id,
+                data,
+                v17_installed,
+                patch_format=_PATCH_FORMAT,
+                pack_version=_PACK_VERSION,
             )
 
         if rom_id == SUPER_ROM_ID:
@@ -216,16 +246,24 @@ class E2ERomBuilderProvider:
                 )
             )
 
-        is_sup = insp.rom_id == SUPER_ROM_ID
+        is_v17 = insp.rom_id in V17_ROM_IDS
+        is_sup = insp.rom_id in {SUPER_ROM_ID, V17_SUPER_ROM_ID}
         is_roomy_layout = insp.rom_id in {ROOMY_ROM_ID, SUPER_ROM_ID}
         installed = frozenset(insp.installed_features)
         effective, auto_deps, sel_diags = expand_feature_selection(
             insp.features, request.selected_features
         )
         diagnostics.extend(sel_diags)
-        opts = parse_options(request.feature_options)
+        eff_opts: dict[str, dict[str, Any]] = {}
 
-        if is_roomy_layout:
+        if is_v17:
+            v17_opts = parse_v17_options(request.feature_options)
+            flash_budget, ram_budget, hints, write_constraints, v17_diags, eff_opts = (
+                plan_v17_budgets(insp.rom_id, effective, v17_opts)
+            )
+            diagnostics.extend(v17_diags)
+        elif is_roomy_layout:
+            opts = parse_options(request.feature_options)
             flash_budget, ram_budget, hints = plan_roomy_budgets(effective, opts)
             write_constraints = (
                 SUPERSEDED_WRITE_CONSTRAINTS
@@ -241,18 +279,21 @@ class E2ERomBuilderProvider:
         req_sup_confirm = False
         req_target_base = False
         if is_sup:
+            is_v17_sup = insp.rom_id == V17_SUPER_ROM_ID
+            expected_sha = V17_STOCK_SHA256 if is_v17_sup else ROOMY_STOCK_SHA256
+            expected_target = V17_ROM_ID if is_v17_sup else ROOMY_ROM_ID
             req_sup_confirm = not request.confirm_superseded
             if request.target_base_image is None:
                 req_target_base = True
-            elif sha256_hex(request.target_base_image) != ROOMY_STOCK_SHA256:
+            elif sha256_hex(request.target_base_image) != expected_sha:
                 req_target_base = True
                 diagnostics.append(
                     RomBuilderDiagnostic(
                         code="invalid_target_base_image",
                         severity="error",
                         message=(
-                            "Target base image SHA-256 does not match verified "
-                            "E2E_RB_ROOMY stock ROM."
+                            f"Target base image SHA-256 does not match verified "
+                            f"{expected_target} stock ROM."
                         ),
                     )
                 )
@@ -290,6 +331,7 @@ class E2ERomBuilderProvider:
             calibration_mode="discard_source" if is_sup else "clean_defaults",
             requires_superseded_confirmation=req_sup_confirm,
             requires_target_base_image=req_target_base,
+            effective_feature_options=eff_opts,
         )
 
     def _validate_build_preconditions(
@@ -301,8 +343,9 @@ class E2ERomBuilderProvider:
         if request.expected_source_sha256 and request.expected_source_sha256 != sha256_hex(data):
             raise RomBuilderSourceMismatchError("Source image SHA-256 mismatch.")
         if plan.requires_target_base_image:
+            expected_target = V17_ROM_ID if read_rom_id(data) == V17_SUPER_ROM_ID else ROOMY_ROM_ID
             raise RomBuilderTargetBaseImageError(
-                "Verified E2E_RB_ROOMY target stock base image is required."
+                f"Verified {expected_target} target stock base image is required."
             )
         if plan.requires_superseded_confirmation:
             raise RomBuilderSupersededConfirmationError(
@@ -348,7 +391,7 @@ class E2ERomBuilderProvider:
         _check_cancelled(is_cancelled)
 
         rom_id = read_rom_id(data)
-        opts = parse_options(request.feature_options)
+        is_v17 = rom_id in V17_ROM_IDS
         effective_set = frozenset(plan.effective_features)
 
         _emit_progress(
@@ -361,27 +404,63 @@ class E2ERomBuilderProvider:
                 step_total=3,
             ),
         )
-        if plan.action_kind == "rollback_to_stock":
-            out_bytes = rollback_to_stock_in_memory(data)
-            target_xmlid = rom_id
-            suggested_name = f"{target_xmlid}_stock.bin"
-            res_match = RomImageResolution(
-                match_kind="known_stock",
-                code_layout_id=(
-                    "e2e_rb_roomy_stock" if target_xmlid == ROOMY_ROM_ID else "e2e_rb_tight_stock"
-                ),
-                checksum_layout_id=CHECKSUM_LAYOUT_KEY,
-                base_xmlid=target_xmlid,
-            )
+        if is_v17:
+            v17_opts = parse_v17_options(request.feature_options)
+            if plan.action_kind == "rollback_to_stock":
+                out_bytes, target_xmlid, suggested_name, res_match = self._assemble_rollback_image(
+                    data, rom_id=rom_id
+                )
+                manifest_pool = 0
+            else:
+                resolved_pool = self._resolved_v17_pool_size(plan, v17_opts)
+                out_bytes, target_xmlid, suggested_name, res_match = self._assemble_v17_image(
+                    data,
+                    rom_id=rom_id,
+                    request=request,
+                    plan=plan,
+                    effective_set=effective_set,
+                    v17_opts=v17_opts,
+                    resolved_pool=resolved_pool,
+                )
+                manifest_pool = resolved_pool
+            manifest: dict[str, Any] = {
+                "target_rom_id": target_xmlid,
+                "action_kind": plan.action_kind,
+                "features": list(plan.effective_features),
+                "base_can_id": v17_opts.base_can_id,
+                "lt_pool_size": manifest_pool,
+                "tick_divisor": v17_opts.tx_rate_hz,
+                "scale_gain_x100": 100,
+                "enable_mspe": False,
+                "tx_rate_hz": v17_opts.tx_rate_hz,
+            }
         else:
-            out_bytes, target_xmlid, suggested_name, res_match = self._assemble_patched_image(
-                data,
-                rom_id=rom_id,
-                request=request,
-                plan=plan,
-                effective_set=effective_set,
-                opts=opts,
-            )
+            opts = parse_options(request.feature_options)
+            if plan.action_kind == "rollback_to_stock":
+                out_bytes, target_xmlid, suggested_name, res_match = self._assemble_rollback_image(
+                    data, rom_id=rom_id
+                )
+                manifest_pool = 0
+            else:
+                out_bytes, target_xmlid, suggested_name, res_match = self._assemble_patched_image(
+                    data,
+                    rom_id=rom_id,
+                    request=request,
+                    plan=plan,
+                    effective_set=effective_set,
+                    opts=opts,
+                )
+                manifest_pool = opts.lt_pool_size
+            manifest = {
+                "target_rom_id": target_xmlid,
+                "action_kind": plan.action_kind,
+                "features": list(plan.effective_features),
+                "base_can_id": opts.base_can_id,
+                "lt_pool_size": manifest_pool,
+                "tick_divisor": opts.tick_divisor,
+                "scale_gain_x100": opts.scale_gain_x100,
+                "enable_mspe": opts.enable_mspe,
+            }
 
         _check_cancelled(is_cancelled)
         _emit_progress(
@@ -406,17 +485,145 @@ class E2ERomBuilderProvider:
             flash_budget=plan.flash_budget,
             ram_budget=plan.ram_budget,
             suggested_filename=suggested_name,
-            manifest={
-                "target_rom_id": target_xmlid,
-                "action_kind": plan.action_kind,
-                "features": list(plan.effective_features),
-                "base_can_id": opts.base_can_id,
-                "lt_pool_size": opts.lt_pool_size,
-                "tick_divisor": opts.tick_divisor,
-                "scale_gain_x100": opts.scale_gain_x100,
-                "enable_mspe": opts.enable_mspe,
-            },
+            manifest=manifest,
         )
+
+    @staticmethod
+    def _layout_prefix_for(rom_id: str) -> str:
+        if rom_id == ROOMY_ROM_ID:
+            return "e2e_rb_roomy"
+        if rom_id == TIGHT_ROM_ID:
+            return "e2e_rb_tight"
+        if rom_id == V17_FALLBACK_ROM_ID:
+            return "e2e_rb_v17_fallback"
+        if rom_id == V17_CALVAR_ROM_ID:
+            return "e2e_rb_v17_calvar"
+        return "e2e_rb_v17"
+
+    @staticmethod
+    def _base_xmlid_for(rom_id: str) -> str:
+        if rom_id == SUPER_ROM_ID:
+            return ROOMY_ROM_ID
+        if rom_id in {V17_CALVAR_ROM_ID, V17_SUPER_ROM_ID}:
+            return V17_ROM_ID
+        return rom_id
+
+    def _assemble_rollback_image(
+        self,
+        data: bytes,
+        *,
+        rom_id: str,
+    ) -> tuple[bytes, str, str, RomImageResolution]:
+        out_bytes = rollback_to_stock_in_memory(data)
+        target_xmlid = rom_id
+        suggested_name = f"{target_xmlid}_stock.bin"
+        is_calvar = target_xmlid == V17_CALVAR_ROM_ID
+        stock_layout = (
+            "e2e_rb_v17_calvar" if is_calvar else self._layout_prefix_for(target_xmlid) + "_stock"
+        )
+        res_match = RomImageResolution(
+            match_kind="calibration_variant" if is_calvar else "known_stock",
+            code_layout_id=stock_layout,
+            checksum_layout_id=CHECKSUM_LAYOUT_KEY,
+            base_xmlid=self._base_xmlid_for(target_xmlid),
+        )
+        return out_bytes, target_xmlid, suggested_name, res_match
+
+    @staticmethod
+    def _resolved_v17_pool_size(plan: RomBuilderPlan, v17_opts: ParsedV17Options) -> int:
+        if "live_tuning" not in plan.effective_features:
+            return 0
+        raw_eff = plan.effective_option_value("live_tuning", "lt_pool_size")
+        if isinstance(raw_eff, int) and not isinstance(raw_eff, bool):
+            return raw_eff
+        if plan.ram_budget is not None:
+            pool_total = sum(
+                span.size
+                for span in plan.ram_budget.allocations
+                if span.feature_id == "live_tuning" and span.kind == "ram_pool"
+            )
+            if pool_total > 0:
+                return pool_total
+        return v17_opts.requested_lt_pool_size or 0
+
+    def _assemble_v17_image(  # noqa: PLR0913
+        self,
+        data: bytes,
+        *,
+        rom_id: str,
+        request: RomBuilderRequest,
+        plan: RomBuilderPlan,
+        effective_set: frozenset[str],
+        v17_opts: ParsedV17Options,
+        resolved_pool: int,
+    ) -> tuple[bytes, str, str, RomImageResolution]:
+        is_sup = rom_id == V17_SUPER_ROM_ID
+        if is_sup:
+            target_base = request.target_base_image
+            if target_base is None:
+                raise RomBuilderTargetBaseImageError("Target base image missing.")
+            buf = bytearray(data[:CAL_REGION_START] + target_base[CAL_REGION_START:])
+            target_xmlid = V17_ROM_ID
+            base_kind = BASE_KIND_V17_SUPERSEDED
+        else:
+            clean_base = (
+                rollback_to_stock_in_memory(data) if parse_patch_header(data) is not None else data
+            )
+            buf = bytearray(clean_base)
+            target_xmlid = rom_id
+            if rom_id == V17_FALLBACK_ROM_ID:
+                base_kind = BASE_KIND_V17_FALLBACK
+            elif rom_id == V17_CALVAR_ROM_ID:
+                base_kind = BASE_KIND_V17_CALVAR
+            else:
+                base_kind = BASE_KIND_V17
+
+        write_roomy_feature_bytes(
+            buf,
+            features=effective_set,
+            base_can_id=v17_opts.base_can_id,
+            lt_pool_size=resolved_pool,
+        )
+        feat_mask = 0
+        for fid in plan.effective_features:
+            feat_mask |= FEATURE_BITS.get(fid, 0)
+
+        if feat_mask != 0 or is_sup:
+            write_patch_header(
+                buf,
+                PatchHeader(
+                    base_kind=base_kind,
+                    feature_mask=feat_mask,
+                    in_cal_flag=False,
+                    superseded_flag=is_sup,
+                    enable_mspe=False,
+                    tick_divisor=v17_opts.tx_rate_hz,
+                    base_can_id=v17_opts.base_can_id,
+                    lt_pool_size=resolved_pool,
+                    scale_gain_x100=100,
+                ),
+            )
+
+        out_bytes = apply_checksum(buf)
+        prefix = self._layout_prefix_for(target_xmlid)
+        base_xmlid = self._base_xmlid_for(target_xmlid)
+        if feat_mask != 0:
+            res = RomImageResolution(
+                match_kind="patched",
+                code_layout_id=f"{prefix}_patched",
+                checksum_layout_id=CHECKSUM_LAYOUT_KEY,
+                base_xmlid=base_xmlid,
+            )
+            suggested = f"{target_xmlid}_custom.bin"
+        else:
+            res = RomImageResolution(
+                match_kind="known_stock",
+                code_layout_id=f"{prefix}_stock",
+                checksum_layout_id=CHECKSUM_LAYOUT_KEY,
+                base_xmlid=base_xmlid,
+            )
+            suggested = f"{target_xmlid}_upgrade.bin"
+        return out_bytes, target_xmlid, suggested, res
 
     def _assemble_patched_image(  # noqa: PLR0913
         self,

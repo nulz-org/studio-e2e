@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import subprocess
+import textwrap
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from PIL import Image
 
+from harness.app_launcher import REPO_ROOT
 from suites.test_recording_replay_and_formats import (
     _dismiss_active_modal_if_any,
     _wait_for_section,
@@ -1037,3 +1041,210 @@ def test_widget_editor_validation_and_all_types_deep(
         assert "note-img://" in str(ws_widgets[note_id]["options"]["markdown"])
     finally:
         _dismiss_active_modal_if_any(session)
+
+
+def _run_studio_python_json(
+    studio_dir: Path,
+    studio_python: Path,
+    script: str,
+    *,
+    timeout_s: float = 60.0,
+) -> dict[str, Any]:
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("NULZ_")}
+    existing_py = env.get("PYTHONPATH", "")
+    parts = [p for p in existing_py.split(os.pathsep) if p] if existing_py else []
+    sdk_src = studio_dir / "packages" / "nulz-studio-sdk" / "src"
+    prefixes = [str(sdk_src)] if sdk_src.is_dir() else []
+    prefixes.extend([str(studio_dir), str(REPO_ROOT)])
+    env["PYTHONPATH"] = os.pathsep.join([*prefixes, *parts])
+    proc = subprocess.run(
+        [str(studio_python), "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"studio_python subprocess failed (rc={proc.returncode}):\n"
+        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    assert lines, f"Expected JSON output from studio_python; stderr:\n{proc.stderr}"
+    parsed = json.loads(lines[-1])
+    assert isinstance(parsed, dict)
+    return parsed
+
+
+def test_unconfigured_adapter_onboarding_ux_and_platform_defaults(
+    studio_launcher: Callable[..., StudioSession],
+    studio_dir: Path,
+    studio_python: Path,
+    studio_bin: Path | None,
+) -> None:
+    """Verify unconfigured adapter UX in ProtocolFooter, Connect, ProtocolInfo, and Settings."""
+    session = studio_launcher(
+        demo=False,
+        no_auto_connect=True,
+        extra_args=("--transport", ""),
+        settings_overrides={
+            "show_fps_overlay": False,
+            "connection": {
+                "provider_id": "",
+                "channel": "",
+            },
+        },
+    )
+    client = session.client
+    mcp = session.mcp_http()
+    mcp.initialize()
+
+    def _assert_unconfigured_persisted_and_live(*, expect_footer_visible: bool = True) -> None:
+        persisted = _read_settings_json(session.settings_path)
+        saved_conn = persisted.get("connection", {})
+        assert saved_conn.get("provider_id", "") == "", saved_conn
+        assert saved_conn.get("channel", "") == "", saved_conn
+        conn_state = _parse_mcp_json(
+            mcp.call_tool("get_dashboard_state", {"section": "connection"})
+        ).get("connection", {})
+        assert not str(conn_state.get("transport_provider") or "").strip(), conn_state
+        assert conn_state.get("channel") is None, conn_state
+        if expect_footer_visible:
+            adapter_info = client.get_widget_info({"ui_id": "status.adapter"})
+            assert adapter_info.get("visible") is True, adapter_info
+            assert "No adapter" in str(adapter_info.get("text", "")), adapter_info
+
+    try:
+        # 1. Disconnected with unconfigured adapter: status.adapter shows "No adapter"
+        #    and shell.btn.connect tooltip mentions "No adapter configured".
+        _wait_until(
+            lambda: bool(client.get_widget_info({"ui_id": "status.adapter"}).get("visible")),
+            timeout=10.0,
+            description="status.adapter visible when disconnected without adapter",
+        )
+        _assert_unconfigured_persisted_and_live()
+        connect_tip = str(client.get_widget_info({"ui_id": "shell.btn.connect"}).get("tooltip", ""))
+        assert "No adapter configured" in connect_tip, connect_tip
+
+        # 2. Clicking status.adapter opens SettingsDialog directly on Connection section.
+        client.click({"ui_id": "status.adapter"})
+        client.wait_for_dialog(ui_id="dialog.settings", modal=False)
+        client.wait_for({"ui_id": "dialog.settings.provider", "visible_only": True})
+        assert client.get_widget_info({"ui_id": "dialog.settings.provider"}).get("visible") is True
+        client.click({"ui_id": "dialog.settings.cancel_btn"})
+        client.wait_for_dialog_closed(ui_id="dialog.settings")
+
+        # 3. Clicking shell.btn.connect shows setup toast and opens Settings -> Connection.
+        client.click({"ui_id": "shell.btn.connect"})
+        _wait_for_toast(client, "No vehicle adapter configured")
+        client.wait_for_dialog(ui_id="dialog.settings", modal=False)
+        client.wait_for({"ui_id": "dialog.settings.provider", "visible_only": True})
+        assert client.get_widget_info({"ui_id": "dialog.settings.provider"}).get("visible") is True
+        client.click({"ui_id": "dialog.settings.cancel_btn"})
+        client.wait_for_dialog_closed(ui_id="dialog.settings")
+
+        # 4. ProtocolInfoDialog table reports "Not configured" for Transport adapter.
+        client.click({"ui_id": "status.meta"}, async_dispatch=True)
+        client.wait_for_modal(ui_id="dialog.protocol_info")
+        client.wait_for({"ui_id": "dialog.protocol_info.table"})
+        row_count = int(client.get_widget_info({"ui_id": "dialog.protocol_info.table"})["count"])
+        proto_rows = {
+            _table_cell_text(client, "dialog.protocol_info.table", row, 0): _table_cell_text(
+                client, "dialog.protocol_info.table", row, 1
+            )
+            for row in range(row_count)
+        }
+        assert proto_rows.get("Transport adapter") == "Not configured", proto_rows
+        client.dialog_action("reject")
+        client.wait_for_no_modal()
+
+        # 5. Saving unrelated settings (Appearance) preserves unconfigured ("", "") adapter.
+        client.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
+        client.wait_for_dialog(ui_id="dialog.settings", modal=False)
+        client.select_list_item({"ui_id": "dialog.settings.nav"}, text="Appearance")
+        client.click({"ui_id": "dialog.settings.fps_check"})
+        client.click({"ui_id": "dialog.settings.apply_btn"})
+        client.wait_for_dialog_closed(ui_id="dialog.settings")
+        _wait_until(
+            lambda: bool(_read_settings_json(session.settings_path).get("show_fps_overlay")),
+            timeout=10.0,
+            description="Appearance show_fps_overlay persisted",
+        )
+        _assert_unconfigured_persisted_and_live()
+
+        # 6. Saving Telemetry settings (Demo on, then back to CAN) preserves ("", "") adapter.
+        client.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
+        client.wait_for_dialog(ui_id="dialog.settings", modal=False)
+        client.select_list_item({"ui_id": "dialog.settings.nav"}, text="Telemetry")
+        client.click({"ui_id": "dialog.settings.demo_check"})
+        client.click({"ui_id": "dialog.settings.apply_btn"})
+        client.wait_for_dialog_closed(ui_id="dialog.settings")
+        _wait_until(
+            lambda: (
+                _parse_mcp_json(mcp.call_tool("get_dashboard_state", {"section": "connection"}))
+                .get("connection", {})
+                .get("mode")
+                == "demo"
+            ),
+            timeout=10.0,
+            description="dashboard connection reflects Demo mode after Telemetry apply",
+        )
+        _assert_unconfigured_persisted_and_live(expect_footer_visible=False)
+
+        client.trigger_action(ui_id="menu.conn.settings", async_dispatch=True)
+        client.wait_for_dialog(ui_id="dialog.settings", modal=False)
+        client.select_list_item({"ui_id": "dialog.settings.nav"}, text="Telemetry")
+        client.click({"ui_id": "dialog.settings.source_can_radio"})
+        client.click({"ui_id": "dialog.settings.apply_btn"})
+        client.wait_for_dialog_closed(ui_id="dialog.settings")
+        _wait_until(
+            lambda: (
+                bool(
+                    client.get_widget_info({"ui_id": "status.adapter", "visible_only": False}).get(
+                        "visible"
+                    )
+                )
+                and "No adapter"
+                in str(
+                    client.get_widget_info({"ui_id": "status.adapter", "visible_only": False}).get(
+                        "text", ""
+                    )
+                )
+            ),
+            timeout=10.0,
+            description="status.adapter restored to 'No adapter' after disabling Demo",
+        )
+        _assert_unconfigured_persisted_and_live()
+    finally:
+        if session.process.poll() is None:
+            session.client.dismiss_all_dialogs()
+    session.stop(graceful=True, force=True)
+
+    # 7. Platform default transport/channel probe (source runs only).
+    if studio_bin is not None:
+        return
+    probe_script = textwrap.dedent(
+        """\
+        import json
+        from nulz.cli import default_transport_for_platform, parse_cli
+
+        win_pair = list(default_transport_for_platform("win32"))
+        linux_pair = list(default_transport_for_platform("linux"))
+        darwin_pair = list(default_transport_for_platform("darwin"))
+        win_plan = parse_cli(["--no-auto-connect", "--no-log-file"], platform="win32")
+        linux_plan = parse_cli(["--no-auto-connect", "--no-log-file"], platform="linux")
+        print(json.dumps({
+            "win32": win_pair,
+            "linux": linux_pair,
+            "darwin": darwin_pair,
+            "win_plan": [win_plan.transport, win_plan.channel],
+            "linux_plan": [linux_plan.transport, linux_plan.channel],
+        }))
+        """
+    )
+    res = _run_studio_python_json(studio_dir, studio_python, probe_script)
+    assert res["win32"] == ["", ""], res
+    assert res["linux"] == ["python-can", "PCAN_USBBUS1"], res
+    assert res["darwin"] == ["python-can", "PCAN_USBBUS1"], res
+    assert res["win_plan"] == ["", ""], res
+    assert res["linux_plan"] == ["python-can", "PCAN_USBBUS1"], res

@@ -1,11 +1,12 @@
-"""End-to-end integration tests for the real ``nulz.vq`` SDK 1.6 ROM Builder and Flasher.
+"""End-to-end integration tests for the real ``nulz.vq`` ROM Builder and Flasher.
 
-Covers ``studio-e2e#52``, ``vq#437``, ``vq#438``, ``vq#428``, and ``vq#429``:
+Covers ``studio-e2e#52``, ``vq#437``, ``vq#438``, ``vq#428``, ``vq#429``, and ``vq#453``:
 - Isolated API 1.6 ZIP loading, sharded patch-pack metadata (33+ layouts), SH7059
   ``coherent_snapshot_call`` / ``coherent_snapshot`` bindings (16 layouts), and
   ``hardware_verified_features`` flags.
-- ``VqRomBuilderProvider`` inspect/plan/build, ``FeatureOptionsPanel`` option contracts,
-  clean-defaults rebuild, stockless rollback-to-stock, ``superseded`` upgrade
+- ``VqRomBuilderProvider`` inspect/plan/build, ``FeatureOptionsPanel`` SDK 1.7/1.6 option
+  contracts (``lt_pool_size`` Auto int range, hex/advanced ``base_can_id``, effective plan
+  options), clean-defaults rebuild, stockless rollback-to-stock, ``superseded`` upgrade
   (``1A33C -> 1A44H``), fail-closed rejections (``6GG0C``, synthetic donor, checksum,
   Flash/RAM budget overflow and fragmentation), and ``VqLiveTuningManager`` fail-closed
   ``LTCF`` / multi-anchor ``VQBH`` resolution.
@@ -14,23 +15,44 @@ Covers ``studio-e2e#52``, ``vq#437``, ``vq#438``, ``vq#428``, and ``vq#429``:
   ``Full Write (34 82)``, and post-readback TOCTOU guards.
 - 8 SH7059 layouts (``1bu4a``, ``1ww3b``, ``1mh2a``, ``1nk6a``, ``1my2a``, ``6ga0b``,
   ``6gc0b``, ``6ge0c``) and 2 tight SH7058 layouts (``jk71b``, ``jk75c``).
-- Live ``RomBuilderDialog`` GUI flow with the real ``nulz.vq`` plugin.
+- Live ``RomBuilderDialog`` GUI flow with the real ``nulz.vq`` plugin, including
+  ``_AutoIntRangeEditor`` and collapsed Advanced ``_HexSpinBox`` workflows.
 """
 
 from __future__ import annotations
 
 import json
 import shutil
-import time
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
-from harness.app_launcher import REPO_ROOT
+from plugin_suites.vq._vq_rom_builder_helpers import (
+    _ECU_PACK_PLUGIN_DIR,
+    _HOST_HELPER_PREAMBLE,
+    _HW_VERIFIED_1ME3B,
+    _HW_VERIFIED_7MFK,
+    _REQUIRED_LAYOUT_IDS,
+    _SH7059_ALL_16_LAYOUTS,
+    _SH7059_COHERENT_CALL_BOUNDS,
+    _SH7059_COHERENT_SYM_BOUNDS,
+    _TIGHT_SH7058_LAYOUTS,
+    _VQ428_EIGHT_LAYOUTS,
+    _VQ_BUILDER_ID,
+    _VQ_PLUGIN_ID,
+    _VQBH_SLOT_SIZE,
+    _assert_hw_untested_badge_matches,
+    _browse_rom_in_builder,
+    _is_widget_visible,
+    _resolve_vq_rom_images_dir,
+    _skip_if_studio_bin,
+    _start_vq_server,
+    _stock_rom_path,
+    _wait_enabled,
+    _wait_lt_effective_ready,
+    _wait_until,
+)
 from plugin_suites.vq.test_vq_rom_diagnostics_flash_mcp import _run_studio_python_json
-from plugin_suites.vq.virtual_hitachi_ecu import VirtualHitachiVqCore
-from plugin_suites.vq.virtual_hitachi_server import VirtualHitachiServer
 from plugin_suites.vq.vq_rom_fixture import (
     CAL_END,
     CAL_START,
@@ -41,171 +63,12 @@ from plugin_suites.vq.vq_rom_fixture import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     from harness.app_launcher import StudioSession
-    from harness.bridge_client import BridgeClient
     from plugin_suites._conformance.packaging import ResolvedPluginPackage
 
 pytestmark = [pytest.mark.e2e, pytest.mark.plugin, pytest.mark.plugin_vq]
-
-_VQ_PLUGIN_ID = "nulz.vq"
-_VQ_BUILDER_ID = "nulz.vq.rom_builder"
-_ECU_PACK_PLUGIN_DIR = REPO_ROOT / "lab" / "plugins" / "nulz_e2e_ecu_pack"
-
-_SH7059_ALL_16_LAYOUTS: tuple[str, ...] = (
-    "1bu4a",
-    "1ek7a",
-    "1me3b",
-    "1mh2a",
-    "1my2a",
-    "1nd",
-    "1nk6a",
-    "1pn5a",
-    "1ww3b",
-    "3wj0c",
-    "6ga0b",
-    "6gc0b",
-    "6ge0c",
-    "6wa0b",
-    "ey00e",
-    "jl26b",
-)
-_SH7059_COHERENT_CALL_BOUNDS = (0x02B6E0, 0x034600)
-_SH7059_COHERENT_SYM_BOUNDS = (0x021218, 0x02137C)
-
-_VQ428_EIGHT_LAYOUTS: tuple[tuple[str, str, bool], ...] = (
-    ("1bu4a", "1BU4A", False),
-    ("1ww3b", "1WW3B", False),
-    ("1mh2a", "1MH2A", False),
-    ("1nk6a", "1NK6A", False),
-    ("1my2a", "1MY2A", False),
-    ("6ga0b", "6GA0B", True),
-    ("6gc0b", "6GC0B", True),
-    ("6ge0c", "6GE0C", True),
-)
-
-_REQUIRED_LAYOUT_IDS: frozenset[str] = frozenset(
-    {"7mfk", "1me3b", "jk78c", "jk71b", "jk75c", *_SH7059_ALL_16_LAYOUTS}
-)
-_HW_VERIFIED_7MFK: frozenset[str] = frozenset(
-    {"map_switching", "launch_control", "can_telemetry", "rotational_idle", "live_tuning"}
-)
-_HW_VERIFIED_1ME3B: frozenset[str] = frozenset({"map_switching", "can_telemetry", "live_tuning"})
-_TIGHT_SH7058_LAYOUTS: tuple[tuple[str, str], ...] = (("jk71b", "JK71B"), ("jk75c", "JK75C"))
-_VQBH_SLOT_SIZE = 0x180
-
-
-def _skip_if_studio_bin(studio_bin: Path | None, reason: str) -> None:
-    if studio_bin is not None:
-        pytest.skip(reason)  # ty: ignore[invalid-argument-type, too-many-positional-arguments]
-
-
-def _resolve_vq_rom_images_dir(request: pytest.FixtureRequest) -> Path:
-    raw_vq_dir = request.config.getoption("--vq-dir")
-    candidates: list[Path] = []
-    if raw_vq_dir is not None and str(raw_vq_dir).strip():
-        candidates.append(Path(str(raw_vq_dir)).expanduser().resolve() / "rom-images")
-    candidates.append((REPO_ROOT.parent / "vq" / "rom-images").resolve())
-    for cand in candidates:
-        if cand.is_dir():
-            return cand
-    reason = "Real VQ stock ROM binaries (rom-images/) unavailable; pass --vq-dir"
-    pytest.skip(reason)  # ty: ignore[invalid-argument-type, too-many-positional-arguments]
-    raise AssertionError("unreachable")
-
-
-def _stock_rom_path(rom_images_dir: Path, rom_id: str) -> Path:
-    matches = sorted(rom_images_dir.glob(f"*-{rom_id.upper()}/*.bin"))
-    assert matches, f"Missing stock ROM binary for {rom_id} under {rom_images_dir}"
-    return matches[0]
-
-
-def _wait_until(
-    predicate: Callable[[], bool],
-    *,
-    timeout: float = 20.0,
-    poll_interval: float = 0.05,
-    description: str = "condition",
-) -> None:
-    deadline = time.monotonic() + timeout
-    while True:
-        if predicate():
-            return
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f"Timed out after {timeout:.2f}s waiting for {description}")
-        time.sleep(poll_interval)
-
-
-def _is_widget_visible(client: BridgeClient, ui_id: str) -> bool:
-    res = client.query({"ui_id": ui_id, "visible_only": False}, limit=1)
-    matches = res.get("matches")
-    return bool(isinstance(matches, list) and matches and matches[0].get("visible"))
-
-
-def _start_vq_server(cal_id: str, rom_bytes: bytes) -> VirtualHitachiServer:
-    core = VirtualHitachiVqCore(cal_id=cal_id)
-    core.state.rom = bytearray(rom_bytes)
-    core.state.rpm = 0.0
-    core.state.vbat_v = 13.4
-    server = VirtualHitachiServer(host="127.0.0.1", port=0, broadcast_hz=0.0, core=core)
-    server.start()
-    return server
-
-
-_HOST_HELPER_PREAMBLE = r"""
-import importlib, json, struct, sys
-from pathlib import Path
-from nulz.plugins.builtins import create_plugin_host
-from nulz_studio_sdk import RomBuilderRequest, TransportConfig
-from nulz_studio_sdk.host_discovery import load_dir_plugin
-from nulz_studio_sdk.protocols import IsoTpRequestClient
-
-
-def _make_host(vq_dir, ecu_pack_dir=None):
-    host = create_plugin_host(
-        include_dbc=False, include_flashers=False, include_subaru=False, include_entry_points=False
-    )
-    vq_rec = load_dir_plugin(host, vq_dir, disabled=frozenset())
-    assert vq_rec.state == "loaded", f"nulz.vq failed: {vq_rec.state} {vq_rec.error}"
-    if ecu_pack_dir is not None:
-        ecu_rec = load_dir_plugin(
-            host, ecu_pack_dir, disabled=frozenset(), enabled=frozenset({"nulz.e2e.ecu_pack"})
-        )
-        assert ecu_rec.state == "loaded", f"ecu pack failed: {ecu_rec.state} {ecu_rec.error}"
-    return host
-
-
-def _req(feats=(), **kw):
-    return RomBuilderRequest(selected_features=tuple(feats), **kw)
-
-
-def _can_cfg(addr):
-    return TransportConfig(
-        provider_id="e2e-virtual-can", interface="virtual-can",
-        channel=addr, bitrate=500000, listen_only=False,
-    )
-
-
-class _DirectPduTransport:
-    def __init__(self, can_conn):
-        self._client = IsoTpRequestClient(can_conn, tx_id=0x7E0, rx_id=0x7E8)
-
-    def request(self, pdu, *, timeout_s=2.0):
-        return bytes(self._client.request(pdu, timeout_s=timeout_s))
-
-    def flush(self):
-        fn = getattr(self._client.connection, "flush", None)
-        if callable(fn):
-            fn()
-
-
-def _catch(fn, exc_cls):
-    try:
-        fn()
-    except exc_cls as exc:
-        return type(exc).__name__, str(exc)
-    return "", ""
-"""
 
 
 _ZIP_LOAD_AND_PATCH_PACK_PROBE = r"""
@@ -384,19 +247,64 @@ plan_1me3b_empty = builder.plan(me3b, _req())
 lt_opt_1me3b = next(
     o for o in insp_1me3b.feature_by_id("live_tuning").options if o.option_id == "lt_pool_size"
 )
-max_lt_1me3b = max(int(ch.value) for ch in lt_opt_1me3b.choices)
+max_lt_1me3b = int(lt_opt_1me3b.max_value)
 plan_1me3b_max_lt = builder.plan(
     me3b, _req(("live_tuning",), feature_options={"live_tuning": {"lt_pool_size": max_lt_1me3b}})
 )
 lt_opt_spec = next(
     o for o in insp_7mfk.feature_by_id("live_tuning").options if o.option_id == "lt_pool_size"
 )
-lt_choices_ok = all(
-    builder.plan(
-        jk08a, _req(("live_tuning",), feature_options={"live_tuning": {"lt_pool_size": ch.value}})
-    ).valid
-    for ch in lt_opt_spec.choices
+ct_can_opt = next(
+    o for o in insp_7mfk.feature_by_id("can_telemetry").options if o.option_id == "base_can_id"
 )
+lt_can_opt = next(
+    o for o in insp_7mfk.feature_by_id("live_tuning").options if o.option_id == "base_can_id"
+)
+
+def _ser_lt_opt(opt):
+    return {
+        "kind": str(opt.kind), "default": opt.default,
+        "min_value": opt.min_value, "max_value": opt.max_value,
+        "step": opt.step, "unit": str(opt.unit),
+        "choices": [ch.value for ch in opt.choices],
+        "has_auto_label": hasattr(opt, "auto_label"),
+        "auto_label": getattr(opt, "auto_label", None),
+    }
+
+def _ser_can_opt(opt):
+    return {
+        "kind": str(opt.kind), "default": opt.default,
+        "min_value": opt.min_value, "max_value": opt.max_value, "step": opt.step,
+        "has_sdk17": hasattr(opt, "display_format") and hasattr(opt, "advanced"),
+        "display_format": getattr(opt, "display_format", None),
+        "advanced": getattr(opt, "advanced", None),
+    }
+
+lt_auto_equiv = []
+for fopts in ({}, {"live_tuning": {"lt_pool_size": None}}, {"live_tuning": {"lt_pool_size": 0}}):
+    ap = builder.plan(jk08a, _req(("live_tuning",), feature_options=fopts))
+    lt_auto_equiv.append({
+        "valid": bool(ap.valid), "pool": int(ap.details["lt_pool_size"]),
+        "effective_options": _eff_opts(ap),
+    })
+
+lt_manual_valid = []
+for sz in (256, 2048, int(lt_opt_spec.max_value)):
+    mp = builder.plan(jk08a, _req(("live_tuning",), feature_options=_lt_o(sz)))
+    lt_manual_valid.append({
+        "size": sz, "valid": bool(mp.valid), "pool": int(mp.details["lt_pool_size"]),
+        "effective_options": _eff_opts(mp),
+    })
+
+lt_manual_invalid = []
+for bad_sz in (True, -64, 64, 192, 300, 32832):
+    breq = _req(("live_tuning",), feature_options=_lt_o(bad_sz))
+    bp = builder.plan(jk08a, breq)
+    bexc, _ = _catch(lambda r=breq: builder.build(jk08a, r), RomBuilderFeatureSelectionError)
+    lt_manual_invalid.append({
+        "val": bad_sz, "valid": bool(bp.valid),
+        "codes": [d.code for d in bp.errors], "build_exc": bexc,
+    })
 
 dual_can_ids, built_by_rom, reinsp_by_rom, rollback_exact = {}, {}, {}, {}
 for label, raw in (("JK08A", jk08a), ("1ME3B", me3b)):
@@ -451,6 +359,9 @@ insp_sup = builder.inspect(sup_src)
 plan_sup_missing = builder.plan(
     sup_src, _req(("map_switching",), calibration_mode="discard_source")
 )
+plan_sup_lt = builder.plan(
+    sup_src, _req(("live_tuning",), calibration_mode="discard_source")
+)
 missing_tb_exc, _ = _catch(
     lambda: builder.build(
         sup_src,
@@ -500,37 +411,6 @@ bad_cs_jk = bytearray(jk08a)
 bad_cs_jk[0x009000] ^= 0x55
 plan_bad_cs = builder.plan(bytes(bad_cs_jk), _req())
 bad_cs_exc, _ = _catch(lambda: builder.build(bytes(bad_cs_jk), _req()), RomBuilderChecksumError)
-
-def _erased_runs(img, win):
-    spans, cur = [], win.start
-    for ex in sorted(win.excluded_ranges, key=lambda r: (r.start, r.end)):
-        if cur < ex.start:
-            spans.append((cur, ex.start))
-        cur = max(cur, ex.end)
-    if cur < win.end:
-        spans.append((cur, win.end))
-    runs = []
-    for slo, shi in spans:
-        pos = slo
-        while (idx := img.find(b"\xff", pos, shi)) >= 0:
-            end = idx + 1
-            while end < shi and img[end] == 0xFF:
-                end += 1
-            runs.append((idx, end))
-            pos = end
-    return runs
-
-
-def _dirty_erased_bytes(buf, runs, target_bytes):
-    rem = target_bytes
-    for lo, hi in runs:
-        if rem <= 0:
-            break
-        take = min(hi - lo, rem)
-        buf[lo : lo + take] = b"\xaa" * take
-        rem -= take
-    assert rem == 0, f"insufficient erased bytes to dirty {target_bytes} B (rem={rem})"
-
 
 insp_jk78 = builder.inspect(jk78c)
 assert insp_jk78 is not None and insp_jk78.supported
@@ -667,8 +547,13 @@ print("__NULZ_VQ_E2E_JSON__:" + json.dumps({
         "1me3b_auto_lt_pool": int(built_by_rom["1ME3B"].manifest["lt_pool_size"]),
     },
     "lt_opt": {
-        "kind": str(lt_opt_spec.kind), "default": lt_opt_spec.default,
-        "choices": [ch.value for ch in lt_opt_spec.choices], "all_valid": lt_choices_ok,
+        "7mfk": _ser_lt_opt(lt_opt_spec),
+        "1me3b": _ser_lt_opt(lt_opt_1me3b),
+        "ct_base_can_id": _ser_can_opt(ct_can_opt),
+        "lt_base_can_id": _ser_can_opt(lt_can_opt),
+        "auto_equiv": lt_auto_equiv,
+        "manual_valid": lt_manual_valid,
+        "manual_invalid": lt_manual_invalid,
     },
     "dual_can_ids": dual_can_ids, "reinsp": reinsp_by_rom, "rollback": rollback_exact,
     "clean_rebuild": {
@@ -685,6 +570,8 @@ print("__NULZ_VQ_E2E_JSON__:" + json.dumps({
         "missing_preview_flash": int(plan_sup_missing.flash_budget.used_bytes),
         "missing_preview_ram": int(plan_sup_missing.ram_budget.used_bytes),
         "missing_ct_hint_fits": bool(plan_sup_missing.feature_fit_hints["can_telemetry"].fits),
+        "sup_lt_requires_tb": bool(plan_sup_lt.requires_target_base_image),
+        "sup_lt_eff_opts": _eff_opts(plan_sup_lt),
         "bad_tb_valid": bool(plan_sup_bad_tb.valid),
         "bad_tb_codes": [d.code for d in plan_sup_bad_tb.errors],
         "bad_tb_exc": bad_tb_exc, "unconfirmed_exc": unconfirmed_exc,
@@ -770,9 +657,38 @@ def test_vq_rom_builder_inspect_plan_build_options_superseded_rollback_and_rejec
     assert w443["1me3b_auto_lt_pool"] >= 16_384
 
     opt = data["lt_opt"]
-    assert opt["kind"] == "choice" and opt["default"] == 0 and len(opt["choices"]) >= 3
-    assert all(val == 0 or (isinstance(val, int) and val >= 256) for val in opt["choices"])
-    assert opt["all_valid"] is True
+    for lid, exp_default, min_max in (
+        ("7mfk", 3008, 4480),
+        ("1me3b", 16384, 25216),
+    ):
+        o = opt[lid]
+        assert o["kind"] == "int" and o["choices"] == []
+        assert o["step"] == 64 and o["unit"] == "B"
+        assert o["max_value"] >= min_max and o["max_value"] % 64 == 0
+        if o["has_auto_label"]:
+            assert o["default"] is None and o["min_value"] == 256
+            assert o["auto_label"] == f"Auto (Layout Default: {exp_default} B)"
+        else:
+            assert o["default"] == 0 and o["min_value"] == 0
+
+    for cid_key in ("ct_base_can_id", "lt_base_can_id"):
+        co = opt[cid_key]
+        assert co["kind"] == "int" and co["default"] == 0x6F0
+        assert co["min_value"] == 0x001 and co["max_value"] == 0x6F0 and co["step"] == 1
+        if co["has_sdk17"]:
+            assert co["display_format"] == "hex" and co["advanced"] is True
+
+    for row in opt["auto_equiv"]:
+        assert row["valid"] is True and row["pool"] == 3008
+        if row["effective_options"] is not None:
+            assert row["effective_options"] == {"live_tuning": {"lt_pool_size": 3008}}
+    for row in opt["manual_valid"]:
+        assert row["valid"] is True and row["pool"] == row["size"]
+        if row["effective_options"] is not None:
+            assert row["effective_options"] == {"live_tuning": {"lt_pool_size": row["size"]}}
+    for row in opt["manual_invalid"]:
+        assert row["valid"] is False and "invalid_feature_selection" in row["codes"]
+        assert row["build_exc"] == "RomBuilderFeatureSelectionError"
 
     assert data["dual_can_ids"] == {"JK08A": 0x6A0, "1ME3B": 0x6A0}
     for label in ("JK08A", "1ME3B"):
@@ -801,6 +717,9 @@ def test_vq_rom_builder_inspect_plan_build_options_superseded_rollback_and_rejec
     assert sup["missing_valid"] is False
     assert sup["missing_preview_flash"] > 0 and sup["missing_preview_ram"] > 0
     assert sup["missing_ct_hint_fits"] is True
+    assert sup["sup_lt_requires_tb"] is True
+    if sup["sup_lt_eff_opts"] is not None:
+        assert sup["sup_lt_eff_opts"] == {"live_tuning": {"lt_pool_size": 20864}}
     assert sup["missing_tb_exc"] == "RomBuilderTargetBaseImageError"
     assert sup["bad_tb_valid"] is False and "invalid_target_base_image" in sup["bad_tb_codes"]
     assert sup["bad_tb_exc"] == "RomBuilderTargetBaseImageError"
@@ -1308,32 +1227,6 @@ def test_vq_sh7059_eight_layouts_and_sh7058_tight_jk71b_jk75c(
         assert row["after_anchor_hex"] == "56514248"
 
 
-def _browse_rom_in_builder(client: BridgeClient, rom_path: Path) -> None:
-    client.click({"ui_id": "dialog.rom_builder.browse_source_btn"}, async_dispatch=True)
-    client.wait_for_modal(class_name="QFileDialog")
-    client.dialog_action("set_file", file_path=rom_path, accept=True)
-    client.wait_for_modal(ui_id="dialog.rom_builder")
-
-
-def _assert_hw_untested_badge_matches(
-    client: BridgeClient,
-    feature_id: str,
-    *,
-    expect_untested: bool,
-) -> None:
-    ui_id = f"dialog.rom_builder.feature.{feature_id}.hw_untested_badge"
-    if expect_untested:
-        badge = client.get_widget_info({"ui_id": ui_id, "visible_only": False})
-        assert badge.get("visible") is True and badge.get("text") == "HW Untested", (
-            feature_id,
-            badge,
-        )
-    else:
-        assert not _is_widget_visible(client, ui_id), (
-            f"Unexpected HW Untested badge for verified feature {feature_id}"
-        )
-
-
 def test_vq_rom_builder_live_ui_dialog_with_real_plugin(
     request: pytest.FixtureRequest,
     studio_launcher: Callable[..., StudioSession],
@@ -1421,23 +1314,67 @@ def test_vq_rom_builder_live_ui_dialog_with_real_plugin(
             )
             assert checked is True, f"Failed to select feature {fid}"
 
-        lt_pool_info = client.wait_for(
-            {"ui_id": "dialog.rom_builder.option.live_tuning.lt_pool_size"}, timeout=10.0
+        lt_pool_ui = "dialog.rom_builder.option.live_tuning.lt_pool_size"
+        lt_pool_info = client.wait_for({"ui_id": lt_pool_ui}, timeout=10.0)
+        assert lt_pool_info.get("class") == "_AutoIntRangeEditor", lt_pool_info
+        lt_auto = client.get_widget_info({"ui_id": f"{lt_pool_ui}.auto"})
+        assert lt_auto.get("class") == "QCheckBox" and lt_auto.get("checked") is True
+        assert lt_auto.get("text") == "Auto (Layout Default: 16384 B)", lt_auto
+
+        _wait_lt_effective_ready(
+            client,
+            lt_pool_ui,
+            "16,384 B (16 KiB)",
+            description="1ME3B Auto lt_pool_size plan and effective badge updated",
         )
-        assert lt_pool_info.get("class") == "QComboBox"
-        assert int(lt_pool_info.get("count") or 0) >= 3
+        assert client.get_widget_info({"ui_id": f"{lt_pool_ui}.slider"}).get("enabled") is False
+        lt_spin = client.get_widget_info({"ui_id": f"{lt_pool_ui}.spinbox"})
+        assert lt_spin.get("enabled") is False and int(lt_spin.get("value") or 0) == 16384
+        assert client.get_widget_info({"ui_id": f"{lt_pool_ui}.kib_hint"}).get("text") == "16 KiB"
+
+        # Toggle Auto off -> manual editor enabled, set 8192 B, then restore Auto.
+        client.click({"ui_id": f"{lt_pool_ui}.auto"})
+        assert client.get_widget_info({"ui_id": f"{lt_pool_ui}.auto"}).get("checked") is False
+        assert client.get_widget_info({"ui_id": f"{lt_pool_ui}.slider"}).get("enabled") is True
+        assert client.get_widget_info({"ui_id": f"{lt_pool_ui}.spinbox"}).get("enabled") is True
+        client.set_value({"ui_id": f"{lt_pool_ui}.spinbox"}, 8192)
+        _wait_lt_effective_ready(
+            client,
+            lt_pool_ui,
+            "8,192 B (8 KiB)",
+            description="1ME3B manual lt_pool_size 8192 B effective badge updated",
+        )
+        spin_val = int(client.get_widget_info({"ui_id": f"{lt_pool_ui}.spinbox"}).get("value") or 0)
+        assert spin_val == 8192
+        assert client.get_widget_info({"ui_id": f"{lt_pool_ui}.kib_hint"}).get("text") == "8 KiB"
+
+        client.click({"ui_id": f"{lt_pool_ui}.auto"})
+        assert client.get_widget_info({"ui_id": f"{lt_pool_ui}.auto"}).get("checked") is True
+        assert client.get_widget_info({"ui_id": f"{lt_pool_ui}.slider"}).get("enabled") is False
+        assert client.get_widget_info({"ui_id": f"{lt_pool_ui}.spinbox"}).get("enabled") is False
+        _wait_lt_effective_ready(
+            client,
+            lt_pool_ui,
+            "16,384 B (16 KiB)",
+            description="1ME3B Auto lt_pool_size restored and build_btn enabled",
+        )
+
+        # Collapsed Advanced section hides can_telemetry.base_can_id until toggled open.
+        assert not _is_widget_visible(client, "dialog.rom_builder.option.can_telemetry.base_can_id")
+        adv_toggle = client.wait_for(
+            {"ui_id": "dialog.rom_builder.options.can_telemetry.advanced_toggle"}, timeout=10.0
+        )
+        assert adv_toggle.get("visible") is True and adv_toggle.get("checked") is False
+        adv_badge = client.wait_for(
+            {"ui_id": "dialog.rom_builder.options.can_telemetry.advanced_badge"}, timeout=10.0
+        )
+        assert adv_badge.get("visible") is True and adv_badge.get("text") == "Default"
+        client.click({"ui_id": "dialog.rom_builder.options.can_telemetry.advanced_toggle"})
         can_id_info = client.wait_for(
             {"ui_id": "dialog.rom_builder.option.can_telemetry.base_can_id"}, timeout=10.0
         )
+        assert can_id_info.get("class") == "_HexSpinBox", can_id_info
         assert int(can_id_info.get("value") or 0) == 0x6F0
-
-        _wait_until(
-            lambda: bool(
-                client.get_widget_info({"ui_id": "dialog.rom_builder.build_btn"}).get("enabled")
-            ),
-            timeout=20.0,
-            description="1ME3B plan valid and build_btn enabled",
-        )
         client.click({"ui_id": "dialog.rom_builder.build_btn"})
         _wait_until(
             lambda: (
@@ -1463,21 +1400,15 @@ def test_vq_rom_builder_live_ui_dialog_with_real_plugin(
         client.trigger_action(ui_id="menu.rom.builder", async_dispatch=True)
         client.wait_for_modal(ui_id="dialog.rom_builder")
         _browse_rom_in_builder(client, rom_jk78c)
-        _wait_until(
-            lambda: bool(
-                client.get_widget_info({"ui_id": "dialog.rom_builder.next_btn"}).get("enabled")
-            ),
-            timeout=20.0,
-            description="JK78C inspection completed",
+        _wait_enabled(
+            client, "dialog.rom_builder.next_btn", description="JK78C inspection completed"
         )
         client.click({"ui_id": "dialog.rom_builder.next_btn"})
         client.wait_for({"ui_id": "dialog.rom_builder.feature.map_switching"}, timeout=15.0)
 
         verified_jk78c = hw_verified_by_layout["jk78c"]
         _assert_hw_untested_badge_matches(
-            client,
-            "map_switching",
-            expect_untested="map_switching" not in verified_jk78c,
+            client, "map_switching", expect_untested="map_switching" not in verified_jk78c
         )
 
         client.click({"ui_id": "dialog.rom_builder.feature.map_switching"})

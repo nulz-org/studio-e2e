@@ -1111,3 +1111,103 @@ def test_live_tuning_flash_only_badge_amber_and_nonblocking_toast(
             )
         finally:
             _dismiss_active_modal_if_any(session)
+
+
+def test_rom_tree_save_button_states_and_inplace_save(
+    studio_launcher: Callable[..., StudioSession],
+    tmp_path: Path,
+) -> None:
+    """Verify dock.rom_tree.save_btn disabled/clean/dirty states, tooltip, and in-place save."""
+    rom_path = tmp_path / "inplace_save_target.bin"
+    orig_bytes = build_synthetic_rom_image()
+    rom_path.write_bytes(orig_bytes)
+
+    session = studio_launcher(
+        demo=False,
+        no_auto_connect=True,
+        extra_plugin_dirs=(_ECU_PACK_DIR,),
+        extra_enabled_plugins=(_ECU_PACK_ID,),
+    )
+    client = session.client
+    mcp = session.mcp_http()
+    mcp.initialize()
+
+    try:
+        if not client.query({"ui_id": "dock.rom_tree"}, limit=1).get("matches"):
+            client.click({"ui_id": "dock.rail_tab.rom_tree"})
+            client.wait_for({"ui_id": "dock.rom_tree"})
+
+        # 1. No ROM loaded: Save button disabled, text "Save", tooltip clarifies Ctrl+S scope.
+        save_empty = client.get_widget_info({"ui_id": "dock.rom_tree.save_btn"})
+        assert save_empty.get("enabled") is False, save_empty
+        assert save_empty.get("text") == "Save", save_empty
+        assert "Ctrl+S saves Workspace Session" in str(save_empty.get("tooltip", "")), save_empty
+
+        # 2. Clean ROM loaded: enabled, text "Save", tooltip shows filename and Ctrl+S note.
+        _open_file_via_menu(
+            session,
+            "menu.rom.open",
+            rom_path,
+            toast_substring=f"Loaded ROM {SYNTH_ROM_ID}",
+        )
+        _wait_until(
+            lambda: bool(
+                client.get_widget_info({"ui_id": "dock.rom_tree.save_btn"}).get("enabled")
+            ),
+            timeout=10.0,
+            description="dock.rom_tree.save_btn enabled after loading ROM",
+        )
+        save_clean = client.get_widget_info({"ui_id": "dock.rom_tree.save_btn"})
+        assert save_clean.get("text") == "Save", save_clean
+        clean_tip = str(save_clean.get("tooltip", ""))
+        assert rom_path.name in clean_tip, clean_tip
+        assert "Ctrl+S saves Workspace Session" in clean_tip, clean_tip
+
+        # 3. Modify a cell -> Save button reflects dirty state ("Save*"), disk file unchanged.
+        rev0 = int(_parse_tool_payload(mcp.call_tool("get_rom_info"))["revision"])
+        edited_val = 13.50
+        _parse_tool_payload(
+            mcp.call_tool(
+                "edit_rom_cells",
+                {
+                    "table_id": "fuel_main",
+                    "op": "set_cells",
+                    "expected_revision": rev0,
+                    "rationale": "E2E dock.rom_tree.save_btn dirty check",
+                    "updates": [{"row": 0, "col": 0, "value": edited_val}],
+                },
+            )
+        )
+        _wait_until(
+            lambda: (
+                client.get_widget_info({"ui_id": "dock.rom_tree.save_btn"}).get("text") == "Save*"
+            ),
+            timeout=8.0,
+            description="dock.rom_tree.save_btn text updated to 'Save*'",
+        )
+        assert _parse_tool_payload(mcp.call_tool("get_rom_info")).get("is_dirty") is True
+        assert rom_path.read_bytes() == orig_bytes
+
+        # 4. Clicking dock.rom_tree.save_btn saves in-place, clears dirty state, restores "Save".
+        client.click({"ui_id": "dock.rom_tree.save_btn"})
+        _wait_for_toast(session, f"Saved verified ROM \u00b7 {rom_path.name}")
+        _wait_until(
+            lambda: (
+                client.get_widget_info({"ui_id": "dock.rom_tree.save_btn"}).get("text") == "Save"
+            ),
+            timeout=8.0,
+            description="dock.rom_tree.save_btn restored to 'Save' after in-place save",
+        )
+        assert _parse_tool_payload(mcp.call_tool("get_rom_info")).get("is_dirty") is False
+
+        saved = rom_path.read_bytes()
+        assert len(saved) == SYNTH_ROM_SIZE
+        expected_bytes = struct.pack(">H", round(edited_val * 100))
+        assert saved[FUEL_MAIN_ADDR : FUEL_MAIN_ADDR + 2] == expected_bytes
+        assert saved[FUEL_MAIN_MIRROR_ADDR : FUEL_MAIN_MIRROR_ADDR + 2] == expected_bytes
+        assert int.from_bytes(
+            saved[SYNTH_CHECKSUM_FIELD_ADDR : SYNTH_CHECKSUM_FIELD_ADDR + 2],
+            "big",
+        ) == compute_sum16_be(saved, 0x0000, SYNTH_CHECKSUM_FIELD_ADDR)
+    finally:
+        _dismiss_active_modal_if_any(session)
