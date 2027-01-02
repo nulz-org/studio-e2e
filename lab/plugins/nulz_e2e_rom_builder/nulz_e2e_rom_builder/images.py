@@ -18,15 +18,28 @@ CHECKSUM_END = ROM_SIZE
 
 ROM_ID_ADDR = 0x2004
 ROM_ID_LEN = 12
+ROM_ID_MAX_LEN = 32
 
 ROOMY_ROM_ID = "E2E_RB_ROOMY"
 TIGHT_ROM_ID = "E2E_RB_TIGHT"
 SUPER_ROM_ID = "E2E_RB_SUPER"
 UNSUPPORTED_ROM_ID = "E2E_RB_UNSUP"
 
+V17_ROM_ID = "E2E_RB_V17"
+V17_FALLBACK_ROM_ID = "E2E_RB_V17_FALLBACK"
+V17_CALVAR_ROM_ID = "E2E_RB_V17_CALVAR"
+V17_SUPER_ROM_ID = "E2E_RB_V17_SUPER"
+V17_ROM_IDS: frozenset[str] = frozenset(
+    {V17_ROM_ID, V17_FALLBACK_ROM_ID, V17_CALVAR_ROM_ID, V17_SUPER_ROM_ID}
+)
+
 SUPER_BOOT_MAGIC = b"BOOT_SUPER"
 ROOMY_BOOT_MAGIC = b"BOOT_ROOMY"
 TIGHT_BOOT_MAGIC = b"BOOT_TIGHT"
+V17_BOOT_MAGIC = b"BOOT_V17__"
+V17_FALLBACK_BOOT_MAGIC = b"BOOT_V17FB"
+V17_CALVAR_BOOT_MAGIC = b"BOOT_V17CV"
+V17_SUPER_BOOT_MAGIC = b"BOOT_V17SP"
 
 RPM_AXIS_ADDR = 0x2100
 LOAD_AXIS_ADDR = 0x2110
@@ -68,6 +81,10 @@ HEADER_SIZE = _HEADER_STRUCT.size
 BASE_KIND_ROOMY = 1
 BASE_KIND_TIGHT = 2
 BASE_KIND_SUPERSEDED = 3
+BASE_KIND_V17 = 4
+BASE_KIND_V17_FALLBACK = 5
+BASE_KIND_V17_CALVAR = 6
+BASE_KIND_V17_SUPERSEDED = 7
 
 FEAT_BIT_MAP_SWITCHING = 1 << 0
 FEAT_BIT_CAN_TELEMETRY = 1 << 1
@@ -75,6 +92,7 @@ FEAT_BIT_LIVE_TUNING = 1 << 2
 FEAT_BIT_LAUNCH_CONTROL = 1 << 3
 FEAT_BIT_ECO_MODE = 1 << 4
 FEAT_BIT_HEAVY_ATOMIC = 1 << 5
+FEAT_BIT_BIG_OVERFLOW = 1 << 6
 
 FEATURE_BITS: dict[str, int] = {
     "map_switching": FEAT_BIT_MAP_SWITCHING,
@@ -83,6 +101,7 @@ FEATURE_BITS: dict[str, int] = {
     "launch_control": FEAT_BIT_LAUNCH_CONTROL,
     "eco_mode": FEAT_BIT_ECO_MODE,
     "heavy_atomic": FEAT_BIT_HEAVY_ATOMIC,
+    "big_overflow_feature": FEAT_BIT_BIG_OVERFLOW,
 }
 
 FLAG_IN_CAL = 1 << 0
@@ -161,14 +180,17 @@ def apply_checksum(buf: bytearray) -> bytes:
 
 
 def read_rom_id(image: bytes | bytearray) -> str:
-    """Read the 12-byte ASCII internal ROM identifier at ``0x2004``."""
+    """Read the ASCII internal ROM identifier at ``0x2004`` (up to ``ROM_ID_MAX_LEN`` bytes)."""
     if len(image) < ROM_ID_ADDR + ROM_ID_LEN:
         return ""
-    raw = bytes(image[ROM_ID_ADDR : ROM_ID_ADDR + ROM_ID_LEN])
-    try:
-        return raw.decode("ascii").rstrip("\x00\xff ")
-    except UnicodeDecodeError:
-        return ""
+    end_limit = min(len(image), ROM_ID_ADDR + ROM_ID_MAX_LEN)
+    chars = bytearray()
+    for byte in image[ROM_ID_ADDR:end_limit]:
+        if 0x20 <= byte <= 0x7E:
+            chars.append(byte)
+        else:
+            break
+    return bytes(chars).decode("ascii").rstrip(" ")
 
 
 def parse_patch_header(image: bytes | bytearray) -> PatchHeader | None:
@@ -221,9 +243,9 @@ def is_superseded_image(image: bytes | bytearray) -> bool:
     """Return True if ``image`` is an un-upgraded superseded ROM or superseded splice."""
     if len(image) != ROM_SIZE:
         return False
-    if read_rom_id(image) == SUPER_ROM_ID:
+    if read_rom_id(image) in {SUPER_ROM_ID, V17_SUPER_ROM_ID}:
         return True
-    if bytes(image[: len(SUPER_BOOT_MAGIC)]) == SUPER_BOOT_MAGIC:
+    if bytes(image[: len(SUPER_BOOT_MAGIC)]) in {SUPER_BOOT_MAGIC, V17_SUPER_BOOT_MAGIC}:
         return True
     header = parse_patch_header(image)
     return header is not None and header.superseded_flag
@@ -239,9 +261,11 @@ def is_cal_window_occupied(image: bytes | bytearray) -> bool:
 
 def _populate_common_tables(buf: bytearray, *, rom_id: str, rev_limit: int) -> None:
     encoded = rom_id.encode("ascii")
-    if len(encoded) != ROM_ID_LEN:
-        raise ValueError(f"synthetic ROM ID must be {ROM_ID_LEN} ASCII bytes, got {rom_id!r}")
-    buf[ROM_ID_ADDR : ROM_ID_ADDR + ROM_ID_LEN] = encoded
+    if not (1 <= len(encoded) <= ROM_ID_MAX_LEN):
+        raise ValueError(
+            f"synthetic ROM ID must be 1..{ROM_ID_MAX_LEN} ASCII bytes, got {rom_id!r}"
+        )
+    buf[ROM_ID_ADDR : ROM_ID_ADDR + len(encoded)] = encoded
     struct.pack_into(">4H", buf, RPM_AXIS_ADDR, 1000, 2500, 4500, 6500)
     struct.pack_into(">4H", buf, LOAD_AXIS_ADDR, 20, 45, 70, 95)
     struct.pack_into(">16H", buf, FUEL_TARGET_ADDR, *_DEFAULT_FUEL_CELLS)
@@ -284,6 +308,43 @@ def build_unsupported_rom() -> bytes:
     """Build deterministic 64 KiB unrecognized ROM image for fail-closed unsupported checks."""
     buf = bytearray(b"\xee" * ROM_SIZE)
     buf[ROM_ID_ADDR : ROM_ID_ADDR + ROM_ID_LEN] = UNSUPPORTED_ROM_ID.encode("ascii")
+    return apply_checksum(buf)
+
+
+def build_v17_stock_rom() -> bytes:
+    """Build deterministic 64 KiB SDK 1.7 stock ROM with full vehicle metadata & Auto options."""
+    buf = bytearray(b"\xff" * ROM_SIZE)
+    buf[0x0000:CAL_REGION_START] = b"\x41" * CAL_REGION_START
+    buf[0x0000 : len(V17_BOOT_MAGIC)] = V17_BOOT_MAGIC
+    _populate_common_tables(buf, rom_id=V17_ROM_ID, rev_limit=7000)
+    return apply_checksum(buf)
+
+
+def build_v17_fallback_rom() -> bytes:
+    """Build deterministic 64 KiB SDK 1.7 stock ROM exercising base_definition.rom_id fallback."""
+    buf = bytearray(b"\xff" * ROM_SIZE)
+    buf[0x0000:CAL_REGION_START] = b"\x42" * CAL_REGION_START
+    buf[0x0000 : len(V17_FALLBACK_BOOT_MAGIC)] = V17_FALLBACK_BOOT_MAGIC
+    _populate_common_tables(buf, rom_id=V17_FALLBACK_ROM_ID, rev_limit=6900)
+    return apply_checksum(buf)
+
+
+def build_v17_calvar_rom() -> bytes:
+    """Build deterministic 64 KiB SDK 1.7 calibration_variant ROM for family_only fallback."""
+    buf = bytearray(b"\xff" * ROM_SIZE)
+    buf[0x0000:CAL_REGION_START] = b"\x43" * CAL_REGION_START
+    buf[0x0000 : len(V17_CALVAR_BOOT_MAGIC)] = V17_CALVAR_BOOT_MAGIC
+    _populate_common_tables(buf, rom_id=V17_CALVAR_ROM_ID, rev_limit=6700)
+    return apply_checksum(buf)
+
+
+def build_v17_superseded_rom() -> bytes:
+    """Build deterministic 64 KiB SDK 1.7 superseded ROM upgrading to ``E2E_RB_V17``."""
+    buf = bytearray(b"\xff" * ROM_SIZE)
+    boot = bytearray(((idx * 41 + 0x6B) & 0xFF) for idx in range(CAL_REGION_START))
+    boot[: len(V17_SUPER_BOOT_MAGIC)] = V17_SUPER_BOOT_MAGIC
+    buf[0x0000:CAL_REGION_START] = boot
+    _populate_common_tables(buf, rom_id=V17_SUPER_ROM_ID, rev_limit=6500)
     return apply_checksum(buf)
 
 
@@ -331,12 +392,12 @@ def write_tight_feature_bytes(
 
 
 def rollback_to_stock_in_memory(image: bytes | bytearray) -> bytes:
-    """Roll back a built roomy or tight image to exact stock bytes without external stock files."""
+    """Roll back a built synthetic image to exact stock bytes without external stock files."""
     if len(image) != ROM_SIZE:
         raise ValueError(f"expected {ROM_SIZE}-byte ROM image, got {len(image)}")
     rom_id = read_rom_id(image)
     buf = bytearray(image)
-    if rom_id == ROOMY_ROM_ID:
+    if rom_id in {ROOMY_ROM_ID, V17_ROM_ID, V17_FALLBACK_ROM_ID, V17_CALVAR_ROM_ID}:
         buf[ROOMY_CODE_UPPER_START:ROOMY_CODE_UPPER_END] = b"\xff" * (
             ROOMY_CODE_UPPER_END - ROOMY_CODE_UPPER_START
         )
@@ -361,11 +422,16 @@ def rollback_to_stock_in_memory(image: bytes | bytearray) -> bytes:
 
 ROOMY_STOCK_SHA256 = sha256_hex(build_roomy_stock_rom())
 TIGHT_STOCK_SHA256 = sha256_hex(build_tight_stock_rom())
+V17_STOCK_SHA256 = sha256_hex(build_v17_stock_rom())
 
 __all__ = [
     "BASE_KIND_ROOMY",
     "BASE_KIND_SUPERSEDED",
     "BASE_KIND_TIGHT",
+    "BASE_KIND_V17",
+    "BASE_KIND_V17_CALVAR",
+    "BASE_KIND_V17_FALLBACK",
+    "BASE_KIND_V17_SUPERSEDED",
     "CAL_REGION_END",
     "CAL_REGION_START",
     "CHECKSUM_ADDR",
@@ -380,6 +446,9 @@ __all__ = [
     "FEATURE_BITS",
     "HEADER_ADDR",
     "HEADER_SIZE",
+    "ROM_ID_ADDR",
+    "ROM_ID_LEN",
+    "ROM_ID_MAX_LEN",
     "ROM_SIZE",
     "ROOMY_ALT_FUEL_ADDR",
     "ROOMY_CAN_BASE_ID_ADDR",
@@ -397,12 +466,22 @@ __all__ = [
     "TIGHT_ROM_ID",
     "TIGHT_STOCK_SHA256",
     "UNSUPPORTED_ROM_ID",
+    "V17_CALVAR_ROM_ID",
+    "V17_FALLBACK_ROM_ID",
+    "V17_ROM_ID",
+    "V17_ROM_IDS",
+    "V17_STOCK_SHA256",
+    "V17_SUPER_ROM_ID",
     "PatchHeader",
     "apply_checksum",
     "build_roomy_stock_rom",
     "build_superseded_source_rom",
     "build_tight_stock_rom",
     "build_unsupported_rom",
+    "build_v17_calvar_rom",
+    "build_v17_fallback_rom",
+    "build_v17_stock_rom",
+    "build_v17_superseded_rom",
     "compute_sum16_be",
     "is_cal_window_occupied",
     "is_superseded_image",

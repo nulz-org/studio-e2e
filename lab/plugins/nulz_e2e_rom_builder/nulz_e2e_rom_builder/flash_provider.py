@@ -23,6 +23,11 @@ from .images import (
     ROOMY_ROM_ID,
     SUPER_ROM_ID,
     TIGHT_ROM_ID,
+    V17_CALVAR_ROM_ID,
+    V17_FALLBACK_ROM_ID,
+    V17_ROM_ID,
+    V17_ROM_IDS,
+    V17_SUPER_ROM_ID,
     build_roomy_stock_rom,
     is_cal_window_occupied,
     is_superseded_image,
@@ -57,7 +62,15 @@ class E2ERomBuilderFlashProvider:
 
     provider_id: str = FLASH_PROVIDER_ID
     display_name: str = "E2E Synthetic Flasher"
-    supported_ecus: tuple[str, ...] = (ROOMY_ROM_ID, TIGHT_ROM_ID, SUPER_ROM_ID)
+    supported_ecus: tuple[str, ...] = (
+        ROOMY_ROM_ID,
+        TIGHT_ROM_ID,
+        SUPER_ROM_ID,
+        V17_ROM_ID,
+        V17_FALLBACK_ROM_ID,
+        V17_CALVAR_ROM_ID,
+        V17_SUPER_ROM_ID,
+    )
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -121,10 +134,11 @@ class E2ERomBuilderFlashProvider:
 
     def _build_identity(self, mem: bytes | bytearray) -> FlashEcuIdentity:
         rom_id = read_rom_id(mem) or ROOMY_ROM_ID
+        mcu = "E2E_MCU59" if rom_id in V17_ROM_IDS else "E2E_SH"
         return FlashEcuIdentity(
             ecu_id=rom_id,
             rom_id=rom_id,
-            mcu="E2E_SH",
+            mcu=mcu,
             rom_size=len(mem),
             protocol="simulated",
             battery_voltage=13.4,
