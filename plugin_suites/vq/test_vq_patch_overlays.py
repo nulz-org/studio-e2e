@@ -378,7 +378,7 @@ def test_vq_patch_overlays_stock_vs_patched_mcp_compare_and_ui(
         lt_only_meta = info_lt["live_tuning"]
         assert lt_only_meta["supported"] is True
         assert lt_only_meta["provider_available"] is True
-        assert lt_only_meta["live_tunable_tables"] == 23
+        assert lt_only_meta["live_tunable_tables"] == 29
         assert _parse_mcp_allowed_windows(lt_only_meta) == [(0x8200, 0x20000)]
         assert "ms_limiter_shadow" not in (lt_only_meta.get("capabilities") or ())
         assert int(lt_only_meta["protocol_meta"]["config_addr"]) == _JK08A_LT_CFG_ADDR
@@ -696,7 +696,7 @@ def test_vq_patch_overlays_stock_vs_patched_mcp_compare_and_ui(
         assert info_me3b_lt["tables_count"] == me3b_stock_tables
         me3b_lt_meta = info_me3b_lt["live_tuning"]
         assert me3b_lt_meta["supported"] is True
-        assert me3b_lt_meta["live_tunable_tables"] == 150
+        assert me3b_lt_meta["live_tunable_tables"] == 165
         assert int(me3b_lt_meta["protocol_meta"]["config_addr"]) == _ME3B_LT_CFG_ADDR
         assert "ms_limiter_shadow" not in (me3b_lt_meta.get("capabilities") or ())
 
@@ -872,14 +872,16 @@ def test_vq_patch_overlays_bundled_pack_invariants(vq_plugin_dir: Path) -> None:
                     and base + size <= flash_size
                 ), (lid, sec_id, sec_meta)
             for slot in ov_lay.get("map_slots") or ():
-                sec_id = str(slot[3])
-                tbl_off = slot[4]
-                assert sec_id in sections, (lid, slot[0])
+                parts = slot.split("|") if isinstance(slot, str) else slot
+                assert len(parts) in (5, 6), (lid, slot)
+                slot_id, sec_id = str(parts[0]), str(parts[3])
+                tbl_off = int(parts[4], 16) if isinstance(slot, str) else parts[4]
+                assert sec_id in sections, (lid, slot_id)
                 assert (
                     isinstance(tbl_off, int)
                     and not isinstance(tbl_off, bool)
                     and 0 <= tbl_off < int(sections[sec_id]["size"])
-                ), (lid, slot[0], tbl_off, sections[sec_id])
+                ), (lid, slot_id, tbl_off, sections[sec_id])
             for tbl in shared_tables:
                 sec_id = str(tbl["section_id"])
                 if sec_id in sections:
@@ -981,7 +983,7 @@ def test_vq_patch_overlays_provider_axis_gating_and_truncation(
 
     assert probe["jk_lt_only_axes"] == 26
     assert probe["jk_ms_lt_axes"] == 58
-    assert probe["me3b_lt_only_axes"] == 176
+    assert probe["me3b_lt_only_axes"] == 190
     assert probe["me3b_ms_lt_axes"] == 251
 
     assert probe["trunc_match_kind"] == "known_stock"
@@ -1078,7 +1080,9 @@ for raw_tbl in shared_tables:
         break
 if expected_reloc_ok:
     for slot in ov_7mfk["map_slots"]:
-        tid, sec_id, off = str(slot[0]), str(slot[3]), int(slot[4])
+        parts = slot.split("|") if isinstance(slot, str) else slot
+        tid, sec_id = str(parts[0]), str(parts[3])
+        off = int(parts[4], 16) if isinstance(slot, str) else int(parts[4])
         if added_addrs.get(tid) != reloc_secs[sec_id][0] + off:
             expected_reloc_ok = False
             break

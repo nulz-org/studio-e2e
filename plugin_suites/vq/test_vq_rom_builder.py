@@ -263,12 +263,16 @@ layouts = dp.load_patch_pack_index()["layouts"]
 sh7059_bindings = {}
 for lid in sh7059_layouts:
     rs = dp.load_patch_pack_shard(lid)["runtime_spec"]
-    ce = rs["can_hooks"]["coherent_snapshot_call"]
-    sh7059_bindings[lid] = {
-        "call_addr": int(ce["address"]),
-        "call_stock": int(ce["stock"]),
-        "sym_addr": int(rs["can_symbols"]["coherent_snapshot"]),
-    }
+    if "can_hooks" in rs:
+        ce = rs["can_hooks"]["coherent_snapshot_call"]
+        ca, cs = int(ce["address"]), int(ce["stock"])
+        sa = int(rs["can_symbols"]["coherent_snapshot"])
+    else:
+        bs = rs["build_spec"]
+        ct_hooks = bs["static_hooks"]["can_telemetry"]
+        hp = next(s.split("|") for s in ct_hooks if s.startswith("coherent_snapshot_call|"))
+        ca, cs, sa = int(hp[1], 16), int(hp[2], 16), int(bs["base_symbols"]["CAN_MAIN_STOCK"])
+    sh7059_bindings[lid] = {"call_addr": ca, "call_stock": cs, "sym_addr": sa}
 
 hw_verified = {
     lid: list(layouts[lid].get("hardware_verified_features") or ())
@@ -372,10 +376,10 @@ rom_6gg0c, rom_1pn5a, rom_1pn5b, rom_1a44h = (
 # 1. 7mfk (JK08A) and 1me3b (1ME3B): inspect, options, precedence, build, rebuild, rollback.
 insp_7mfk, insp_1me3b = builder.inspect(jk08a), builder.inspect(me3b)
 plan_7mfk_empty = builder.plan(jk08a, _req())
-plan_7mfk_lt4k_ct = builder.plan(
-    jk08a,
-    _req(("can_telemetry", "live_tuning"), feature_options={"live_tuning": {"lt_pool_size": 4096}}),
-)
+_ct_lt_f = ("can_telemetry", "live_tuning")
+_lt_o = lambda n: {"live_tuning": {"lt_pool_size": n}}
+plan_7mfk_lt4k_ct = builder.plan(jk08a, _req(_ct_lt_f, feature_options=_lt_o(4096)))
+plan_7mfk_lt4608_ct = builder.plan(jk08a, _req(_ct_lt_f, feature_options=_lt_o(4608)))
 plan_1me3b_empty = builder.plan(me3b, _req())
 lt_opt_1me3b = next(
     o for o in insp_1me3b.feature_by_id("live_tuning").options if o.option_id == "lt_pool_size"
@@ -564,11 +568,10 @@ for lo, hi in erased_runs_jk78:
         dirty_frag[pos:fence_end] = b"\xaa" * (fence_end - pos)
         pos = fence_end + frag_step
 plan_jk78_frag = builder.plan(bytes(dirty_frag), _req())
-
+jk78_frag_ms = plan_jk78_frag.feature_fit_hints["map_switching"]
 dirty_neg = bytearray(jk78c)
 _dirty_erased_bytes(dirty_neg, erased_runs_jk78, max(1, total_avail_jk78 - used_ms_jk78 + 512))
 plan_jk78_neg = builder.plan(bytes(dirty_neg), _req())
-
 plan_ram_ovf = builder.plan(
     jk08a, _req(("live_tuning",), feature_options={"live_tuning": {"lt_pool_size": 32768}})
 )
@@ -643,33 +646,31 @@ print("__NULZ_VQ_E2E_JSON__:" + json.dumps({
     "hw_7mfk": {f.feature_id: bool(f.hardware_verified) for f in insp_7mfk.features},
     "hw_1me3b": {f.feature_id: bool(f.hardware_verified) for f in insp_1me3b.features},
     "windows_443": {
-        "7mfk_flash_w": len(insp_7mfk.flash_windows),
-        "7mfk_ram_w": len(insp_7mfk.ram_windows),
+        "7mfk_flash_w": len(insp_7mfk.flash_windows), "7mfk_ram_w": len(insp_7mfk.ram_windows),
         "7mfk_empty_flash_total": int(plan_7mfk_empty.flash_budget.total_bytes),
         "7mfk_empty_flash_gap": int(plan_7mfk_empty.flash_budget.largest_free_gap_bytes),
         "7mfk_empty_ram_total": int(plan_7mfk_empty.ram_budget.total_bytes),
         "7mfk_empty_ram_gap": int(plan_7mfk_empty.ram_budget.largest_free_gap_bytes),
         "7mfk_lt4k_ct_valid": bool(plan_7mfk_lt4k_ct.valid),
         "7mfk_lt4k_ct_ram_fits": bool(plan_7mfk_lt4k_ct.ram_budget.fits),
-        "7mfk_lt4k_ct_ram_frag": bool(plan_7mfk_lt4k_ct.ram_budget.fragmentation_blocked),
-        "7mfk_lt4k_ct_ram_used": int(plan_7mfk_lt4k_ct.ram_budget.used_bytes),
         "7mfk_lt4k_ct_ram_ovf": int(plan_7mfk_lt4k_ct.ram_budget.overflow_bytes),
-        "7mfk_lt4k_ct_codes": [d.code for d in plan_7mfk_lt4k_ct.errors],
-        "1me3b_flash_w": len(insp_1me3b.flash_windows),
-        "1me3b_ram_w": len(insp_1me3b.ram_windows),
+        "7mfk_frag_ct_valid": bool(plan_7mfk_lt4608_ct.valid),
+        "7mfk_frag_ct_ram_fits": bool(plan_7mfk_lt4608_ct.ram_budget.fits),
+        "7mfk_frag_ct_ram_frag": bool(plan_7mfk_lt4608_ct.ram_budget.fragmentation_blocked),
+        "7mfk_frag_ct_ram_used": int(plan_7mfk_lt4608_ct.ram_budget.used_bytes),
+        "7mfk_frag_ct_ram_ovf": int(plan_7mfk_lt4608_ct.ram_budget.overflow_bytes),
+        "7mfk_frag_ct_codes": [d.code for d in plan_7mfk_lt4608_ct.errors],
+        "1me3b_flash_w": len(insp_1me3b.flash_windows), "1me3b_ram_w": len(insp_1me3b.ram_windows),
         "1me3b_empty_flash_total": int(plan_1me3b_empty.flash_budget.total_bytes),
         "1me3b_empty_ram_total": int(plan_1me3b_empty.ram_budget.total_bytes),
-        "1me3b_max_lt_choice": max_lt_1me3b,
-        "1me3b_max_lt_valid": bool(plan_1me3b_max_lt.valid),
+        "1me3b_max_lt_choice": max_lt_1me3b, "1me3b_max_lt_valid": bool(plan_1me3b_max_lt.valid),
         "1me3b_auto_lt_pool": int(built_by_rom["1ME3B"].manifest["lt_pool_size"]),
     },
     "lt_opt": {
         "kind": str(lt_opt_spec.kind), "default": lt_opt_spec.default,
         "choices": [ch.value for ch in lt_opt_spec.choices], "all_valid": lt_choices_ok,
     },
-    "dual_can_ids": dual_can_ids,
-    "reinsp": reinsp_by_rom,
-    "rollback": rollback_exact,
+    "dual_can_ids": dual_can_ids, "reinsp": reinsp_by_rom, "rollback": rollback_exact,
     "clean_rebuild": {
         "preserve_plan_valid": bool(preserve_plan.valid), "preserve_build_exc": preserve_exc,
         "rebuilt_action": str(rebuilt_clean.action_kind),
@@ -680,11 +681,10 @@ print("__NULZ_VQ_E2E_JSON__:" + json.dumps({
         "requires_target_base": bool(insp_sup.requires_target_base_image),
         "source": str(insp_sup.supersession.source), "target": str(insp_sup.supersession.target),
         "splice_offset": int(insp_sup.supersession.splice_offset),
-        "missing_valid": bool(plan_sup_missing.valid),
+        "missing_valid": bool(plan_sup_missing.valid), "missing_tb_exc": missing_tb_exc,
         "missing_preview_flash": int(plan_sup_missing.flash_budget.used_bytes),
         "missing_preview_ram": int(plan_sup_missing.ram_budget.used_bytes),
         "missing_ct_hint_fits": bool(plan_sup_missing.feature_fit_hints["can_telemetry"].fits),
-        "missing_tb_exc": missing_tb_exc,
         "bad_tb_valid": bool(plan_sup_bad_tb.valid),
         "bad_tb_codes": [d.code for d in plan_sup_bad_tb.errors],
         "bad_tb_exc": bad_tb_exc, "unconfirmed_exc": unconfirmed_exc,
@@ -707,10 +707,8 @@ print("__NULZ_VQ_E2E_JSON__:" + json.dumps({
         "jk78_ovf_codes": [d.code for d in plan_jk78_ovf.errors],
         "jk78_ovf_fits": bool(plan_jk78_ovf.flash_budget.fits),
         "jk78_ovf_bytes": int(plan_jk78_ovf.flash_budget.overflow_bytes),
-        "jk78_frag_fits": bool(plan_jk78_frag.feature_fit_hints["map_switching"].fits),
-        "jk78_frag_blocked": bool(
-            plan_jk78_frag.feature_fit_hints["map_switching"].fragmentation_blocked
-        ),
+        "jk78_frag_fits": bool(jk78_frag_ms.fits),
+        "jk78_frag_blocked": bool(jk78_frag_ms.fragmentation_blocked),
         "jk78_neg_fits": bool(plan_jk78_neg.feature_fit_hints["map_switching"].fits),
         "jk78_neg_ovf": int(plan_jk78_neg.feature_fit_hints["map_switching"].overflow_flash_bytes),
         "ram_ovf_valid": bool(plan_ram_ovf.valid),
@@ -759,10 +757,12 @@ def test_vq_rom_builder_inspect_plan_build_options_superseded_rollback_and_rejec
     assert 0 < w443["7mfk_empty_flash_gap"] < w443["7mfk_empty_flash_total"]
     assert w443["7mfk_empty_ram_total"] >= 5_888
     assert 0 < w443["7mfk_empty_ram_gap"] < w443["7mfk_empty_ram_total"]
-    assert w443["7mfk_lt4k_ct_valid"] is False and w443["7mfk_lt4k_ct_ram_fits"] is False
-    assert w443["7mfk_lt4k_ct_ram_frag"] is True and w443["7mfk_lt4k_ct_ram_ovf"] == 0
-    assert w443["7mfk_lt4k_ct_ram_used"] <= w443["7mfk_empty_ram_total"]
-    assert "budget_exceeded" in w443["7mfk_lt4k_ct_codes"]
+    assert w443["7mfk_lt4k_ct_valid"] is True and w443["7mfk_lt4k_ct_ram_fits"] is True
+    assert w443["7mfk_lt4k_ct_ram_ovf"] == 0
+    assert w443["7mfk_frag_ct_valid"] is False and w443["7mfk_frag_ct_ram_fits"] is False
+    assert w443["7mfk_frag_ct_ram_frag"] is True and w443["7mfk_frag_ct_ram_ovf"] == 0
+    assert w443["7mfk_frag_ct_ram_used"] <= w443["7mfk_empty_ram_total"]
+    assert "budget_exceeded" in w443["7mfk_frag_ct_codes"]
     assert w443["1me3b_flash_w"] == 1 and w443["1me3b_ram_w"] == 1
     assert w443["1me3b_empty_flash_total"] >= 280_000
     assert w443["1me3b_empty_ram_total"] >= 25_600
