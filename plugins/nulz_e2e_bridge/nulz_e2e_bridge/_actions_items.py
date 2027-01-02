@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtWidgets import (
+    QAbstractSlider,
     QComboBox,
+    QDoubleSpinBox,
     QListWidget,
+    QSpinBox,
     QTableWidget,
     QTreeWidget,
     QTreeWidgetItem,
@@ -82,6 +86,30 @@ def handle_select_combo(win: QWidget, params: dict[str, Any]) -> dict[str, Any]:
         widget.activated.emit(idx)
         widget.textActivated.emit(widget.currentText())
     return {"index": widget.currentIndex(), "text": widget.currentText()}
+
+
+def handle_set_value(win: QWidget, params: dict[str, Any]) -> dict[str, Any]:
+    widget = resolve_widget(win, extract_locator(params))
+    raw_value = params.get("value")
+    if (
+        isinstance(raw_value, bool)
+        or not isinstance(raw_value, (int, float))
+        or not math.isfinite(float(raw_value))
+    ):
+        raise BridgeError("BAD_REQUEST", "set_value requires a finite numeric 'value'")
+    if isinstance(widget, QSpinBox):
+        widget.setValue(round(raw_value))
+        return {"value": int(widget.value())}
+    if isinstance(widget, QDoubleSpinBox):
+        widget.setValue(float(raw_value))
+        return {"value": float(widget.value())}
+    if isinstance(widget, QAbstractSlider):
+        widget.setValue(round(raw_value))
+        return {"value": int(widget.value())}
+    raise BridgeError(
+        "BAD_REQUEST",
+        f"widget {type(widget).__name__} does not support numeric set_value",
+    )
 
 
 def _iter_tree_items(tree: QTreeWidget) -> list[QTreeWidgetItem]:

@@ -6,7 +6,7 @@ name = "Nissan VQ HR / Hitachi Platform"
 github_repo = "nulz-org/vq"
 asset_prefix = "nulz-plugin-vq-"
 asset_suffix = ".zip"
-api_version = "1.5"
+api_version = "1.6"
 default_enabled = true
 requires_restart_on_toggle = false
 suite_path = "plugin_suites/vq"
@@ -30,6 +30,7 @@ expected_capabilities = [
     "rom_definition_source",
     "rom_overlay_provider",
     "rom_image_resolver",
+    "rom_builder",
     "toolbar",
     "status_pill",
     "menu",
@@ -82,4 +83,5 @@ expected_diagnostic_targets = [
 expected_mcp_extensions = ["nulz.vq.mcp"]
 expected_rom_image_resolvers = ["nulz.vq.rom_resolver"]
 expected_rom_overlay_providers = ["nulz.vq.patch_overlays"]
+expected_rom_builders = ["nulz.vq.rom_builder"]
 expected_mcp_extra_servers = ["vq_kb", "vq_consult"]

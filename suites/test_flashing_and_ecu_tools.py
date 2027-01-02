@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import struct
 import textwrap
 import time
@@ -17,10 +18,16 @@ from lab.virtual_ecu.rom_fixture import (
     REV_LIMIT_MIRROR_ADDR,
     SYNTH_CHECKSUM_FIELD_ADDR,
     SYNTH_ROM_ID,
+    SYNTH_ROM_ID_ADDR,
+    SYNTH_ROM_SIZE,
     build_synthetic_rom_image,
     compute_sum16_be,
 )
-from suites.test_coverage_gaps_deep import _run_studio_python_json
+from suites.test_coverage_gaps_deep import (
+    _ANALYTICS_UNSET_ENV,
+    _PostHogCaptureServer,
+    _run_studio_python_json,
+)
 from suites.test_recording_replay_and_formats import _parse_mcp_payload as _parse_tool_payload
 
 if TYPE_CHECKING:
@@ -1063,3 +1070,334 @@ def test_checksum_core_prefix_free_vector_retention_and_flash_audit_fallback(
     assert data["sm_audit_after"] is True
     assert data["sm_vec_recalced"] is True
     assert data["sm_prefix_untouched"] is True
+
+
+def _build_rom_with_custom_id_no_checksum(rom_id: str) -> bytes:
+    buf = bytearray(build_synthetic_rom_image())
+    id_bytes = rom_id.encode("ascii")
+    buf[SYNTH_ROM_ID_ADDR : SYNTH_ROM_ID_ADDR + 16] = b"\xff" * 16
+    buf[SYNTH_ROM_ID_ADDR : SYNTH_ROM_ID_ADDR + len(id_bytes)] = id_bytes
+    return bytes(buf)
+
+
+def _write_no_checksum_romraider_xml(xml_path: Path, rom_id: str) -> None:
+    xml_path.write_text(
+        f"""<?xml version="1.0" encoding="UTF-8"?>
+<roms>
+  <rom>
+    <romid>
+      <xmlid>{rom_id}</xmlid>
+      <internalidaddress>0x{SYNTH_ROM_ID_ADDR:04X}</internalidaddress>
+      <internalidstring>{rom_id}</internalidstring>
+      <ecuid>{rom_id}</ecuid>
+      <make>Nulz</make>
+      <model>VirtualECU</model>
+      <endian>big</endian>
+      <filesize>{SYNTH_ROM_SIZE}</filesize>
+    </romid>
+    <table name="Rev Limit" category="Limiters" type="1D" storageaddress="0x{REV_LIMIT_ADDR:04X}" storagetype="uint16" endian="big" sizex="1" sizey="1">
+      <scaling units="RPM" expression="x" to_byte="x" format="0" />
+    </table>
+  </rom>
+</roms>
+""",  # noqa: E501
+        encoding="utf-8",
+    )
+
+
+def _create_fallback_checksum_flasher_plugin(
+    plugins_root: Path,
+    *,
+    call_log_path: Path,
+    rom_id: str,
+) -> tuple[str, str]:
+    """Create an SDK-only external flasher plugin implementing fallback checksum hooks."""
+    plugin_id = "e2e.fallback_cs_flasher"
+    provider_id = "e2e.fallback_cs_flash"
+    pkg_name = "e2e_fallback_cs_flasher"
+    plugin_dir = plugins_root / pkg_name
+    pkg_dir = plugin_dir / pkg_name
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+
+    (plugin_dir / "plugin.toml").write_text(
+        "[plugin]\n"
+        f"id = {json.dumps(plugin_id)}\n"
+        'name = "E2E Fallback Checksum Flasher"\n'
+        'version = "0.1.0"\n'
+        'api_version = "1.1"\n'
+        f'entrypoint = "{pkg_name}:FallbackChecksumFlasherPlugin"\n'
+        "default_enabled = false\n"
+        'capabilities = ["flash"]\n'
+        'description = "SDK-only flasher plugin verifying fail-closed checksum audit parity."\n',
+        encoding="utf-8",
+    )
+
+    plugin_source = textwrap.dedent(
+        f"""\
+        from __future__ import annotations
+
+        from pathlib import Path
+        from typing import Any
+
+        from nulz_studio_sdk import (
+            ChecksumDomainStatus, ChecksumReport, FlashCapabilities,
+            FlashEcuIdentity, FlashResult, PluginManifest,
+        )
+
+        _CALL_LOG = Path({str(call_log_path)!r})
+
+
+        class FallbackChecksumFlashProvider:
+            provider_id = {provider_id!r}
+            display_name = "E2E Fallback Checksum Flasher"
+            ecu_family = "Synthetic"
+            supported_ecus = ({rom_id!r},)
+
+            def capabilities(self) -> FlashCapabilities:
+                return FlashCapabilities(
+                    supports_read=True, supports_write=True, supports_recovery=True,
+                    supports_verify=False, write_hardware_qualified=True,
+                    read_only_default=True, supported_transports=("simulated",),
+                    expected_rom_sizes=({SYNTH_ROM_SIZE},), block_size=0x1000,
+                    protected_prefix_bytes=0,
+                )
+
+            def identify_ecu(self, connection: Any) -> FlashEcuIdentity:
+                del connection
+                return FlashEcuIdentity(
+                    ecu_id={rom_id!r}, rom_id={rom_id!r}, mcu="SIM", rom_size={SYNTH_ROM_SIZE},
+                )
+
+            def read_rom(self, connection: Any, *, on_progress: Any = None) -> bytes:
+                del connection, on_progress
+                return b"\\x11" * {SYNTH_ROM_SIZE}
+
+            def write_rom(self, connection: Any, image: bytes, *, confirmed: bool = False, on_progress: Any = None) -> FlashResult:
+                del connection, image, confirmed, on_progress
+                return FlashResult(ok=True, detail="wrote")
+
+            def recover_ecu(self, connection: Any, image: bytes, *, confirmed: bool = False, on_progress: Any = None) -> FlashResult:
+                del connection, image, confirmed, on_progress
+                return FlashResult(ok=True, detail="recovered")
+
+            def verify_image_checksums(self, image: bytes) -> ChecksumReport:
+                del image
+                with _CALL_LOG.open("a", encoding="utf-8") as fh:
+                    fh.write("verify\\n")
+                return ChecksumReport(
+                    layout_key="e2e_fallback_sum16",
+                    domains=(ChecksumDomainStatus(
+                        key="boot_sum16", kind="sum16", field=0x0800,
+                        stored=0x1234, calculated=0x1234,
+                    ),),
+                )
+
+            def recalculate_image_checksums(self, image: bytes) -> bytes:
+                with _CALL_LOG.open("a", encoding="utf-8") as fh:
+                    fh.write("recalc\\n")
+                return bytes(image)
+
+
+        class FallbackChecksumFlasherPlugin:
+            manifest = PluginManifest(
+                plugin_id={plugin_id!r}, name="E2E Fallback Checksum Flasher",
+                version="0.1.0", api_version="1.1",
+                description="SDK-only flasher plugin verifying fail-closed checksum parity.",
+                capabilities=("flash",), default_enabled=False,
+            )
+
+            def register_core(self, ctx: Any) -> None:
+                ctx.register_flash(FallbackChecksumFlashProvider())
+        """  # noqa: E501
+    )
+    (pkg_dir / "__init__.py").write_text(plugin_source, encoding="utf-8")
+    return plugin_id, provider_id
+
+
+def _flash_dialog_label_texts(client: BridgeClient, modal_ui_id: str) -> list[str]:
+    matches = client.query(
+        {"class_name": "QLabel", "within": {"ui_id": modal_ui_id}, "visible_only": True}
+    ).get("matches", [])
+    return [str(m.get("text") or "") for m in matches if isinstance(m, dict)]
+
+
+def _assert_flash_dialog_fail_closed_no_checksum_def(
+    client: BridgeClient,
+    provider_id: str,
+) -> None:
+    client.select_combo({"ui_id": "dialog.flash.provider"}, data=provider_id)
+    _wait_until(
+        lambda: "Checksums: no definition" in _flash_dialog_label_texts(client, "dialog.flash"),
+        timeout=10.0,
+        description=f"FlashDialog badge showing 'Checksums: no definition' for {provider_id}",
+    )
+    fix_btn = client.get_widget_info(
+        {"ui_id": "dialog.flash.fix_checksums_btn", "visible_only": False}
+    )
+    assert fix_btn.get("visible") is False, f"Expected fix_checksums_btn hidden: {fix_btn!r}"
+
+    for trigger_ui_id in ("dialog.flash.write_btn", "dialog.flash.recover_btn"):
+        client.click({"ui_id": trigger_ui_id}, async_dispatch=True)
+        client.wait_for_modal(ui_id="dialog.flash_confirm")
+        confirm_btn = client.get_widget_info({"ui_id": "dialog.flash_confirm.confirm_btn"})
+        assert confirm_btn.get("enabled") is False, (
+            f"Expected confirm_btn disabled for {provider_id}/{trigger_ui_id}: {confirm_btn!r}"
+        )
+        recalc_btn = client.get_widget_info(
+            {"ui_id": "dialog.flash_confirm.recalc_btn", "visible_only": False}
+        )
+        assert recalc_btn.get("visible") is False, (
+            f"Expected recalc_btn hidden for {provider_id}/{trigger_ui_id}: {recalc_btn!r}"
+        )
+        confirm_labels = _flash_dialog_label_texts(client, "dialog.flash_confirm")
+        assert any("no definition" in txt.lower() for txt in confirm_labels), confirm_labels
+        assert any(txt.startswith("Blocked:") for txt in confirm_labels), confirm_labels
+        client.click({"ui_id": "dialog.flash_confirm.cancel_btn"})
+        client.wait_for_modal(ui_id="dialog.flash")
+
+
+def test_flash_dialog_checksum_audit_fail_closed_parity_and_preflight_telemetry(
+    studio_launcher: Callable[..., StudioSession],
+    tmp_path: Path,
+) -> None:
+    """Verify FlashDialog fail-closed checksum parity and preflight telemetry out-of-process."""
+    nocs_rom_id = "E2E_NOCS_01"
+    nocs_xml_path = tmp_path / "no_checksum_def.xml"
+    _write_no_checksum_romraider_xml(nocs_xml_path, nocs_rom_id)
+
+    nocs_rom_path = tmp_path / "no_cs.bin"
+    nocs_rom_path.write_bytes(_build_rom_with_custom_id_no_checksum(nocs_rom_id))
+
+    mod_rom_path = tmp_path / "synth_8k_mod.bin"
+    mod_rom_path.write_bytes(_build_modified_rom_image(rev_limit=7200))
+
+    fallback_plugins_dir = tmp_path / "fallback_plugins"
+    fallback_call_log = tmp_path / "fallback_checksum_calls.log"
+    fallback_plugin_id, fallback_provider_id = _create_fallback_checksum_flasher_plugin(
+        fallback_plugins_dir,
+        call_log_path=fallback_call_log,
+        rom_id=nocs_rom_id,
+    )
+
+    capture = _PostHogCaptureServer()
+    capture.start()
+    try:
+        telemetry_env = {
+            "NULZ_TELEMETRY": "1",
+            "NULZ_TELEMETRY_HOST": capture.url,
+            "NULZ_TELEMETRY_PUBLIC_API_KEY": "phc_e2e_test_key",
+        }
+        with VirtualEcuProcess(broadcast_hz=10.0) as ecu, ecu.control_client() as ctrl:
+            session = studio_launcher(
+                case_dir=tmp_path / "flash_parity_preflight_e2e",
+                demo=False,
+                no_auto_connect=True,
+                extra_plugin_dirs=(_ECU_PACK_DIR, fallback_plugins_dir),
+                extra_enabled_plugins=(_ECU_PACK_ID, fallback_plugin_id),
+                unset_env=_ANALYTICS_UNSET_ENV,
+                extra_env={**telemetry_env, "NULZ_E2E_VIRTUAL_ECU_ADDR": ecu.address},
+                settings_overrides=_virtual_can_settings(ecu.address, listen_only=False),
+            )
+            client = session.client
+            try:
+                # 1. Load custom RomRaider XML without checksum definition and open matching ROM.
+                client.trigger_action(ui_id="menu.rom.def_manager", async_dispatch=True)
+                client.wait_for_modal(ui_id="dialog.rom_defs")
+                client.click({"ui_id": "dialog.rom_defs.add_file_btn"}, async_dispatch=True)
+                client.wait_for_modal(class_name="QFileDialog")
+                client.dialog_action("set_file", file_path=nocs_xml_path, accept=True)
+                client.wait_for_modal(ui_id="dialog.rom_defs")
+                client.dialog_action("accept")
+                client.wait_for_no_modal()
+
+                client.trigger_action(ui_id="menu.rom.open", async_dispatch=True)
+                client.wait_for_modal(class_name="QFileDialog")
+                client.dialog_action("set_file", file_path=nocs_rom_path, accept=True)
+                client.wait_for_no_modal()
+                client.wait_for_state(
+                    lambda s: any(
+                        f"Loaded ROM {nocs_rom_id}" in str(t.get("text", ""))
+                        for t in s.get("toasts", ())
+                    ),
+                    timeout=12.0,
+                    description=f"toast confirming {nocs_rom_id} loaded",
+                )
+
+                # 2. Open FlashDialog: verify fail-closed parity with NO provider fallback.
+                client.trigger_action(ui_id="menu.tools.flasher", async_dispatch=True)
+                client.wait_for_modal(ui_id="dialog.flash")
+
+                _assert_flash_dialog_fail_closed_no_checksum_def(client, fallback_provider_id)
+                _assert_flash_dialog_fail_closed_no_checksum_def(client, _FLASH_PROVIDER_ID)
+                assert not fallback_call_log.exists(), (
+                    "FlashDialog unexpectedly called provider checksum fallback when "
+                    f"active_rom_definition lacked checksum support: "
+                    f"{fallback_call_log.read_text(encoding='utf-8')!r}"
+                )
+
+                # 3. Switch to valid checksummed E2E_SYNTH_8K ROM and trigger failing + passing
+                #    preflight writes to verify flash_preflight_completed telemetry end-to-end.
+                _select_target_image(client, mod_rom_path)
+                _wait_until(
+                    lambda: any(
+                        "Checksums: OK" in txt
+                        for txt in _flash_dialog_label_texts(client, "dialog.flash")
+                    ),
+                    timeout=10.0,
+                    description="FlashDialog checksum badge showing OK for valid E2E_SYNTH_8K ROM",
+                )
+
+                ctrl.set_vbat(10.2)
+                offset = len(_flash_log_text(client))
+                client.click({"ui_id": "dialog.flash.write_btn"}, async_dispatch=True)
+                _confirm_flash_modal(client)
+                _wait_for_flash_log(
+                    client,
+                    "battery_voltage",
+                    "WRITE failed",
+                    start_offset=offset,
+                )
+                assert ctrl.get_stats()["stats"]["flash_writes_committed"] == 0
+
+                ctrl.set_vbat(13.6)
+                offset = len(_flash_log_text(client))
+                client.click({"ui_id": "dialog.flash.identify_btn"})
+                _wait_for_flash_log(client, "ECU identified", SYNTH_ROM_ID, start_offset=offset)
+
+                offset = len(_flash_log_text(client))
+                client.click({"ui_id": "dialog.flash.write_btn"}, async_dispatch=True)
+                _confirm_flash_modal(client)
+                _wait_for_flash_log(client, "ECU write complete", start_offset=offset)
+                assert ctrl.get_stats()["stats"]["flash_writes_committed"] >= 1
+
+                _close_flash_dialog(client)
+            finally:
+                _dismiss_active_modal_if_any(session)
+            assert session.stop(graceful=True, force=True) == 0
+
+        _wait_until(
+            lambda: any(ev.get("event") == "app_closed" for ev in capture.snapshot_events()),
+            timeout=10.0,
+            description="flash preflight telemetry flushed through app_closed",
+        )
+        events = capture.snapshot_events()
+        pf_events = [
+            ev.get("properties", {})
+            for ev in events
+            if ev.get("event") == "flash_preflight_completed"
+        ]
+        assert len(pf_events) == 2, f"Expected 2 flash_preflight_completed events: {pf_events!r}"
+
+        fail_pf, pass_pf = pf_events[0], pf_events[1]
+        assert fail_pf.get("operation") == "write"
+        assert fail_pf.get("provider") == "custom"
+        assert fail_pf.get("passed") is False
+        assert fail_pf.get("blocker_codes") == ["battery_voltage"]
+
+        assert pass_pf.get("operation") == "write"
+        assert pass_pf.get("provider") == "custom"
+        assert pass_pf.get("passed") is True
+        assert pass_pf.get("blocker_codes") == []
+        assert not fallback_call_log.exists()
+    finally:
+        capture.stop()

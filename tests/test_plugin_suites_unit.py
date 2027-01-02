@@ -213,9 +213,9 @@ def test_plugin_manifest_loads_and_validates(tmp_path: Path) -> None:
     manifest = load_plugin_manifest()
     assert manifest.schema_version == 1 and "nulz.vq" in manifest.plugins
     entry = manifest.get("NULZ.VQ")
-    assert entry.plugin_id == "nulz.vq" and entry.api_version == "1.5"
+    assert entry.plugin_id == "nulz.vq" and entry.api_version == "1.6"
     assert entry.github_repo == "nulz-org/vq"
-    assert len(entry.expected_capabilities) == 20
+    assert len(entry.expected_capabilities) == 21
     assert set(entry.expected_capabilities) == {
         "protocol",
         "checksum",
@@ -233,6 +233,7 @@ def test_plugin_manifest_loads_and_validates(tmp_path: Path) -> None:
         "rom_definition_source",
         "rom_overlay_provider",
         "rom_image_resolver",
+        "rom_builder",
         "toolbar",
         "status_pill",
         "menu",
@@ -249,6 +250,7 @@ def test_plugin_manifest_loads_and_validates(tmp_path: Path) -> None:
     assert entry.expected_flashers == ("hitachi.can_native", "nissan.tcm.re5r05a_mpc555")
     assert entry.expected_rom_image_resolvers == ("nulz.vq.rom_resolver",)
     assert entry.expected_rom_overlay_providers == ("nulz.vq.patch_overlays",)
+    assert entry.expected_rom_builders == ("nulz.vq.rom_builder",)
     from plugin_suites.vq import VQ_EXPECTED_DIAG_TARGETS
 
     assert entry.expected_diagnostic_targets == VQ_EXPECTED_DIAG_TARGETS

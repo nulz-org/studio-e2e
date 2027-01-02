@@ -299,10 +299,26 @@ def write_golden_manifest(
     goldens_dir: Path,
     profile: VisualProfile,
     scene_digests: Mapping[str, dict[str, Any]],
+    *,
+    merge_existing: bool = False,
 ) -> Path:
     """Write a sorted JSON manifest describing the golden PNGs for one profile."""
     profile_dir = goldens_dir / profile.name
     profile_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = profile_dir / "manifest.json"
+    merged_scenes: dict[str, dict[str, Any]] = {}
+    if merge_existing and manifest_path.is_file():
+        try:
+            existing_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            existing_doc = None
+        existing_scenes = existing_doc.get("scenes") if isinstance(existing_doc, dict) else None
+        if isinstance(existing_scenes, dict):
+            merged_scenes = {
+                str(k): dict(v) for k, v in existing_scenes.items() if isinstance(v, dict)
+            }
+    for name, meta in scene_digests.items():
+        merged_scenes[str(name)] = dict(meta)
     payload = {
         "profile": {
             "name": profile.name,
@@ -313,9 +329,8 @@ def write_golden_manifest(
             "window_height": profile.window_height,
             "xvfb_geometry": profile.xvfb_geometry,
         },
-        "scenes": {name: dict(meta) for name, meta in scene_digests.items()},
+        "scenes": merged_scenes,
     }
-    manifest_path = profile_dir / "manifest.json"
     manifest_path.write_text(
         json.dumps(payload, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",

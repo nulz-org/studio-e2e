@@ -333,7 +333,7 @@ def test_vq_patch_overlays_stock_vs_patched_mcp_compare_and_ui(
         )
         assert vq_rec is not None and vq_rec.get("state") == "loaded"
         assert vq_rec.get("ui_loaded") is True
-        assert vq_rec.get("api_version") == "1.5"
+        assert vq_rec.get("api_version") == "1.6"
         assert_vq_version_at_least(vq_rec.get("version"), (1, 14, 0))
         assert _VQ_OVERLAY_PROVIDER_ID in (
             (host_info.get("registries") or {}).get("rom_overlay_providers") or ()
@@ -976,7 +976,7 @@ def test_vq_patch_overlays_provider_axis_gating_and_truncation(
         ],
         timeout=60.0,
     )
-    assert probe["api_version"] == "1.5"
+    assert probe["api_version"] == "1.6"
     assert_vq_version_at_least(probe["plugin_version"], (1, 14, 0))
 
     assert probe["jk_lt_only_axes"] == 26

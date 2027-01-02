@@ -384,6 +384,9 @@ class BridgeClient:
     def set_text(self, locator: dict[str, Any], text: str) -> dict[str, Any]:
         return self.call("set_text", {"locator": dict(locator), "text": text})
 
+    def set_value(self, locator: dict[str, Any], value: float) -> dict[str, Any]:
+        return self.call("set_value", {"locator": dict(locator), "value": value})
+
     def select_combo(
         self,
         locator: dict[str, Any],

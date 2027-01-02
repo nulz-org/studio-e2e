@@ -306,7 +306,10 @@ EXIT_CODE=0
 
 echo "=== Display phase 1: :99 (1600x1000x24) ==="
 if start_xvfb_wm ":99" "1600x1000x24"; then
-  run_pytest_visual ":99" "$E2E_DIR/suites/test_visual_regression.py" -m "not visual_hidpi" || EXIT_CODE=$?
+  run_pytest_visual ":99" \
+    "$E2E_DIR/suites/test_visual_regression.py" \
+    "$E2E_DIR/suites/test_visual_rom_builder.py" \
+    -m "not visual_hidpi" || EXIT_CODE=$?
   run_pytest_common ":99" "$E2E_DIR/suites/test_docks_and_dnd.py" -m "xvfb_xdotool" || EXIT_CODE=$?
   cleanup_x11
 else

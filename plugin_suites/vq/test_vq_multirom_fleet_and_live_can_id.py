@@ -84,11 +84,9 @@ pack = load_definition_pack(host.bundled_rom_definition_paths()[0])
 
 pp_reads = []
 full_pp_reads = []
-ov_reads = []
 rom_def_reads = []
 orig_pp = dp_mod.VqDataPack.load_patch_pack_shard
 orig_full_pp = dp_mod.VqDataPack.load_patch_pack
-orig_ov = dp_mod.VqDataPack.load_patch_overlay_shard
 orig_rd = dp_mod.VqDataPack.load_rom_def_entry
 
 def _spy_pp(self, layout_id, *, index_doc=None):
@@ -99,17 +97,12 @@ def _spy_full_pp(self):
     full_pp_reads.append("load_patch_pack")
     return orig_full_pp(self)
 
-def _spy_ov(self, filename):
-    ov_reads.append(str(filename))
-    return orig_ov(self, filename)
-
 def _spy_rd(self, xmlid):
     rom_def_reads.append(str(xmlid))
     return orig_rd(self, xmlid)
 
 dp_mod.VqDataPack.load_patch_pack_shard = _spy_pp
 dp_mod.VqDataPack.load_patch_pack = _spy_full_pp
-dp_mod.VqDataPack.load_patch_overlay_shard = _spy_ov
 dp_mod.VqDataPack.load_rom_def_entry = _spy_rd
 try:
     # Fresh overlay provider instance ensures clean shard cache for spy verification.
@@ -121,12 +114,11 @@ try:
     base_jk = pack.match_image(stock_raw)
     assert base_jk is not None and base_jk.rom_id.xmlid == "JK08A"
 
-    # Stock ROM: 0 patch-pack shard reads, 0 eager full reads, 0 legacy/rom-def reads.
+    # Stock ROM: 0 patch-pack shard reads, 0 eager full reads, 0 rom-def reads.
     r_stock = fresh_ov.resolve_overlay(stock_raw, base_jk)
     assert r_stock is not None and r_stock.match_kind == "known_stock" and r_stock.overlay is None
     out["stock_pp_reads"] = list(pp_reads)
     out["stock_full_pp_reads"] = list(full_pp_reads)
-    out["stock_ov_reads"] = list(ov_reads)
     out["stock_rom_def_reads"] = list(rom_def_reads)
 
     # Patched VQBH v2 JK08A: exactly 1 lazy shard read ["7mfk"], cached on repeat.
@@ -157,7 +149,6 @@ try:
 finally:
     dp_mod.VqDataPack.load_patch_pack_shard = orig_pp
     dp_mod.VqDataPack.load_patch_pack = orig_full_pp
-    dp_mod.VqDataPack.load_patch_overlay_shard = orig_ov
     dp_mod.VqDataPack.load_rom_def_entry = orig_rd
 
 # 3. Tamper detection: flipping a byte in 7mfk.json fails closed with shard_sha256 mismatch.
@@ -521,6 +512,7 @@ print(
 _BASE_CAN_ID_INHERITANCE_SCRIPT = r"""
 import importlib
 import json
+import struct
 import sys
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -570,6 +562,11 @@ hdr = vqbh.VqBuildHeader(
     anchor_addr=0x0E1A00,
 )
 img = bytearray(stock_raw)
+ltcf_addr = int(secs["LT_CFG"]["base"])
+img[ltcf_addr : ltcf_addr + 0x18] = b"\x00" * 0x18
+img[ltcf_addr : ltcf_addr + 4] = b"LTCF"
+struct.pack_into(">I", img, ltcf_addr + 0x0C, 0x374D464B)
+img[ltcf_addr + 0x14 : ltcf_addr + 0x18] = b"LT01"
 blob = vqbh.encode_vqbh(hdr)
 img[0x0E1A00 : 0x0E1A00 + len(blob)] = blob
 base_def, res = resolve_rom_image(bytes(img), pack, overlay_registry=host.rom_overlay_providers)
@@ -659,19 +656,20 @@ mgr_hi = lt_prov.create_manager(session, ctrl_6a0, base_can_id=0x6F0)
 bounds_hi = (mgr_hi.provider.base_can_id, mgr_hi.provider.tx_arb_id, mgr_hi.provider.rx_arb_id)
 mgr_hi.close()
 
-def _stub_session(protocol_meta):
+def _stub_session(protocol_meta, raw=stock_raw):
     return SimpleNamespace(
         definition=SimpleNamespace(
             live_tuning=SimpleNamespace(protocol_meta=protocol_meta),
             tables=(),
         ),
-        stock_bytes=bytes(img),
-        working=bytearray(img),
+        stock_bytes=bytes(raw),
+        working=bytearray(raw),
         add_transaction_listener=lambda _cb: None,
         remove_transaction_listener=lambda _cb: None,
     )
 
-# Non-int / <=0 protocol_meta["base_can_id"] falls back to default 0x6F0.
+# Non-int / <=0 protocol_meta["base_can_id"] falls back to default 0x6F0 on non-VQBH images,
+# and inherits VQBH base_can_id (0x6A0) on VQBH-stamped images (vq#437).
 fallback_results = {}
 for label, bad_pm_val in (
     ("none", None),
@@ -680,10 +678,14 @@ for label, bad_pm_val in (
     ("bool_true", True),
     ("str", "0x6A0"),
 ):
-    sess_fb = _stub_session({"base_can_id": bad_pm_val})
+    sess_fb = _stub_session({"base_can_id": bad_pm_val}, raw=stock_raw)
     m = lt_prov.create_manager(sess_fb, ctrl_6a0)
     fallback_results[label] = m.provider.base_can_id
     m.close()
+sess_vqbh_fb = _stub_session({"base_can_id": None}, raw=img)
+m_vqbh_fb = lt_prov.create_manager(sess_vqbh_fb, ctrl_6a0)
+fallback_results["vqbh_none"] = m_vqbh_fb.provider.base_can_id
+m_vqbh_fb.close()
 
 # Out-of-range base_can_id=0x6F1 -> ValueError; explicit 0/0x6F1 -> ValueError; True -> TypeError.
 def _exc_name(fn):
@@ -798,7 +800,6 @@ def test_vq_dev_version_stamping_sharded_lazy_loading_and_per_rom_checksum(
 
     assert data["stock_pp_reads"] == []
     assert data["stock_full_pp_reads"] == []
-    assert data["stock_ov_reads"] == []
     assert data["stock_rom_def_reads"] == []
     assert data["patched_pp_reads_first"] == ["7mfk"]
     assert data["patched_full_pp_reads"] == []
@@ -945,6 +946,7 @@ def test_vq_live_tuning_base_can_id_inheritance_precedence_and_bounds(
         "negative": 0x6F0,
         "bool_true": 0x6F0,
         "str": 0x6F0,
+        "vqbh_none": 0x6A0,
     }
     assert data["errors"] == {
         "pm_0x6f1": "ValueError",

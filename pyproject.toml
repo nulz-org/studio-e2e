@@ -227,6 +227,7 @@ python-version = "3.11"
 extra-paths = [
     "plugins/nulz_e2e_bridge",
     "lab/plugins/nulz_e2e_ecu_pack",
+    "lab/plugins/nulz_e2e_rom_builder",
     "lab/plugins/nulz_e2e_rom_overlay",
     "lab/plugins/nulz_e2e_services_mock",
 ]
@@ -250,6 +251,7 @@ known_first_party = [
     "lab",
     "nulz_e2e_bridge",
     "nulz_e2e_ecu_pack",
+    "nulz_e2e_rom_builder",
     "nulz_e2e_rom_overlay",
     "nulz_e2e_services_mock",
     "tests",

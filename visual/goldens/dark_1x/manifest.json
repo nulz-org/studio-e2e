@@ -51,6 +51,20 @@
       "sha256": "b62b13ceafff9ca8addaaf2d941b3988b2f9535ecbb941bde7e1933534e25a20",
       "width": 1024
     },
+    "rom_builder_roomy_budget": {
+      "dpr": 1.0,
+      "file": "rom_builder_roomy_budget.png",
+      "height": 720,
+      "sha256": "8659f2ca704dbaa5aa3c662a8d9414ee675a7cae7b315577a21258d9d3e61fb5",
+      "width": 980
+    },
+    "rom_builder_tight_fragmentation": {
+      "dpr": 1.0,
+      "file": "rom_builder_tight_fragmentation.png",
+      "height": 720,
+      "sha256": "e4d136e6642dc3ee3a8f6a6b03a43025ba6748cc88402746551531f7ca790ee5",
+      "width": 980
+    },
     "settings_dialog_appearance": {
       "dpr": 1.0,
       "file": "settings_dialog_appearance.png",
