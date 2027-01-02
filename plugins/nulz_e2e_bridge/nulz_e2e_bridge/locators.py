@@ -10,6 +10,7 @@ from PySide6.QtCore import QObject, QPoint, Qt
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QAbstractSpinBox,
     QApplication,
     QCheckBox,
     QGroupBox,
@@ -118,16 +119,21 @@ def _widget_ui_id(widget: QObject) -> str:
 def _widget_text(widget: QWidget) -> str:
     if isinstance(widget, (QAbstractButton, QLabel, QLineEdit)):
         full_text_fn = getattr(widget, "fullText", None)
-        if callable(full_text_fn):
-            raw = full_text_fn()
-            if isinstance(raw, str):
-                return raw
-        return widget.text()
+        raw = full_text_fn() if callable(full_text_fn) else None
+        return raw if isinstance(raw, str) else widget.text()
     if isinstance(widget, QMessageBox):
-        parts = [part for part in (widget.text(), widget.informativeText()) if part]
-        return "\n".join(parts)
+        return "\n".join(part for part in (widget.text(), widget.informativeText()) if part)
     if isinstance(widget, (QPlainTextEdit, QTextEdit)):
         return widget.toPlainText()
+    if not isinstance(widget, QAbstractSpinBox):
+        text_fn = getattr(widget, "text", None)
+        if callable(text_fn):
+            try:
+                raw = text_fn()
+            except (TypeError, RuntimeError):
+                raw = None
+            if isinstance(raw, str):
+                return raw
     return ""
 
 

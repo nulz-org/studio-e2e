@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QListWidget,
     QProgressBar,
+    QStackedWidget,
     QTabBar,
     QTableWidget,
     QTabWidget,
@@ -38,18 +39,21 @@ def optional_qt(value: _T | None) -> _T | None:
 
 
 def widget_selection_info(widget: QWidget) -> tuple[str | None, int | None, int | None]:
+    result: tuple[str | None, int | None, int | None] = (None, None, None)
     if isinstance(widget, QComboBox):
-        return widget.currentText(), int(widget.currentIndex()), int(widget.count())
-    if isinstance(widget, (QTabBar, QTabWidget)):
+        result = (widget.currentText(), int(widget.currentIndex()), int(widget.count()))
+    elif isinstance(widget, (QTabBar, QTabWidget)):
         idx = int(widget.currentIndex())
-        return (widget.tabText(idx) if idx >= 0 else ""), idx, int(widget.count())
-    if isinstance(widget, QTableWidget):
-        return None, int(widget.currentRow()), int(widget.rowCount())
-    if isinstance(widget, QListWidget):
-        return None, int(widget.currentRow()), int(widget.count())
-    if isinstance(widget, QTreeWidget):
-        return None, None, int(widget.topLevelItemCount())
-    return None, None, None
+        result = (widget.tabText(idx) if idx >= 0 else "", idx, int(widget.count()))
+    elif isinstance(widget, QStackedWidget):
+        result = (None, int(widget.currentIndex()), int(widget.count()))
+    elif isinstance(widget, QTableWidget):
+        result = (None, int(widget.currentRow()), int(widget.rowCount()))
+    elif isinstance(widget, QListWidget):
+        result = (None, int(widget.currentRow()), int(widget.count()))
+    elif isinstance(widget, QTreeWidget):
+        result = (None, None, int(widget.topLevelItemCount()))
+    return result
 
 
 def widget_value(widget: QWidget) -> int | float | None:

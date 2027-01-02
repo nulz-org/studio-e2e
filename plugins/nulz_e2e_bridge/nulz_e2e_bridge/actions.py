@@ -25,7 +25,12 @@ from ._actions_inspect import (
     handle_query,
     handle_screenshot,
 )
-from ._actions_items import handle_click_tab, handle_select_combo, handle_select_list_item
+from ._actions_items import (
+    handle_click_tab,
+    handle_select_combo,
+    handle_select_list_item,
+    handle_set_value,
+)
 from ._actions_perf import (
     handle_perf_probe_snapshot,
     handle_perf_probe_start,
@@ -330,6 +335,7 @@ ACTIONS: dict[str, ActionHandler] = {
     "key_press": _handle_key_press,
     "type_text": _handle_type_text,
     "set_text": _handle_set_text,
+    "set_value": handle_set_value,
     "select_combo": handle_select_combo,
     "select_list_item": handle_select_list_item,
     "click_tab": handle_click_tab,
