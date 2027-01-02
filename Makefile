@@ -159,7 +159,7 @@ test-plugins:
 		--artifacts-dir "$(ARTIFACTS_DIR)"
 
 test-visual:
-	$(UV_RUN) pytest -q suites/test_visual_regression.py \
+	$(UV_RUN) pytest -q suites/test_visual_regression.py suites/test_visual_rom_builder.py \
 		--studio-dir "$(STUDIO_DIR)" \
 		$(STUDIO_PYTHON_ARGS) \
 		--qpa-platform "$(QPA_PLATFORM)" \

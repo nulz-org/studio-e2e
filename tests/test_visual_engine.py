@@ -361,6 +361,17 @@ def test_workspace_settings_and_golden_manifest(tmp_path: Path) -> None:
     assert manifest["profile"]["qt_scale_factor"] == 2
     assert manifest["scenes"]["overview"]["sha256"] == "abc123"
 
+    write_golden_manifest(
+        tmp_path,
+        profile,
+        {"second_scene": {"sha256": "def456", "dpr": 2.0}},
+        merge_existing=True,
+    )
+    merged = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert set(merged["scenes"]) == {"overview", "second_scene"}
+    assert merged["scenes"]["overview"]["sha256"] == "abc123"
+    assert merged["scenes"]["second_scene"]["sha256"] == "def456"
+
 
 def test_write_index_report_merges_across_phases(tmp_path: Path) -> None:
     report_dir = tmp_path / "merged-report"

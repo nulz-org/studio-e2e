@@ -1,0 +1,276 @@
+{
+  "schema_version": 1,
+  "supersessions": [
+    {
+      "source": "E2E_RB_SUPER",
+      "target": "E2E_RB_ROOMY",
+      "kind": "factory-update",
+      "mcu": "E2E_SH",
+      "flash_size": 65536,
+      "splice_offset": 8192,
+      "requires_full_write": true,
+      "trim_scope": "E2E Synthetic Superseded Trim",
+      "notes": "Synthetic factory upgrade from E2E_RB_SUPER to E2E_RB_ROOMY."
+    }
+  ],
+  "roms": [
+    {
+      "rom_id": {
+        "xmlid": "E2E_RB_ROOMY",
+        "internal_id_address": 8196,
+        "internal_id_string": "E2E_RB_ROOMY",
+        "file_size": 65536,
+        "endian": "big",
+        "checksum_module": "e2e_rb_sum16",
+        "ecu_id": "E2E_RB_ROOMY",
+        "make": "Nulz",
+        "model": "RomBuilderRoomy"
+      },
+      "checksum_layout": {
+        "key": "e2e_rb_sum16",
+        "rom_size": 65536,
+        "recalculation_order": [
+          "main_sum16"
+        ],
+        "sum16": [
+          {
+            "key": "main_sum16",
+            "field": 8192,
+            "start": 8194,
+            "end": 65536
+          }
+        ]
+      },
+      "tables": [
+        {
+          "id": "fuel_target",
+          "name": "Fuel Target",
+          "category": "Fuel",
+          "type": "3D",
+          "storage_type": "uint16",
+          "endian": "big",
+          "size_x": 4,
+          "size_y": 4,
+          "address": 8480,
+          "scaling": {
+            "units": "AFR",
+            "expression": "x*0.01",
+            "to_raw": "x*100",
+            "format": "0.00",
+            "fine": 0.1,
+            "coarse": 0.5
+          },
+          "x_axis": {
+            "kind": "rom",
+            "address": 8448,
+            "storage_type": "uint16",
+            "endian": "big",
+            "length": 4,
+            "name": "Engine RPM",
+            "scaling": {
+              "units": "RPM",
+              "expression": "x",
+              "to_raw": "x",
+              "format": "0"
+            }
+          },
+          "y_axis": {
+            "kind": "rom",
+            "address": 8464,
+            "storage_type": "uint16",
+            "endian": "big",
+            "length": 4,
+            "name": "Load",
+            "scaling": {
+              "units": "%",
+              "expression": "x",
+              "to_raw": "x",
+              "format": "0"
+            }
+          }
+        },
+        {
+          "id": "boost_target",
+          "name": "Boost Target",
+          "category": "Boost",
+          "type": "2D",
+          "storage_type": "uint16",
+          "endian": "big",
+          "size_x": 4,
+          "size_y": 1,
+          "address": 8560,
+          "scaling": {
+            "units": "kPa",
+            "expression": "x*0.1",
+            "to_raw": "x*10",
+            "format": "0.0",
+            "fine": 1.0,
+            "coarse": 5.0
+          },
+          "x_axis": {
+            "kind": "rom",
+            "address": 8448,
+            "storage_type": "uint16",
+            "endian": "big",
+            "length": 4,
+            "name": "Engine RPM",
+            "scaling": {
+              "units": "RPM",
+              "expression": "x",
+              "to_raw": "x",
+              "format": "0"
+            }
+          }
+        },
+        {
+          "id": "rev_limit",
+          "name": "Rev Limit",
+          "category": "Limiters",
+          "type": "1D",
+          "storage_type": "uint16",
+          "endian": "big",
+          "size_x": 1,
+          "size_y": 1,
+          "address": 8544,
+          "scaling": {
+            "units": "RPM",
+            "expression": "x",
+            "to_raw": "x",
+            "format": "0",
+            "fine": 50.0,
+            "coarse": 250.0
+          }
+        }
+      ]
+    },
+    {
+      "rom_id": {
+        "xmlid": "E2E_RB_TIGHT",
+        "internal_id_address": 8196,
+        "internal_id_string": "E2E_RB_TIGHT",
+        "file_size": 65536,
+        "endian": "big",
+        "checksum_module": "e2e_rb_sum16",
+        "ecu_id": "E2E_RB_TIGHT",
+        "make": "Nulz",
+        "model": "RomBuilderTight"
+      },
+      "checksum_layout": {
+        "key": "e2e_rb_sum16",
+        "rom_size": 65536,
+        "recalculation_order": [
+          "main_sum16"
+        ],
+        "sum16": [
+          {
+            "key": "main_sum16",
+            "field": 8192,
+            "start": 8194,
+            "end": 65536
+          }
+        ]
+      },
+      "tables": [
+        {
+          "id": "fuel_target",
+          "name": "Fuel Target",
+          "category": "Fuel",
+          "type": "3D",
+          "storage_type": "uint16",
+          "endian": "big",
+          "size_x": 4,
+          "size_y": 4,
+          "address": 8480,
+          "scaling": {
+            "units": "AFR",
+            "expression": "x*0.01",
+            "to_raw": "x*100",
+            "format": "0.00",
+            "fine": 0.1,
+            "coarse": 0.5
+          },
+          "x_axis": {
+            "kind": "rom",
+            "address": 8448,
+            "storage_type": "uint16",
+            "endian": "big",
+            "length": 4,
+            "name": "Engine RPM",
+            "scaling": {
+              "units": "RPM",
+              "expression": "x",
+              "to_raw": "x",
+              "format": "0"
+            }
+          },
+          "y_axis": {
+            "kind": "rom",
+            "address": 8464,
+            "storage_type": "uint16",
+            "endian": "big",
+            "length": 4,
+            "name": "Load",
+            "scaling": {
+              "units": "%",
+              "expression": "x",
+              "to_raw": "x",
+              "format": "0"
+            }
+          }
+        },
+        {
+          "id": "boost_target",
+          "name": "Boost Target",
+          "category": "Boost",
+          "type": "2D",
+          "storage_type": "uint16",
+          "endian": "big",
+          "size_x": 4,
+          "size_y": 1,
+          "address": 8560,
+          "scaling": {
+            "units": "kPa",
+            "expression": "x*0.1",
+            "to_raw": "x*10",
+            "format": "0.0",
+            "fine": 1.0,
+            "coarse": 5.0
+          },
+          "x_axis": {
+            "kind": "rom",
+            "address": 8448,
+            "storage_type": "uint16",
+            "endian": "big",
+            "length": 4,
+            "name": "Engine RPM",
+            "scaling": {
+              "units": "RPM",
+              "expression": "x",
+              "to_raw": "x",
+              "format": "0"
+            }
+          }
+        },
+        {
+          "id": "rev_limit",
+          "name": "Rev Limit",
+          "category": "Limiters",
+          "type": "1D",
+          "storage_type": "uint16",
+          "endian": "big",
+          "size_x": 1,
+          "size_y": 1,
+          "address": 8544,
+          "scaling": {
+            "units": "RPM",
+            "expression": "x",
+            "to_raw": "x",
+            "format": "0",
+            "fine": 50.0,
+            "coarse": 250.0
+          }
+        }
+      ]
+    }
+  ]
+}

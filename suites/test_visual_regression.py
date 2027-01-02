@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import json
 import os
 import re
@@ -16,17 +14,30 @@ import pytest
 from PIL import Image
 
 from harness.bridge_client import BridgeError
+from suites._visual_helpers import (
+    STRICT_WINDOW_SIZE_TOLERANCE_PX as _STRICT_WINDOW_SIZE_TOLERANCE_PX,
+)
+from suites._visual_helpers import (
+    capture_png as _capture_png,
+)
+from suites._visual_helpers import (
+    collect_dynamic_masks as _collect_dynamic_masks,
+)
+from suites._visual_helpers import (
+    evaluate_visual_scene,
+)
+from suites._visual_helpers import (
+    flush_index_report as _flush_index_report,
+)
 from visual.comparator import (
     CompareThresholds,
     MaskRect,
     analyze_render_sanity,
     compare_images,
     load_rgb_image,
-    mask_from_widget_info,
 )
 from visual.report import VisualReportEntry, write_index_report, write_scene_report
 from visual.scenes import (
-    DYNAMIC_MASK_UI_IDS,
     VISUAL_PROFILES,
     VISUAL_SEEK_TIME_S,
     VISUAL_STUDIO_VERSION,
@@ -34,7 +45,6 @@ from visual.scenes import (
     build_deterministic_replay_csv,
     build_visual_settings_overrides,
     golden_path,
-    write_golden_manifest,
 )
 
 if TYPE_CHECKING:
@@ -46,15 +56,10 @@ if TYPE_CHECKING:
 
 pytestmark = [pytest.mark.e2e, pytest.mark.visual]
 
-_WINDOW_ROOT_LOCATOR: dict[str, str] = {"ui_id": "shell.window"}
 _CANVAS_LOCATOR: dict[str, str] = {"ui_id": "workspace.canvas"}
 _SETTINGS_DIALOG_LOCATOR: dict[str, str] = {"ui_id": "dialog.settings"}
 _CHROME_BAR_UI_IDS: tuple[str, ...] = ("tabs.bar", "status.bar", "shell.toolbar.main")
 _REPLAY_SEEK_TOLERANCE_S = 0.15
-_MIN_EDGE_DENSITY = 0.005
-_FULL_WINDOW_SIZE_TOLERANCE_FRAC = 0.05
-_STRICT_WINDOW_SIZE_TOLERANCE_PX = 2
-_WINDOW_CAPTURE_TOLERANCE_PX = 2
 _NARROW_VIEWPORT_SIZE: tuple[int, int] = (1024, 720)
 _LOOP_IN_S = 4.0
 _LOOP_OUT_S = 11.0
@@ -573,147 +578,6 @@ def _capture_extended_1x_scenes(
         client.process_events(rounds=3, delay_ms=200)
 
 
-def _collect_dynamic_masks(
-    client: BridgeClient,
-    root_locator: dict[str, Any],
-    dpr: float,
-) -> list[MaskRect]:
-    root_info = client.get_widget_info(root_locator)
-    masks: list[MaskRect] = []
-    for ui_id in DYNAMIC_MASK_UI_IDS:
-        res = client.query({"ui_id": ui_id, "visible_only": True})
-        matches = res.get("matches")
-        if not isinstance(matches, list):
-            continue
-        for match in matches:
-            if isinstance(match, dict) and match.get("visible"):
-                mask = mask_from_widget_info(
-                    match,
-                    root_info,
-                    dpr=dpr,
-                    padding=2,
-                    label=ui_id,
-                )
-                if mask is not None:
-                    masks.append(mask)
-    return masks
-
-
-def _capture_png(
-    client: BridgeClient,
-    locator: dict[str, Any] | None = None,
-) -> tuple[bytes, dict[str, Any]]:
-    client.clear_focus()
-    client.process_events(rounds=2, delay_ms=50)
-    shot = client.screenshot(locator=locator)
-    encoded = shot.get("png_b64") or shot.get("data_b64")
-    if not isinstance(encoded, str) or not encoded:
-        raise AssertionError(f"Bridge screenshot did not return PNG payload: {shot!r}")
-    return base64.b64decode(encoded), shot
-
-
-def _check_dimensions(
-    client: BridgeClient,
-    profile: VisualProfile,
-    scene: str,
-    actual_img: Image.Image,
-    locator: dict[str, Any] | None,
-    dpr: float,
-    *,
-    visual_mode: str,
-    expected_size: tuple[int, int] | None = None,
-) -> tuple[tuple[int, int], list[str]]:
-    target_locator = _WINDOW_ROOT_LOCATOR if locator is None else locator
-    geom = client.get_widget_info(target_locator)["geometry"]
-    logical_w = int(geom["w"])
-    logical_h = int(geom["h"])
-    errors: list[str] = []
-
-    if locator is None:
-        exp_logical_w, exp_logical_h = (
-            (profile.window_width, profile.window_height)
-            if expected_size is None
-            else expected_size
-        )
-        if visual_mode in ("compare", "update"):
-            tol_w = _STRICT_WINDOW_SIZE_TOLERANCE_PX
-            tol_h = _STRICT_WINDOW_SIZE_TOLERANCE_PX
-        else:
-            tol_w = max(
-                _STRICT_WINDOW_SIZE_TOLERANCE_PX,
-                round(exp_logical_w * _FULL_WINDOW_SIZE_TOLERANCE_FRAC),
-            )
-            tol_h = max(
-                _STRICT_WINDOW_SIZE_TOLERANCE_PX,
-                round(exp_logical_h * _FULL_WINDOW_SIZE_TOLERANCE_FRAC),
-            )
-        if abs(logical_w - exp_logical_w) > tol_w:
-            errors.append(
-                f"{profile.name}/{scene}: logical width {logical_w} outside expected "
-                f"{exp_logical_w} +/- {tol_w} (mode={visual_mode})"
-            )
-        if abs(logical_h - exp_logical_h) > tol_h:
-            errors.append(
-                f"{profile.name}/{scene}: logical height {logical_h} outside expected "
-                f"{exp_logical_h} +/- {tol_h} (mode={visual_mode})"
-            )
-
-    expected_w = round(logical_w * dpr)
-    expected_h = round(logical_h * dpr)
-    if abs(actual_img.width - expected_w) > _WINDOW_CAPTURE_TOLERANCE_PX:
-        errors.append(
-            f"{profile.name}/{scene}: width {actual_img.width} != expected {expected_w} "
-            f"(logical_w={logical_w}, dpr={dpr})"
-        )
-    if abs(actual_img.height - expected_h) > _WINDOW_CAPTURE_TOLERANCE_PX:
-        errors.append(
-            f"{profile.name}/{scene}: height {actual_img.height} != expected {expected_h} "
-            f"(logical_h={logical_h}, dpr={dpr})"
-        )
-    return (logical_w, logical_h), errors
-
-
-def _load_existing_manifest_scenes(
-    goldens_dir: Path, profile_name: str
-) -> dict[str, dict[str, Any]]:
-    manifest_file = goldens_dir / profile_name / "manifest.json"
-    if not manifest_file.is_file():
-        return {}
-    try:
-        doc = json.loads(manifest_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    scenes = doc.get("scenes") if isinstance(doc, dict) else None
-    if not isinstance(scenes, dict):
-        return {}
-    return {str(k): dict(v) for k, v in scenes.items() if isinstance(v, dict)}
-
-
-def _update_golden(
-    *,
-    goldens_dir: Path,
-    profile: VisualProfile,
-    scene: str,
-    png_bytes: bytes,
-    actual_img: Image.Image,
-    dpr: float,
-) -> Path:
-    target = golden_path(goldens_dir, profile.name, scene)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(png_bytes)
-
-    scenes = _load_existing_manifest_scenes(goldens_dir, profile.name)
-    scenes[scene] = {
-        "file": target.name,
-        "sha256": hashlib.sha256(png_bytes).hexdigest(),
-        "width": actual_img.width,
-        "height": actual_img.height,
-        "dpr": dpr,
-    }
-    write_golden_manifest(goldens_dir, profile, scenes)
-    return target
-
-
 def _evaluate_scene(
     *,
     client: BridgeClient,
@@ -729,152 +593,20 @@ def _evaluate_scene(
     expected_size: tuple[int, int] | None = None,
     collect_masks: bool = True,
 ) -> tuple[Any, Image.Image, list[MaskRect], float]:
-    png_bytes, shot = _capture_png(client, locator=locator)
-    dpr = float(shot.get("dpr") or 1.0)
-    actual_img = load_rgb_image(png_bytes)
-
-    logical_size, precheck_errors = _check_dimensions(
-        client,
-        profile,
-        scene,
-        actual_img,
-        locator,
-        dpr,
-        visual_mode=visual_mode,
-        expected_size=expected_size,
-    )
-    stats = analyze_render_sanity(actual_img)
-    if stats.non_uniform is not True:
-        precheck_errors.append(f"{profile.name}/{scene}: rendered image is uniform: {stats!r}")
-    if stats.edge_density <= _MIN_EDGE_DENSITY:
-        precheck_errors.append(
-            f"{profile.name}/{scene}: edge_density {stats.edge_density:.5f} <= {_MIN_EDGE_DENSITY}"
-        )
-
-    root_locator = _WINDOW_ROOT_LOCATOR if locator is None else locator
-    masks = _collect_dynamic_masks(client, root_locator, dpr) if collect_masks else []
-    if precheck_errors:
-        msg = "; ".join(precheck_errors)
-        entry = VisualReportEntry(
-            profile=profile.name,
-            scene=scene,
-            status="failed",
-            dpr=dpr,
-            logical_size=logical_size,
-            render_stats=stats,
-            actual_image=actual_img,
-            notes=msg,
-            has_report=True,
-        )
-        write_scene_report(report_dir, entry)
-        recorded_entries.append(entry)
-        if failures is None:
-            raise AssertionError(msg)
-        failures.append(msg)
-        return stats, actual_img, masks, dpr
-
-    target_golden = golden_path(goldens_dir, profile.name, scene)
-
-    if visual_mode == "sanity":
-        entry = VisualReportEntry(
-            profile=profile.name,
-            scene=scene,
-            status="sanity",
-            dpr=dpr,
-            logical_size=logical_size,
-            render_stats=stats,
-            actual_image=actual_img,
-            has_report=visual_always_report,
-        )
-        recorded_entries.append(entry)
-        if visual_always_report:
-            write_scene_report(report_dir, entry)
-        return stats, actual_img, masks, dpr
-
-    if visual_mode == "update":
-        _update_golden(
-            goldens_dir=goldens_dir,
-            profile=profile,
-            scene=scene,
-            png_bytes=png_bytes,
-            actual_img=actual_img,
-            dpr=dpr,
-        )
-        entry = VisualReportEntry(
-            profile=profile.name,
-            scene=scene,
-            status="updated",
-            dpr=dpr,
-            logical_size=logical_size,
-            render_stats=stats,
-            actual_image=actual_img,
-            has_report=visual_always_report,
-        )
-        recorded_entries.append(entry)
-        if visual_always_report:
-            write_scene_report(report_dir, entry)
-        return stats, actual_img, masks, dpr
-
-    if visual_mode != "compare":
-        raise AssertionError(f"Unsupported visual_mode: {visual_mode!r}")
-
-    if not target_golden.is_file():
-        msg = (
-            f"Missing golden image {target_golden} for {profile.name}/{scene}. "
-            "Run `make docker-visual-update-goldens` to generate reference baselines."
-        )
-        entry = VisualReportEntry(
-            profile=profile.name,
-            scene=scene,
-            status="failed",
-            dpr=dpr,
-            logical_size=logical_size,
-            render_stats=stats,
-            actual_image=actual_img,
-            notes=msg,
-            has_report=True,
-        )
-        write_scene_report(report_dir, entry)
-        recorded_entries.append(entry)
-        if failures is None:
-            raise AssertionError(msg)
-        failures.append(msg)
-        return stats, actual_img, masks, dpr
-
-    golden_img = load_rgb_image(target_golden)
-    result, diff_img, masked_img = compare_images(
-        golden_img,
-        actual_img,
-        masks=masks,
-        thresholds=CompareThresholds(),
-    )
-    entry = VisualReportEntry(
-        profile=profile.name,
+    stats, actual_img, masks, dpr, _logical_size = evaluate_visual_scene(
+        client=client,
+        profile=profile,
         scene=scene,
-        status="passed" if result.passed else "failed",
-        dpr=dpr,
-        logical_size=logical_size,
-        comparison=result,
-        render_stats=stats,
-        expected_image=golden_img,
-        actual_image=actual_img,
-        diff_image=diff_img,
-        masked_image=masked_img,
-        has_report=not result.passed or visual_always_report,
+        locator=locator,
+        visual_mode=visual_mode,
+        goldens_dir=goldens_dir,
+        report_dir=report_dir,
+        visual_always_report=visual_always_report,
+        recorded_entries=recorded_entries,
+        failures=failures,
+        expected_size=expected_size,
+        collect_masks=collect_masks,
     )
-    recorded_entries.append(entry)
-    report_file: Path | None = None
-    if not result.passed or visual_always_report:
-        report_file = write_scene_report(report_dir, entry)
-    if not result.passed:
-        msg = (
-            f"Visual diff failed for {profile.name}/{scene}: "
-            f"ssim={result.ssim:.6f}, changed_pixel_ratio={result.changed_pixel_ratio:.6f}, "
-            f"changed_pixels={result.changed_pixels}, report={report_file}"
-        )
-        if failures is None:
-            raise AssertionError(msg)
-        failures.append(msg)
     return stats, actual_img, masks, dpr
 
 
@@ -909,11 +641,6 @@ def _pick_unmasked_block(
     raise AssertionError(
         f"Could not locate an unmasked {block_size}x{block_size} region in {width}x{height}"
     )
-
-
-def _flush_index_report(report_dir: Path, recorded_entries: list[VisualReportEntry]) -> None:
-    if recorded_entries:
-        write_index_report(report_dir, recorded_entries)
 
 
 def test_visual_dark_1x_and_day_1x_baselines(

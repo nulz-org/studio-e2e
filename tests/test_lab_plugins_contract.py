@@ -17,10 +17,12 @@ if TYPE_CHECKING:
 
 LAB_PLUGINS_DIR = REPO_ROOT / "lab" / "plugins"
 ECU_PACK_DIR = LAB_PLUGINS_DIR / "nulz_e2e_ecu_pack"
+ROM_BUILDER_DIR = LAB_PLUGINS_DIR / "nulz_e2e_rom_builder"
 ROM_OVERLAY_DIR = LAB_PLUGINS_DIR / "nulz_e2e_rom_overlay"
 SERVICES_MOCK_DIR = LAB_PLUGINS_DIR / "nulz_e2e_services_mock"
 HW_STUBS_DIR = LAB_PLUGINS_DIR / "nulz_e2e_hw_stubs"
 ECU_PACK_ID = "nulz.e2e.ecu_pack"
+ROM_BUILDER_ID = "nulz.e2e.rom_builder"
 ROM_OVERLAY_ID = "nulz.e2e.rom_overlay"
 SERVICES_MOCK_ID = "nulz.e2e.services_mock"
 HW_STUBS_ID = "nulz.e2e.hw_stubs"
@@ -57,7 +59,13 @@ def test_lab_plugins_directory_layout_and_no_symlinks() -> None:
     symlinks = [str(p) for p in LAB_PLUGINS_DIR.rglob("*") if p.is_symlink()]
     assert not symlinks, f"Symlinks are forbidden under lab/plugins/: {symlinks}"
 
-    for plugin_dir in (ECU_PACK_DIR, ROM_OVERLAY_DIR, SERVICES_MOCK_DIR, HW_STUBS_DIR):
+    for plugin_dir in (
+        ECU_PACK_DIR,
+        ROM_BUILDER_DIR,
+        ROM_OVERLAY_DIR,
+        SERVICES_MOCK_DIR,
+        HW_STUBS_DIR,
+    ):
         assert plugin_dir.is_dir(), f"Missing plugin dir: {plugin_dir}"
         assert (plugin_dir / "plugin.toml").is_file(), f"Missing plugin.toml in {plugin_dir}"
 
@@ -82,6 +90,7 @@ from nulz_studio_sdk import PluginHost, inspect_plugin_package, verify_plugin_co
 plugins_dir = Path({str(LAB_PLUGINS_DIR)!r})
 targets = [
     ({ECU_PACK_ID!r}, Path({str(ECU_PACK_DIR)!r})),
+    ({ROM_BUILDER_ID!r}, Path({str(ROM_BUILDER_DIR)!r})),
     ({ROM_OVERLAY_ID!r}, Path({str(ROM_OVERLAY_DIR)!r})),
     ({SERVICES_MOCK_ID!r}, Path({str(SERVICES_MOCK_DIR)!r})),
     ({HW_STUBS_ID!r}, Path({str(HW_STUBS_DIR)!r})),
@@ -203,6 +212,26 @@ print(json.dumps(payload))
     assert ovl["default_states"][ROM_OVERLAY_ID] == "disabled"
     assert ovl["enabled_states"][ROM_OVERLAY_ID] == "loaded", ovl["enabled_errors"]
     assert ovl["unloaded"] is True
+
+    rb = data["plugins"][ROM_BUILDER_ID]
+    assert rb["passed"] is True, f"rom_builder errors: {rb['errors']}"
+    assert rb["plugin_id"] == ROM_BUILDER_ID
+    assert rb["api_version"] == "1.6"
+    assert rb["default_enabled"] is False
+    assert sorted(rb["capabilities"]) == [
+        "checksum",
+        "flash",
+        "live_tuning",
+        "rom_builder",
+        "rom_definition_source",
+        "rom_image_resolver",
+        "rom_overlay_provider",
+    ]
+    assert rb["errors"] == []
+    assert rb["warnings"] == []
+    assert rb["default_states"][ROM_BUILDER_ID] == "disabled"
+    assert rb["enabled_states"][ROM_BUILDER_ID] == "loaded", rb["enabled_errors"]
+    assert rb["unloaded"] is True
 
     sample = data["sample_zip"]
     assert sample["passed"] is True, f"sample zip errors: {sample['errors']}"

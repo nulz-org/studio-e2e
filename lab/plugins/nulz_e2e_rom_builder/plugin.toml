@@ -1,0 +1,17 @@
+[plugin]
+id = "nulz.e2e.rom_builder"
+name = "nulz E2E ROM Builder Pack"
+version = "0.1.0"
+api_version = "1.6"
+entrypoint = "nulz_e2e_rom_builder:E2ERomBuilderPlugin"
+default_enabled = false
+capabilities = [
+    "rom_definition_source",
+    "rom_image_resolver",
+    "rom_overlay_provider",
+    "rom_builder",
+    "checksum",
+    "flash",
+    "live_tuning",
+]
+description = "Toolkit-free SDK 1.6 synthetic ROM Builder, Flasher, Checksum, Resolver, Overlay, and Live Tuning test pack for nulz studio E2E."

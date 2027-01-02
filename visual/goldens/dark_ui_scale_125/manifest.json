@@ -23,6 +23,20 @@
       "sha256": "7aa568ab77b073797009f7f871db5339517de86d54d474f0fd1cb9d6015a1eea",
       "width": 1440
     },
+    "rom_builder_roomy_budget": {
+      "dpr": 1.0,
+      "file": "rom_builder_roomy_budget.png",
+      "height": 900,
+      "sha256": "c14d9d00a5db014313144db25658a424029d3d7122b46d8eef4e046805d2ed33",
+      "width": 1225
+    },
+    "rom_builder_tight_fragmentation": {
+      "dpr": 1.0,
+      "file": "rom_builder_tight_fragmentation.png",
+      "height": 900,
+      "sha256": "e10f2dd6db3fcd990c16f402c56673be4fc3a39f0d9bc64636be06ca2ac60c7b",
+      "width": 1225
+    },
     "workspace_canvas": {
       "dpr": 1.0,
       "file": "workspace_canvas.png",
